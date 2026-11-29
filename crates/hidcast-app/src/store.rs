@@ -1,0 +1,350 @@
+//! Receiver key store.
+//!
+//! - **Secrets** (the 256-bit PSK) live in the OS keychain via `keyring`
+//!   (service `"hidcast"`, user = dev_id as 16 hex digits), or — for tests and
+//!   headless setups — in a plain JSON file (`--keystore-file`, insecure).
+//! - **Metadata** (dev_id, friendly name, board, creation time) lives in
+//!   `receivers.toml` under the platform config directory.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, Context, Result};
+use hidcast_proto::crypto::Psk;
+use serde::{Deserialize, Serialize};
+
+pub const KEYRING_SERVICE: &str = "hidcast";
+const META_FILE: &str = "receivers.toml";
+
+pub fn dev_id_hex(dev_id: u64) -> String {
+    format!("{dev_id:016x}")
+}
+
+pub fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+/// Where PSKs are kept.
+pub trait SecretStore {
+    fn set(&self, dev_id: u64, psk: &Psk) -> Result<()>;
+    fn get(&self, dev_id: u64) -> Result<Option<Psk>>;
+    fn delete(&self, dev_id: u64) -> Result<()>;
+    fn describe(&self) -> String;
+}
+
+/// OS keychain (macOS Keychain, Windows Credential Manager, Secret Service).
+pub struct KeyringSecrets;
+
+impl KeyringSecrets {
+    fn entry(dev_id: u64) -> Result<keyring::Entry> {
+        keyring::Entry::new(KEYRING_SERVICE, &dev_id_hex(dev_id)).context("opening OS keychain entry")
+    }
+}
+
+impl SecretStore for KeyringSecrets {
+    fn set(&self, dev_id: u64, psk: &Psk) -> Result<()> {
+        Self::entry(dev_id)?.set_secret(psk).context("storing key in the OS keychain")
+    }
+    fn get(&self, dev_id: u64) -> Result<Option<Psk>> {
+        match Self::entry(dev_id)?.get_secret() {
+            Ok(v) => Ok(Some(v.try_into().map_err(|_| anyhow!("keychain entry for {} has the wrong length", dev_id_hex(dev_id)))?)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e).context("reading key from the OS keychain"),
+        }
+    }
+    fn delete(&self, dev_id: u64) -> Result<()> {
+        match Self::entry(dev_id)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e).context("deleting key from the OS keychain"),
+        }
+    }
+    fn describe(&self) -> String {
+        format!("OS keychain (service \"{KEYRING_SERVICE}\")")
+    }
+}
+
+/// PSKs in a JSON file `{ "<dev_id hex>": "<psk hex>" }`. **Insecure**: the
+/// keys are stored in plain text. File mode 0600 on Unix.
+pub struct FileSecrets {
+    pub path: PathBuf,
+}
+
+impl FileSecrets {
+    fn load(&self) -> Result<BTreeMap<String, String>> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(s) if s.trim().is_empty() => Ok(BTreeMap::new()),
+            Ok(s) => serde_json::from_str(&s).with_context(|| format!("parsing {}", self.path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", self.path.display())),
+        }
+    }
+    fn save(&self, m: &BTreeMap<String, String>) -> Result<()> {
+        write_atomic(&self.path, serde_json::to_string_pretty(m)?.as_bytes(), true)
+    }
+}
+
+impl SecretStore for FileSecrets {
+    fn set(&self, dev_id: u64, psk: &Psk) -> Result<()> {
+        let mut m = self.load()?;
+        m.insert(dev_id_hex(dev_id), to_hex(psk));
+        self.save(&m)
+    }
+    fn get(&self, dev_id: u64) -> Result<Option<Psk>> {
+        let m = self.load()?;
+        let Some(h) = m.get(&dev_id_hex(dev_id)) else { return Ok(None) };
+        let v = from_hex(h).ok_or_else(|| anyhow!("bad hex for {} in {}", dev_id_hex(dev_id), self.path.display()))?;
+        Ok(Some(v.try_into().map_err(|_| anyhow!("key for {} has the wrong length", dev_id_hex(dev_id)))?))
+    }
+    fn delete(&self, dev_id: u64) -> Result<()> {
+        let mut m = self.load()?;
+        if m.remove(&dev_id_hex(dev_id)).is_some() {
+            self.save(&m)?;
+        }
+        Ok(())
+    }
+    fn describe(&self) -> String {
+        format!("plain-text key file {} (INSECURE)", self.path.display())
+    }
+}
+
+fn write_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        use std::io::Write;
+        let mut f = opts.open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiverMeta {
+    /// 16 hex digits.
+    pub dev_id: String,
+    pub name: String,
+    pub board: String,
+    /// Unix seconds.
+    pub created: u64,
+}
+
+impl ReceiverMeta {
+    pub fn dev_id(&self) -> Result<u64> {
+        u64::from_str_radix(&self.dev_id, 16).with_context(|| format!("bad dev_id {:?} in metadata", self.dev_id))
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct MetaFile {
+    #[serde(default, rename = "receiver")]
+    receivers: Vec<ReceiverMeta>,
+}
+
+pub struct KeyStore {
+    meta_path: PathBuf,
+    secrets: Box<dyn SecretStore>,
+}
+
+/// Platform config directory (e.g. `~/Library/Application Support/hidcast`).
+pub fn default_config_dir() -> Result<PathBuf> {
+    directories::ProjectDirs::from("", "", "hidcast")
+        .map(|p| p.config_dir().to_path_buf())
+        .ok_or_else(|| anyhow!("could not determine the user's config directory; pass --config-dir"))
+}
+
+impl KeyStore {
+    pub fn new(config_dir: PathBuf, secrets: Box<dyn SecretStore>) -> Self {
+        Self { meta_path: config_dir.join(META_FILE), secrets }
+    }
+
+    /// Open with CLI options: `keystore_file` selects the insecure file
+    /// backend instead of the OS keychain.
+    pub fn open(config_dir: Option<PathBuf>, keystore_file: Option<PathBuf>) -> Result<Self> {
+        let dir = match config_dir {
+            Some(d) => d,
+            None => default_config_dir()?,
+        };
+        let secrets: Box<dyn SecretStore> = match keystore_file {
+            Some(path) => {
+                log::warn!("storing receiver keys in plain text at {} (insecure; for testing only)", path.display());
+                Box::new(FileSecrets { path })
+            }
+            None => Box::new(KeyringSecrets),
+        };
+        Ok(Self::new(dir, secrets))
+    }
+
+    pub fn describe(&self) -> String {
+        format!("metadata {}, keys in {}", self.meta_path.display(), self.secrets.describe())
+    }
+
+    fn load(&self) -> Result<MetaFile> {
+        match std::fs::read_to_string(&self.meta_path) {
+            Ok(s) => toml::from_str(&s).with_context(|| format!("parsing {}", self.meta_path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(MetaFile::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", self.meta_path.display())),
+        }
+    }
+
+    fn save(&self, m: &MetaFile) -> Result<()> {
+        write_atomic(&self.meta_path, toml::to_string_pretty(m)?.as_bytes(), false)
+    }
+
+    pub fn list(&self) -> Result<Vec<ReceiverMeta>> {
+        Ok(self.load()?.receivers)
+    }
+
+    /// Record a new receiver. Secret first, so metadata never points at a
+    /// missing key.
+    pub fn add(&self, dev_id: u64, psk: &Psk, name: &str, board: &str) -> Result<ReceiverMeta> {
+        let mut m = self.load()?;
+        let hex = dev_id_hex(dev_id);
+        if m.receivers.iter().any(|r| r.dev_id == hex) {
+            bail!("receiver {hex} is already in the key store");
+        }
+        if m.receivers.iter().any(|r| r.name == name) {
+            bail!("a receiver named {name:?} already exists; choose another --name");
+        }
+        self.secrets.set(dev_id, psk)?;
+        let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let meta = ReceiverMeta { dev_id: hex, name: name.to_owned(), board: board.to_owned(), created };
+        m.receivers.push(meta.clone());
+        if let Err(e) = self.save(&m) {
+            let _ = self.secrets.delete(dev_id);
+            return Err(e);
+        }
+        Ok(meta)
+    }
+
+    /// Find by exact name, full dev_id, or unique dev_id hex prefix.
+    pub fn find(&self, sel: &str) -> Result<ReceiverMeta> {
+        let m = self.load()?;
+        if let Some(r) = m.receivers.iter().find(|r| r.name == sel || r.dev_id.eq_ignore_ascii_case(sel)) {
+            return Ok(r.clone());
+        }
+        let sel_l = sel.to_ascii_lowercase();
+        let hits: Vec<_> = m.receivers.iter().filter(|r| !sel.is_empty() && r.dev_id.starts_with(&sel_l)).collect();
+        match hits.len() {
+            1 => Ok(hits[0].clone()),
+            0 => bail!("no receiver matches {sel:?} (see `hidcast receivers list`)"),
+            n => bail!("{n} receivers match {sel:?}; use more digits of the dev_id"),
+        }
+    }
+
+    pub fn find_by_dev_id(&self, dev_id: u64) -> Result<Option<ReceiverMeta>> {
+        let hex = dev_id_hex(dev_id);
+        Ok(self.load()?.receivers.into_iter().find(|r| r.dev_id == hex))
+    }
+
+    pub fn psk(&self, dev_id: u64) -> Result<Option<Psk>> {
+        self.secrets.get(dev_id)
+    }
+
+    pub fn rename(&self, sel: &str, new_name: &str) -> Result<ReceiverMeta> {
+        if new_name.trim().is_empty() {
+            bail!("name must not be empty");
+        }
+        let target = self.find(sel)?;
+        let mut m = self.load()?;
+        if m.receivers.iter().any(|r| r.name == new_name && r.dev_id != target.dev_id) {
+            bail!("a receiver named {new_name:?} already exists");
+        }
+        let r = m.receivers.iter_mut().find(|r| r.dev_id == target.dev_id).ok_or_else(|| anyhow!("vanished"))?;
+        r.name = new_name.to_owned();
+        let out = r.clone();
+        self.save(&m)?;
+        Ok(out)
+    }
+
+    /// Remove metadata and key.
+    pub fn forget(&self, sel: &str) -> Result<ReceiverMeta> {
+        let target = self.find(sel)?;
+        self.secrets.delete(target.dev_id()?)?;
+        let mut m = self.load()?;
+        m.receivers.retain(|r| r.dev_id != target.dev_id);
+        self.save(&m)?;
+        Ok(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Store in a unique temp dir with the file secret backend. Never touches
+    /// the real keychain or config dir.
+    fn temp_store(tag: &str) -> (KeyStore, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("hidcast-store-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let secrets = FileSecrets { path: dir.join("keys.json") };
+        (KeyStore::new(dir.clone(), Box::new(secrets)), dir)
+    }
+
+    #[test]
+    fn hex_roundtrip() {
+        assert_eq!(to_hex(&[0, 0xAB, 0xFF]), "00abff");
+        assert_eq!(from_hex("00abFF"), Some(vec![0, 0xAB, 0xFF]));
+        assert_eq!(from_hex("abc"), None);
+        assert_eq!(from_hex("zz"), None);
+        assert_eq!(from_hex("éé"), None);
+    }
+
+    #[test]
+    fn add_list_rename_forget() {
+        let (s, dir) = temp_store("crud");
+        assert!(s.list().unwrap().is_empty());
+        let a = s.add(0x0123_4567_89AB_CDEF, &[1; 32], "press-1", "nicenano").unwrap();
+        s.add(0x0123_0000_0000_0001, &[2; 32], "press-2", "nicenano").unwrap();
+        assert!(s.add(0x0123_4567_89AB_CDEF, &[3; 32], "dup", "nicenano").is_err());
+        assert!(s.add(0x99, &[3; 32], "press-1", "nicenano").is_err());
+        assert_eq!(s.list().unwrap().len(), 2);
+        assert_eq!(s.psk(a.dev_id().unwrap()).unwrap(), Some([1; 32]));
+        assert!(s.find("0123").is_err(), "ambiguous prefix");
+        assert_eq!(s.find("01234567").unwrap().name, "press-1");
+        assert_eq!(s.find("press-2").unwrap().dev_id, "0123000000000001");
+        assert!(s.find("nope").is_err());
+        s.rename("press-1", "line-a").unwrap();
+        assert!(s.rename("line-a", "press-2").is_err());
+        assert_eq!(s.find("line-a").unwrap().dev_id, a.dev_id);
+        s.forget("line-a").unwrap();
+        assert_eq!(s.psk(0x0123_4567_89AB_CDEF).unwrap(), None);
+        assert_eq!(s.list().unwrap().len(), 1);
+        // Reopen from disk.
+        let s2 = KeyStore::new(dir.clone(), Box::new(FileSecrets { path: dir.join("keys.json") }));
+        assert_eq!(s2.list().unwrap()[0].name, "press-2");
+        assert_eq!(s2.psk(0x0123_0000_0000_0001).unwrap(), Some([2; 32]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn corrupt_files_are_errors_not_panics() {
+        let (s, dir) = temp_store("corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(META_FILE), "this is [not toml").unwrap();
+        assert!(s.list().is_err());
+        std::fs::write(dir.join("keys.json"), "{\"0000000000000001\": \"zz\"}").unwrap();
+        assert!(s.psk(1).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
