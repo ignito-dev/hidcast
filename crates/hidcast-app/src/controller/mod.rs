@@ -561,6 +561,8 @@ pub enum UiCommand {
     Rescan,
     /// Check capture permissions again; start capture once granted.
     RecheckPermissions,
+    /// Ask the OS for capture permission (macOS: shows the system dialog).
+    RequestPermissions,
     DismissConfirm,
     ClearError,
     /// Local receiver: provision a new key with this name and layout (a new
@@ -977,7 +979,17 @@ impl Core {
                 Some(e) = ctl.recv() => self.ctl(e),
                 Some((g, e)) = link_rx.recv() => if g == self.link_gen { self.link_event(e) },
                 Some(j) = jobs.recv() => self.job(j),
-                _ = poll.tick() => self.poll_local(),
+                _ = poll.tick() => {
+                    self.poll_local();
+                    // Notice a permission grant without the user pressing anything.
+                    if !self.s.capture.permissions.is_empty() {
+                        let now = self.permissions.check();
+                        if now.is_empty() {
+                            self.s.capture.permissions = now;
+                            self.try_start_capture();
+                        }
+                    }
+                }
                 _ = tick.tick() => {}
             }
             self.publish();
@@ -1525,6 +1537,10 @@ impl Core {
             }
             UiCommand::RecheckPermissions => {
                 self.s.capture.permissions = self.permissions.check();
+                self.try_start_capture();
+            }
+            UiCommand::RequestPermissions => {
+                self.s.capture.permissions = self.permissions.request();
                 self.try_start_capture();
             }
             UiCommand::DismissConfirm => self.s.confirm_request = None,

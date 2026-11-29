@@ -974,25 +974,31 @@ pub(super) fn mono_font() -> SharedString {
 
 // ------------------------------------------------------------ other screens ---
 
-const PREFS_LISTEN: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
-const PREFS_AX: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+/// Privacy & Security, without an anchor: anchored deep links (e.g.
+/// `?Privacy_Accessibility`) open a blank page on recent macOS versions.
+const PREFS_PRIVACY: &str = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension";
+
+#[derive(Clone, Copy)]
+enum StepAction {
+    /// Ask the OS (system dialog with its own "Open System Settings").
+    Request,
+}
 
 impl HidcastView {
     fn permissions(&self, s: &UiState, p: &Palette, _cx: &mut Context<Self>) -> impl IntoElement {
         let mac = s.platform == KeyPlatform::Mac;
         // (title, body, optional (button label, settings URL))
-        type Step = (String, String, Option<(&'static str, &'static str)>);
+        type Step = (String, String, Option<StepAction>);
         let mut steps: Vec<Step> = Vec::new();
         let who = if s.packaged {
-            "Switch on HIDCast in the list. If it isn't there, click +, then choose HIDCast in Applications."
+            "Click Allow. macOS asks to open System Settings; choose Open System Settings, then switch on HIDCast under Accessibility. HIDCast notices straight away."
         } else {
-            "Switch on the app you started HIDCast from (Terminal, iTerm or your editor), or HIDCast if it is listed."
+            "Click Allow, choose Open System Settings, then switch on the app you started HIDCast from (Terminal, iTerm or your editor), or HIDCast if it is listed."
         };
-        if s.capture.permissions.contains(&PermissionProblem::InputMonitoring) {
-            steps.push(("Allow Input Monitoring".into(), who.into(), Some(("Open Input Monitoring settings", PREFS_LISTEN))));
-        }
-        if s.capture.permissions.contains(&PermissionProblem::Accessibility) {
-            steps.push(("Allow Accessibility".into(), who.into(), Some(("Open Accessibility settings", PREFS_AX))));
+        // Accessibility covers everything HIDCast needs on macOS (it also
+        // allows listening to events), so there is one step, not two.
+        if s.capture.permissions.iter().any(|p| matches!(p, PermissionProblem::InputMonitoring | PermissionProblem::Accessibility)) {
+            steps.push(("Allow Accessibility".into(), who.into(), Some(StepAction::Request)));
         }
         for pr in &s.capture.permissions {
             if let PermissionProblem::Other(t) = pr {
@@ -1029,10 +1035,26 @@ impl HidcastView {
                         .min_w_0()
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(size::HEADING)).child(title))
                         .child(div().text_color(p.muted).child(body))
-                        .when_some(action, |d, (label, url)| {
-                            d.child(div().flex().mt(px(8.)).child(
-                                Button::new(SharedString::from(label)).outline().small().label(label).on_click(move |_, _, cx| cx.open_url(url)),
-                            ))
+                        .when_some(action, |d, action| match action {
+                            StepAction::Request => {
+                                let cmd = self.cmd.clone();
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .gap(px(8.))
+                                        .mt(px(8.))
+                                        .child(Button::new("allow").primary().small().label("Allow…").on_click(move |_, _, _| {
+                                            cmd.send(UiCommand::RequestPermissions)
+                                        }))
+                                        .child(
+                                            Button::new("open-privacy")
+                                                .outline()
+                                                .small()
+                                                .label("Open Privacy & Security")
+                                                .on_click(move |_, _, cx| cx.open_url(PREFS_PRIVACY)),
+                                        ),
+                                )
+                            }
                         }),
                 ),
             );
