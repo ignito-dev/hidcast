@@ -314,6 +314,38 @@ app and releases everything. The user must never wonder "why isn't my keyboard w
 
 ---
 
+## 6b. Future: iOS and Android apps
+
+The dongle and protocol don't change. The phone or tablet is just another BLE central holding a
+receiver's key.
+
+- **What a mobile app can do:**
+  - **Touch remote:** on‑screen trackpad, keyboard, soft keys, macros, "type clipboard". Works on
+    any phone.
+  - **Hardware keyboard and trackpad on a tablet, while the app is in the foreground:**
+    - iPadOS: `GCKeyboard` / `UIPress` key events, and **pointer lock**
+      (`prefersPointerLocked`) for relative mouse deltas.
+    - Android: hardware key events, and **pointer capture** (`View.requestPointerCapture`).
+    - This turns an iPad or Android tablet with a keyboard into a pocket KVM controller for
+      industrial PCs.
+  - **Not possible:** global capture of other apps' input (neither OS allows it), and flashing a
+    dongle from iOS (no USB mass storage or serial access).
+  - **Android only:** UF2 or Nordic‑DFU flashing over USB‑OTG is possible later.
+- **Shared Rust core:**
+  - `hidcast-proto`, the session/link logic and macros are compiled for iOS and Android and
+    exposed to Swift/Kotlin with **UniFFI**.
+  - BLE goes either through btleplug's iOS/Android backends or through a thin native BLE
+    transport implementing the `Transport` trait.
+  - UI is native: SwiftUI and Jetpack Compose.
+- **Keys on mobile:** the iOS Keychain and Android Keystore. Desktop → mobile key transfer via a
+  one‑time QR code, encrypted with a short code shown on the desktop. The same key can live on
+  several controllers; the dongle still allows only one connection at a time.
+- **Impact on current work:** keep the `Controller` and UiState logic free of desktop‑only
+  dependencies (capture backends behind a trait, no eframe), so it can move into a shared
+  `hidcast-core` crate.
+
+---
+
 ## 7. Risks and open questions (verify early, mostly in Phase 1)
 
 1. **Booting at 0x26000 while S140 sits unused at 0x1000.** RMK and ZMK do this on nice!nano
