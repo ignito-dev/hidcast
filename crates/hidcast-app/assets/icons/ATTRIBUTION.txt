@@ -1,0 +1,8 @@
+These icons are copied from Lucide (https://lucide.dev), as bundled by GPUI Kit's
+gpui-kit-assets 0.11.0. Lucide is under the ISC licence (Feather-derived icons under MIT);
+see LICENSE-LUCIDE. A few GPUI Kit icons that gpui-kit-assets keeps alongside Lucide's
+(delete.svg, close.svg) are under Apache-2.0, like GPUI Kit itself.
+
+Only the icons the app and its components use are included, so the whole icon set isn't
+compiled into the binary. When a new IconName is used, copy its SVG from gpui-kit-assets'
+assets/icons and add it to ICONS in src/gui/assets.rs.
