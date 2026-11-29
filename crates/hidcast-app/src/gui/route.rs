@@ -5,6 +5,8 @@
 //! Captured:  [ This Mac ]  ━━━━━━━━━━━━━━━▶  [■ HIDCast ]   (amber)
 //! Searching: [ This Mac ● ]  - - pulse - -  [ HIDCast  ]     (dashed outline)
 //!                                             Receiver
+//! Local:     [ This Mac ]  ─────────────  [ HIDCast  ]        (grey cable:
+//!                                             Plugged in here   no link)
 //! ```
 //!
 //! The one orchestrated motion: the amber line flows toward the target on
@@ -22,6 +24,9 @@ pub enum RouteMode {
     Searching,
     Released,
     Captured,
+    /// The selected receiver is plugged into this computer: no Bluetooth
+    /// route to show, just a grey "cable".
+    Local,
 }
 
 #[derive(Clone, Copy)]
@@ -72,7 +77,7 @@ fn target_text(name: &str, label: &str, sub: Hsla) -> Div {
 /// connection attempt failed).
 pub fn route(r: Route, host: &str, target: &str, label: &str, tip: Option<String>, p: &Palette) -> Div {
     let captured = r.mode == RouteMode::Captured;
-    let host_node = node(p).child(host.to_string()).when(!captured, |d| {
+    let host_node = node(p).child(host.to_string()).when(!captured && r.mode != RouteMode::Local, |d| {
         // The input marker: green = here, and the link is OK.
         d.child(super::widgets::dot(if r.link_ok { theme::green() } else { p.cap_edge }, 8.))
     });
@@ -86,7 +91,7 @@ pub fn route(r: Route, host: &str, target: &str, label: &str, tip: Option<String
         RouteMode::Searching => {
             node(p).border_dashed().border_color(p.cap_edge).bg(p.surface).text_color(p.muted).child(target_text(target, label, p.muted))
         }
-        RouteMode::Released => node(p).child(target_text(target, label, p.muted)),
+        RouteMode::Released | RouteMode::Local => node(p).child(target_text(target, label, p.muted)),
     };
     let target_node = div()
         .id("target-node")
@@ -117,6 +122,12 @@ fn paint_line(b: Bounds<Pixels>, r: Route, p: &Palette, window: &mut Window) {
     let flow = r.flow.clamp(0., 1.);
     let tip = x0 + (x1 - x0) * flow;
     let motion = !r.reduced_motion;
+
+    // Plugged in here: a quiet solid "cable", no link, no flow.
+    if r.mode == RouteMode::Local {
+        seg(window, x0, x1, y, 2., p.hairline);
+        return;
+    }
 
     // Dashed rest line (released / searching), hidden under the amber line.
     if r.mode != RouteMode::Captured || flow < 1. {

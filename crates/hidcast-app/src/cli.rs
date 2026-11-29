@@ -48,6 +48,10 @@ pub enum Cmd {
     Flash(FlashArgs),
     /// Show a connected receiver's DeviceInfo.
     Info(SelectArgs),
+    /// Development: print the USB enumeration fingerprint the receiver
+    /// plugged into this computer recorded (dev firmware only), to tune the
+    /// target OS classifier.
+    OsFingerprint(SelectArgs),
     /// Reboot the receiver plugged into this computer into its bootloader
     /// (over USB on dev firmware, else over an authenticated Bluetooth session).
     Bootloader {
@@ -210,6 +214,12 @@ pub enum ReceiversCmd {
     /// Set the target PC's keyboard layout, used to type text and macros
     /// (en-US, en-GB, en-GB-mac).
     SetLayout { receiver: String, layout: String },
+    /// Set the target computer's OS (soft keys, macros, ⌘/Ctrl swap):
+    /// auto (what the receiver detects), windows, mac or linux.
+    SetOs { receiver: String, os: String },
+    /// Swap ⌘ and Ctrl in what you type while in control: auto (on for a
+    /// Mac controlling a Windows or Linux PC), on or off.
+    SetSwap { receiver: String, swap: String },
 }
 
 pub fn parse_u32(s: &str) -> Result<u32, String> {
@@ -234,6 +244,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Cmd::Devices => devices(),
         Cmd::Flash(ref a) => flash_cmd(a, &open_store()?),
         Cmd::Info(ref s) => info(s, &open_store()?),
+        Cmd::OsFingerprint(ref s) => os_fingerprint(s),
         Cmd::Bootloader { ref sel, ble } => {
             let (_, t) = enter_bootloader(sel.serial.as_deref(), &open_store()?, None, ble)?;
             match t {
@@ -638,6 +649,50 @@ fn ble_enter_bootloader(dev_id: u64, psk: hidcast_proto::crypto::Psk) -> Result<
     })
 }
 
+/// "Windows (detected)", "Linux (set; detected Windows)".
+fn target_os_line(detected: Option<hidcast_proto::os_detect::TargetOs>, set: Option<hidcast_proto::os_detect::TargetOs>) -> String {
+    use crate::controller::target::os_name;
+    let det = match detected {
+        None => "not reported (firmware too old)".to_string(),
+        Some(hidcast_proto::os_detect::TargetOs::Unknown) => "unknown (no pattern matched yet)".to_string(),
+        Some(o) => format!("{} (detected)", os_name(o)),
+    };
+    match set {
+        Some(o) => format!("{} (set with `receivers set-os`; detected: {det})", os_name(o)),
+        None => det,
+    }
+}
+
+fn os_fingerprint(s: &SelectArgs) -> Result<()> {
+    use hidcast_proto::os_detect::classify;
+    let r = Receiver::open(s.serial.as_deref())?;
+    let fp = match r.get_os_fingerprint() {
+        Err(hidcast_flash::Error::Refused(_)) => {
+            bail!("the receiver refused: only dev firmware serves the fingerprint (`./firmware/build.sh` without --release)")
+        }
+        other => other.context("reading the OS fingerprint")?,
+    };
+    println!("verdict:      {:?} (QMK running guess: {:?})", classify(&fp), fp.qmk_guess());
+    println!("enumeration:  {} SETUPs, {} merged bus resets, configured: {}", fp.setups, fp.resets, fp.configured);
+    println!("strings:      {} requests (wLength 0x02 x{}, 0x04 x{}, 0xFF x{}), last wLength {}", fp.str_reqs, fp.str_02, fp.str_04, fp.str_ff, fp.str_last_len);
+    println!("MS OS:        2.0 set x{}, 1.0 string x{}, BOS x{}", fp.msos2, fp.msos1, fp.bos_reqs);
+    let len = |v: Option<u16>| v.map(|l| l.to_string()).unwrap_or_else(|| "-".into());
+    println!("device desc:  x{} (first wLength {})", fp.dev_desc_reqs, len(fp.first_dev_desc_len));
+    println!("config desc:  x{} (first wLength {}), qualifier x{}", fp.config_reqs, len(fp.first_config_len), fp.qualifier_reqs);
+    println!("HID report:   x{} (first wLength {})", fp.report_desc_reqs, len(fp.first_report_desc_len));
+    println!("other:        GET_STATUS x{}, SET_ADDRESS x{}, SET_IDLE x{}", fp.get_status, fp.set_address, fp.set_idle);
+    println!("protocol:     boot {}, report {}", fp.boot_protocol, fp.report_protocol);
+    println!("first {} SETUPs (bmRequestType bRequest wValue wLength):", fp.first.len());
+    for (i, rec) in fp.first.iter().enumerate() {
+        if rec.is_reset() {
+            println!("  {i:>2}  -- bus reset --");
+        } else {
+            println!("  {i:>2}  {:02x} {:02x} {:04x} {:>4}", rec.request_type, rec.request, rec.value, rec.length);
+        }
+    }
+    Ok(())
+}
+
 fn info(s: &SelectArgs, store: &KeyStore) -> Result<()> {
     let r = Receiver::open(s.serial.as_deref())?;
     let i = r.get_info()?;
@@ -658,13 +713,15 @@ fn info(s: &SelectArgs, store: &KeyStore) -> Result<()> {
         i.last_reset.resetreas,
         if i.last_reset.panic { ", panic marker" } else { "" }
     );
+    let meta = i.dev_id.and_then(|id| store.find_by_dev_id(id).ok().flatten());
     match i.dev_id {
         Some(id) => {
-            let name = store.find_by_dev_id(id).ok().flatten().map(|m| m.name);
-            println!("dev_id:   {} ({})", dev_id_hex(id), name.as_deref().unwrap_or("not in key store"));
+            println!("dev_id:   {} ({})", dev_id_hex(id), meta.as_ref().map(|m| m.name.as_str()).unwrap_or("not in key store"));
         }
         None => println!("dev_id:   none (unprovisioned)"),
     }
+    // The OS of whatever this receiver is plugged into: here, this computer.
+    println!("Target OS: {}", target_os_line(i.target_os, meta.as_ref().and_then(crate::store::os_override)));
     Ok(())
 }
 
@@ -676,12 +733,16 @@ fn receivers(cmd: &ReceiversCmd, store: &KeyStore) -> Result<()> {
                 println!("No receivers. Provision one with `hidcast flash`.");
             }
             for r in l {
+                let os = crate::store::os_override(&r).map(crate::controller::target::os_name).unwrap_or("auto");
+                let swap = crate::controller::SwapSetting::from_stored(r.swap_cmd_ctrl).id();
                 println!(
-                    "{}  {:<20} {:<10} layout {:<10} created {}",
+                    "{}  {:<20} {:<10} layout {:<10} os {:<8} swap {:<5} created {}",
                     r.dev_id,
                     r.name,
                     r.board,
                     effective_layout(&r).name(),
+                    os,
+                    swap,
                     r.created
                 );
             }
@@ -698,6 +759,31 @@ fn receivers(cmd: &ReceiversCmd, store: &KeyStore) -> Result<()> {
             let l: hidcast_link::Layout = layout.parse()?;
             let r = store.set_layout(receiver, l)?;
             println!("{:?} now types with layout {}", r.name, l);
+        }
+        ReceiversCmd::SetOs { receiver, os } => {
+            use crate::controller::target::{OVERRIDE_CHOICES, os_name, parse_override};
+            let o = parse_override(os)
+                .filter(|o| OVERRIDE_CHOICES.contains(o))
+                .ok_or_else(|| anyhow!("unknown OS {os:?}: use auto, windows, mac or linux"))?;
+            let r = store.set_target_os(receiver, o)?;
+            match o {
+                Some(o) => println!("{:?}: the target computer runs {} (not detected)", r.name, os_name(o)),
+                None => println!("{:?}: the target computer's OS is detected automatically", r.name),
+            }
+        }
+        ReceiversCmd::SetSwap { receiver, swap } => {
+            use crate::controller::SwapSetting;
+            let v = SwapSetting::parse(swap).ok_or_else(|| anyhow!("unknown value {swap:?}: use auto, on or off"))?;
+            let r = store.set_swap(receiver, v.to_stored())?;
+            println!(
+                "{:?}: ⌘/Ctrl swap {}",
+                r.name,
+                match v {
+                    SwapSetting::Auto => "automatic (on when a Mac controls a Windows or Linux PC)",
+                    SwapSetting::On => "on",
+                    SwapSetting::Off => "off",
+                }
+            );
         }
     }
     Ok(())
@@ -834,6 +920,11 @@ fn confirm(q: &str) -> Result<bool> {
     Ok(matches!(line.trim(), "y" | "Y" | "yes" | "Yes"))
 }
 
+/// A macro's `os = [...]` as "Windows, Linux", if limited.
+fn os_list(m: &hidcast_macros::Macro) -> Option<String> {
+    m.os.as_ref().map(|l| l.iter().map(|o| crate::controller::target::os_name(*o)).collect::<Vec<_>>().join(", "))
+}
+
 fn macros_cmd(cmd: &MacrosCmd, path: &Path, store: &KeyStore) -> Result<()> {
     use hidcast_macros::{describe, soft_key_groups, soft_keys, validate, write_template};
     let source = |from_file: bool| {
@@ -849,10 +940,21 @@ fn macros_cmd(cmd: &MacrosCmd, path: &Path, store: &KeyStore) -> Result<()> {
             println!("Wrote example macros to {}. Edit it, then run `hidcast macros check`.", path.display());
         }
         MacrosCmd::SoftKeys => {
-            for g in soft_key_groups() {
-                println!("{g}:");
-                for k in soft_keys().iter().filter(|k| k.group == *g) {
-                    println!("  {:<18} --soft {:?}", k.label, k.chord);
+            use hidcast_macros::TargetOs;
+            for (title, os) in [
+                ("Windows (and unknown targets)", TargetOs::Windows),
+                ("Mac", TargetOs::MacOs),
+                ("Linux", TargetOs::Linux),
+                ("BIOS / UEFI", TargetOs::Bios),
+            ] {
+                println!("== {title} ==");
+                let keys = soft_keys(os);
+                for g in soft_key_groups(os) {
+                    println!("{g}:");
+                    for k in keys.iter().filter(|k| k.group == *g) {
+                        let hint = if k.hint.is_empty() { String::new() } else { format!("  ({})", k.hint) };
+                        println!("  {:<18} --soft {:?}{hint}", k.label, k.chord);
+                    }
                 }
             }
         }
@@ -870,9 +972,10 @@ fn macros_cmd(cmd: &MacrosCmd, path: &Path, store: &KeyStore) -> Result<()> {
                 let slot = m.slot.map(|s| format!("[{s}]")).unwrap_or_else(|| "   ".into());
                 let targets = m.targets.as_ref().map(|t| t.join(", ")).unwrap_or_else(|| "all receivers".into());
                 println!(
-                    "  {slot} {:<24} {} step(s), {targets}{}",
+                    "  {slot} {:<24} {} step(s), {targets}{}{}",
                     m.name,
                     m.steps.len(),
+                    os_list(m).map(|o| format!(", {o} only")).unwrap_or_default(),
                     if m.confirm { ", asks first" } else { "" }
                 );
             }
@@ -886,6 +989,7 @@ fn macros_cmd(cmd: &MacrosCmd, path: &Path, store: &KeyStore) -> Result<()> {
                 println!("  command layer: hotkey prefix, then {s}");
             }
             println!("  receivers: {}", m.targets.as_ref().map(|t| t.join(", ")).unwrap_or_else(|| "all".into()));
+            println!("  target OS: {}", os_list(m).unwrap_or_else(|| "any".into()));
             println!("  confirm: {}", if m.confirm { "always asks before running" } else { "no" });
             println!("  sends:");
             for (i, line) in describe(m).iter().enumerate() {
@@ -984,6 +1088,21 @@ mod tests {
         assert_eq!(send(&["send", "--text", "x", "--layout", "en-US"]), hidcast_link::Layout::EnUs);
         assert!(run(base(&["receivers", "set-layout", "bench-1", "de-DE"])).is_err());
         assert!(run(base(&["receivers", "list"])).is_ok());
+
+        // Target OS and the ⌘/Ctrl swap.
+        let meta = || store.find("bench-1").unwrap();
+        run(base(&["receivers", "set-os", "bench-1", "mac"])).unwrap();
+        assert_eq!(crate::store::os_override(&meta()), Some(hidcast_proto::os_detect::TargetOs::MacOs));
+        run(base(&["receivers", "set-os", "bench-1", "auto"])).unwrap();
+        assert_eq!(meta().target_os_override, None);
+        assert!(run(base(&["receivers", "set-os", "bench-1", "bios"])).is_err(), "detected only, not settable");
+        assert!(run(base(&["receivers", "set-os", "bench-1", "beos"])).is_err());
+        run(base(&["receivers", "set-swap", "bench-1", "off"])).unwrap();
+        assert_eq!(meta().swap_cmd_ctrl, Some(false));
+        run(base(&["receivers", "set-swap", "bench-1", "auto"])).unwrap();
+        assert_eq!(meta().swap_cmd_ctrl, None);
+        assert!(run(base(&["receivers", "set-swap", "bench-1", "sometimes"])).is_err());
+        assert_eq!(meta().layout.as_deref(), Some("en-GB"), "other settings kept");
         std::fs::remove_dir_all(&d).ok();
     }
 

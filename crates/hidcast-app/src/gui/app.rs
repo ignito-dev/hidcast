@@ -6,7 +6,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::base::Selectable as _;
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::switch::Switch;
@@ -22,7 +23,11 @@ use super::route::{self, Route, RouteMode};
 use super::theme::{self, Palette, size};
 use super::widgets::{self, CapOn, CapSize, keycap, keycaps};
 use crate::controller::macros::{SoftKeyEntry, soft_key_groups, soft_keys};
-use crate::controller::{ControllerHandle, KeyBackend, KeyPlatform, MacroView, PermissionProblem, Phase, UiCommand, UiState, banner, copy};
+use crate::controller::target::OVERRIDE_CHOICES;
+use crate::controller::{
+    ControllerHandle, KeyBackend, KeyPlatform, MacroView, PermissionProblem, Phase, SwapSetting, TargetOs, UiCommand, UiState, banner,
+    copy,
+};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::radio::Radio;
 use hidcast_link::Layout;
@@ -113,8 +118,6 @@ pub struct HidcastView {
     muted: bool,
     prev_phase: Option<Phase>,
     title: String,
-    soft: Vec<SoftKeyEntry>,
-    groups: Vec<String>,
     more_keys: bool,
     flow: Flow,
     started: Instant,
@@ -154,8 +157,6 @@ impl HidcastView {
             muted: false,
             prev_phase: None,
             title: String::new(),
-            soft: soft_keys(),
-            groups: soft_key_groups(),
             more_keys: false,
             flow: Flow { from: f, to: f, at: Instant::now() },
             started: Instant::now(),
@@ -435,6 +436,7 @@ impl HidcastView {
         let ks = s.key_store.clone();
         let pp = *p;
         let view2 = cx.entity().downgrade();
+        let target_rows = s.target_dev_id.map(|id| target_settings(&self.cmd, id, s));
         Popover::new("settings")
             .anchor(Anchor::TopRight)
             .default_open(self.settings_open)
@@ -455,7 +457,7 @@ impl HidcastView {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .w(px(300.))
+                    .w(px(320.))
                     .p(px(4.))
                     .child(row("Take or return control", keycaps(&caps, CapSize::Small, CapOn::Surface, &pp).into_any_element()))
                     .child(
@@ -476,6 +478,7 @@ impl HidcastView {
                     .when_some(target.clone(), |d, t| {
                         d.child(row("Keyboard layout", div().text_color(pp.muted).child(format!("{layout} on {t}")).into_any_element()))
                     })
+                    .when_some(target_rows.clone(), |d, rows| d.child(widgets::hairline(&pp)).child(rows.render(&pp)))
                     .child(widgets::hairline(&pp))
                     .child(div().text_color(pp.text).child("Where keys are kept"))
                     .child({
@@ -539,6 +542,7 @@ impl HidcastView {
     fn hero(&self, s: &UiState, p: &Palette) -> impl IntoElement {
         let captured = banner::is_captured(&s.phase);
         let mode = match s.phase {
+            _ if copy::local_is_target(s) => RouteMode::Local,
             Phase::Captured | Phase::CommandLayer => RouteMode::Captured,
             Phase::Released | Phase::AutoReleased { .. } if s.link_up => RouteMode::Released,
             _ => RouteMode::Searching,
@@ -734,42 +738,36 @@ impl HidcastView {
         ))
     }
 
-    fn soft_button(&self, id: impl Into<ElementId>, label: &str, chord: &SoftKeyEntry, enabled: bool) -> Button {
+    fn soft_button(&self, id: impl Into<ElementId>, k: &SoftKeyEntry, enabled: bool) -> Button {
         let cmd = self.cmd.clone();
-        let keys = chord.chord.clone();
+        let keys = k.chord.clone();
         Button::new(id)
             .outline()
             .small()
-            .label(label.to_string())
+            .label(k.label.clone())
             .disabled(!enabled)
+            .when(!k.hint.is_empty(), |b| b.tooltip(k.hint.clone()))
             .on_click(move |_, _, _| cmd.send(UiCommand::SendSoftKey(keys.clone())))
     }
 
     fn send_keys(&self, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let on = s.link_up;
-        let primary: Vec<(String, &SoftKeyEntry)> = copy::PRIMARY_SOFT_KEYS
-            .iter()
-            .filter_map(|(lbl, shown)| self.soft.iter().find(|k| k.label == *lbl).map(|k| (shown.to_string(), k)))
-            .collect();
+        let os = s.effective_os;
+        let soft = soft_keys(os);
+        let primary: Vec<&SoftKeyEntry> = soft.iter().filter(|k| k.primary).collect();
         let mut col = div()
             .flex()
             .flex_col()
             .py(px(20.))
             .child(widgets::heading("Send keys", p))
-            .child(
-                div()
-                    .mt(px(2.))
-                    .text_size(px(size::SMALL))
-                    .text_color(p.muted)
-                    .child("Sends a key combination once, without taking control."),
-            )
+            .child(div().mt(px(2.)).text_size(px(size::SMALL)).text_color(p.muted).child(copy::soft_keys_note(s)))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(8.))
                     .mt(px(12.))
-                    .children(primary.iter().map(|(shown, k)| self.soft_button(SharedString::from(format!("sk-{}", k.label)), shown, k, on))),
+                    .children(primary.iter().map(|k| self.soft_button(SharedString::from(format!("sk-{}", k.label)), k, on))),
             );
         let open = self.more_keys;
         col = col.child(
@@ -787,14 +785,17 @@ impl HidcastView {
             ),
         );
         if open {
-            let shown: Vec<&str> = copy::PRIMARY_SOFT_KEYS.iter().map(|(l, _)| *l).collect();
-            for g in &self.groups {
-                let keys: Vec<&SoftKeyEntry> =
-                    self.soft.iter().filter(|k| &k.group == g && !shown.contains(&k.label.as_str())).collect();
+            for g in soft_key_groups(os) {
+                // Not again what the primary row already sends (BIOS F2 / F10…).
+                let keys: Vec<&SoftKeyEntry> = soft
+                    .iter()
+                    .filter(|k| k.group == g && !k.primary && !primary.iter().any(|pk| pk.chord == k.chord))
+                    .collect();
                 if keys.is_empty() {
                     continue;
                 }
-                let title = if g == "System" { "More system keys".to_string() } else { g.clone() };
+                let first_group = soft.first().is_some_and(|k| k.group == g);
+                let title = if first_group { format!("More {} keys", g.to_lowercase()) } else { g.clone() };
                 col = col.child(
                     div()
                         .flex()
@@ -803,7 +804,7 @@ impl HidcastView {
                         .mt(px(14.))
                         .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(title))
                         .child(div().flex().flex_wrap().gap(px(6.)).children(keys.into_iter().map(|k| {
-                            self.soft_button(SharedString::from(format!("sk-{}", k.label)), &k.label, k, on)
+                            self.soft_button(SharedString::from(format!("sk-{}-{}", k.group, k.label)), k, on)
                         }))),
                 );
             }
@@ -1340,7 +1341,109 @@ impl HidcastView {
                     .children(usb.into_iter().map(|t| div().child(t)))
             })
             .child(div().flex_1())
+            .when_some(copy::swap_hint(s), |d, h| {
+                d.child(
+                    div()
+                        .id("swap-hint")
+                        .child(h)
+                        .tooltip(|window, cx| Tooltip::new("Only for what you type while in control. Change it in settings.").build(window, cx)),
+                )
+            })
             .when(s.target.is_some(), |d| d.child(div().child(s.layout.name().to_string())))
             .child(div().font_features(theme::tabular()).child(format!("HIDCast {}", env!("CARGO_PKG_VERSION"))))
+    }
+}
+
+// ------------------------------------------------------- target settings ---
+
+/// "Target computer" and "Swap ⌘ and Ctrl" for one receiver: the settings
+/// popover and the local receiver panel. Owned data, so it can move into
+/// the popover's content closure.
+#[derive(Clone)]
+pub struct TargetSettings {
+    cmd: Cmd,
+    dev_id: u64,
+    os_override: Option<TargetOs>,
+    /// The line under the OS choices.
+    os_note: String,
+    swap: SwapSetting,
+    swap_title: &'static str,
+    swap_note: String,
+}
+
+pub fn target_settings(cmd: &Cmd, dev_id: u64, s: &UiState) -> TargetSettings {
+    TargetSettings {
+        cmd: cmd.clone(),
+        dev_id,
+        os_override: s.os_override,
+        os_note: copy::os_choice_note(s.os_override, s.target_os),
+        swap: s.swap_setting,
+        swap_title: copy::swap_title(s.platform),
+        swap_note: copy::swap_note(s),
+    }
+}
+
+impl TargetSettings {
+    /// A receiver plugged in here (the local panel): only its stored
+    /// settings mean anything, since what it detects now is this computer.
+    pub fn stored(cmd: &Cmd, dev_id: u64, os_override: Option<TargetOs>, swap: SwapSetting, platform: KeyPlatform) -> Self {
+        let note = match swap {
+            SwapSetting::Auto if platform == KeyPlatform::Mac => "Automatic: on when it controls a Windows or Linux PC.".to_string(),
+            SwapSetting::Auto => "Automatic: on only when a Mac controls a PC.".to_string(),
+            SwapSetting::On => "On.".to_string(),
+            SwapSetting::Off => "Off.".to_string(),
+        };
+        TargetSettings {
+            cmd: cmd.clone(),
+            dev_id,
+            os_override,
+            os_note: match os_override {
+                None => "Detected from USB once it is plugged into the target.".into(),
+                Some(o) => format!("Always {}.", copy::os_choice(Some(o))),
+            },
+            swap,
+            swap_title: copy::swap_title(platform),
+            swap_note: note,
+        }
+    }
+
+    pub fn render(&self, p: &Palette) -> Div {
+        let note = |t: String| div().text_size(px(size::SMALL)).text_color(p.muted).child(t);
+        let (cmd, id) = (self.cmd.clone(), self.dev_id);
+        let os = ButtonGroup::new(("target-os", id))
+            .outline()
+            .small()
+            .children(OVERRIDE_CHOICES.iter().enumerate().map(|(i, o)| {
+                Button::new(("os", i)).label(copy::os_choice(*o)).selected(self.os_override == *o)
+            }))
+            .on_click(move |ix: &Vec<usize>, _, _| {
+                if let Some(&i) = ix.first() {
+                    cmd.send(UiCommand::SetTargetOs { dev_id: id, os: OVERRIDE_CHOICES[i] });
+                }
+            });
+        let cmd = self.cmd.clone();
+        let swap = ButtonGroup::new(("swap", id))
+            .outline()
+            .small()
+            .children(SwapSetting::ALL.iter().enumerate().map(|(i, v)| {
+                Button::new(("swap", i)).label(copy::swap_choice(*v)).selected(self.swap == *v)
+            }))
+            .on_click(move |ix: &Vec<usize>, _, _| {
+                if let Some(&i) = ix.first() {
+                    cmd.send(UiCommand::SetSwap { dev_id: id, swap: SwapSetting::ALL[i] });
+                }
+            });
+        let label = |t: &'static str| div().text_color(p.text).child(t);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(label("Target computer"))
+            .child(div().flex().child(os))
+            .child(note(self.os_note.clone()))
+            .child(div().h(px(4.)))
+            .child(label(self.swap_title))
+            .child(div().flex().child(swap))
+            .child(note(self.swap_note.clone()))
     }
 }

@@ -98,11 +98,28 @@ pub const PHASES: &[&str] = &[
     "flashing",
     "flash-done",
     "settings-keys",
+    "released-windows",
+    "released-mac",
+    "released-bios",
+    "swap-active",
+    "settings-target",
 ];
 
 /// States that change only the hero: their "Send keys" heading must sit at
 /// the same y (checked by `scripts/check-hero.py`).
-pub const HERO_STATES: &[&str] = &["released", "captured", "command", "auto", "searching", "searching-long", "macro"];
+pub const HERO_STATES: &[&str] = &[
+    "released",
+    "captured",
+    "command",
+    "auto",
+    "searching",
+    "searching-long",
+    "macro",
+    "released-windows",
+    "released-mac",
+    "released-bios",
+    "swap-active",
+];
 
 /// States with the receiver panel: also rendered tall (`<phase>-tall-<tag>.png`)
 /// so the whole panel shows.
@@ -201,7 +218,7 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
                 "confirm" => Some("confirm"),
                 "focus" => Some("focus"),
                 "more" => Some("more"),
-                "settings" => Some("settings"),
+                "settings" | "settings-target" => Some("settings"),
                 "settings-keys" => Some("settings-keys"),
                 _ => None,
             };
