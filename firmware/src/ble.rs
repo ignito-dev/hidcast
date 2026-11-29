@@ -175,26 +175,62 @@ pub fn start(
     static MEM: StaticCell<sdc::Mem<SDC_MEM>> = StaticCell::new();
     let rng = RNG_CELL.init(HwRng::new(rng_p));
 
-    let builder = sdc::Builder::new()
-        .and_then(|b| b.central_count(0))
-        .and_then(|b| b.peripheral_count(1))
-        .map(|b| b.support_adv().support_peripheral().support_dle_peripheral().support_le_2m_phy())
-        .map(|b| b.support_phy_update_peripheral())
-        .and_then(|b| b.buffer_cfg(LL_PAYLOAD, LL_PAYLOAD, SDC_TX_BUFFERS, SDC_RX_BUFFERS))
-        .map_err(|_| ())?;
+    // Each step tagged so a failure is visible in the `usb-log` stage logger.
+    fn fail<E: core::fmt::Debug>(code: u8) -> impl FnOnce(E) {
+        move |_e| {
+            crate::dlog!("sdc: builder step 0x{:02x} failed: {:?}", code, _e);
+            stage(code);
+        }
+    }
+    let builder = sdc::Builder::new().map_err(fail(0x90))?;
+    // No central_count(): the peripheral-only SDC library rejects that config
+    // type outright (verified on hardware: step 0x91 failed).
+    let builder = builder.peripheral_count(1).map_err(fail(0x92))?;
+    let builder = builder.support_adv().support_peripheral().support_dle_peripheral().support_le_2m_phy();
+    let builder = builder.support_phy_update_peripheral();
+    let builder =
+        builder.buffer_cfg(LL_PAYLOAD, LL_PAYLOAD, SDC_TX_BUFFERS, SDC_RX_BUFFERS).map_err(fail(0x93))?;
+    if let Err(_e) = builder.required_memory() {
+        crate::dlog!("sdc: required_memory failed: {:?}", _e);
+    }
     if let Ok(need) = builder.required_memory() {
         crate::dlog!("sdc: needs {} bytes, have {}", need, SDC_MEM);
         if need > SDC_MEM {
+            stage(0x82);
             return Err(());
         }
     }
-    let sdc = builder.build(sdc_p, rng, mpsl, MEM.init(sdc::Mem::new())).map_err(|_| ())?;
+    let sdc = builder.build(sdc_p, rng, mpsl, MEM.init(sdc::Mem::new())).map_err(|_e| {
+        crate::dlog!("sdc: build failed {:?}", _e);
+        stage(0x83);
+    })?;
+    stage(2);
     spawner.spawn(ble_task(sdc).map_err(|_| ())?);
     Ok(())
 }
 
+/// Bring-up diagnostics: how far BLE start-up got (logged periodically in `usb-log` builds).
+/// 1 mpsl ok, 2 sdc built, 3 task started, 4 gatt ok, 5 advertise called, 6 advertising,
+/// 7 connected; 0x8x = failure at that step.
+pub static STAGE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+pub fn stage(v: u8) {
+    STAGE.store(v, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "usb-log")]
+#[embassy_executor::task]
+pub async fn stage_logger() -> ! {
+    let mut n = 0u32;
+    loop {
+        Timer::after_secs(2).await;
+        n += 1;
+        crate::dlog!("[{}] ble stage 0x{:02x}", n, STAGE.load(core::sync::atomic::Ordering::Relaxed));
+    }
+}
+
 #[embassy_executor::task]
 async fn ble_task(sdc: Ctrl) -> ! {
+    stage(3);
     static RESOURCES: StaticCell<HostResources<Pool, 1, 2>> = StaticCell::new();
     static STACK: StaticCell<BleStack> = StaticCell::new();
     static SERVER: StaticCell<Server<'static>> = StaticCell::new();
@@ -212,8 +248,12 @@ async fn ble_task(sdc: Ctrl) -> ! {
     let mut peripheral = stack.peripheral();
 
     let server: &'static Server<'static> = match Server::new_default(DEVICE_NAME) {
-        Ok(s) => SERVER.init(s),
+        Ok(s) => {
+            stage(4);
+            SERVER.init(s)
+        }
         Err(_) => loop {
+            stage(0x84);
             crate::dlog!("ble: GATT table build failed");
             Timer::after_secs(3600).await;
         },
@@ -241,6 +281,7 @@ async fn ble_task(sdc: Ctrl) -> ! {
                 }
             };
             crate::dlog!("ble: connected");
+            stage(7);
             led::set_link(Link::Connected);
             serve(stack, server, &conn, link).await;
             crate::dlog!("ble: disconnected");
@@ -256,6 +297,7 @@ async fn advertise(
     peripheral: &mut Peripheral<'static, Ctrl, Pool>,
     server: &'static Server<'static>,
 ) -> Result<Option<Conn>, ()> {
+    stage(5);
     let mut salt = [0u8; adv::SALT_LEN];
     rng::fill(&mut salt).await;
     let mfg = match keypage::get() {
@@ -291,11 +333,19 @@ async fn advertise(
             },
         )
         .await
-        .map_err(|_| ())?;
+        .map_err(|_e| {
+            crate::dlog!("ble: advertise failed {:?}", _e);
+            stage(0x86);
+        })?;
+    stage(6);
     // Dropping the advertiser on timeout stops advertising.
     match select(advertiser.accept(), Timer::after(SALT_ROTATE)).await {
         Either::First(Ok(conn)) => conn.with_attribute_server(server).map(Some).map_err(|_| ()),
-        Either::First(Err(_)) => Err(()),
+        Either::First(Err(_e)) => {
+            crate::dlog!("ble: accept failed {:?}", _e);
+            stage(0x87);
+            Err(())
+        }
         Either::Second(()) => Ok(None),
     }
 }

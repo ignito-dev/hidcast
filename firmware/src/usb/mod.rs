@@ -65,6 +65,9 @@ fn now_ms() -> u32 {
 /// software on the target PC can't keep throwing the receiver into its
 /// bootloader.
 pub fn bootloader_window_open() -> bool {
+    if cfg!(feature = "bootloader-anytime") {
+        return CONFIGURED.load(Ordering::Relaxed);
+    }
     CONFIGURED.load(Ordering::Relaxed)
         && EVER_CONFIGURED.load(Ordering::Relaxed)
         && now_ms().wrapping_sub(CONFIGURED_AT_MS.load(Ordering::Relaxed)) <= ids::ENTER_BOOTLOADER_WINDOW_MS
