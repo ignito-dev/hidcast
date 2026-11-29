@@ -196,6 +196,23 @@ fn rig() -> Rig {
     rig_with(Arc::new(Granted), vec![], |_| {})
 }
 
+/// Wait until the backend has seen exactly these grab/ungrab calls. The UI
+/// state can change a moment before the capture thread calls `set_grab`, so
+/// asserting straight after a phase change races on a busy runner.
+fn wait_grabs(be: &FakeBackend, want: &[bool]) {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = be.grabs();
+        if got == want {
+            return;
+        }
+        if Instant::now() > end {
+            panic!("timed out waiting for grabs {want:?}; got {got:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn wait(h: &ControllerHandle, what: &str, pred: impl Fn(&UiState) -> bool) -> UiState {
     let end = Instant::now() + Duration::from_secs(5);
     loop {
@@ -227,7 +244,7 @@ fn searching_to_captured_to_command_to_released() {
 
     r.be.double_tap_ralt();
     wait(&r.h, "captured", |s| s.phase == Phase::Captured);
-    assert_eq!(r.be.grabs(), [true]);
+    wait_grabs(&r.be, &[true]);
 
     // Keys go to the target.
     r.mock.clear_log();
@@ -246,7 +263,7 @@ fn searching_to_captured_to_command_to_released() {
     r.be.tap(usage::ESCAPE);
     let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
     assert!(!matches!(s.phase, Phase::AutoReleased { .. }));
-    assert_eq!(r.be.grabs(), [true, false]);
+    wait_grabs(&r.be, &[true, false]);
     assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
 }
 
@@ -260,7 +277,7 @@ fn capture_and_release_buttons() {
     // A user release is blue, not the yellow auto-release.
     let s = wait(&r.h, "released", |s| s.phase != Phase::Captured);
     assert_eq!(s.phase, Phase::Released);
-    assert_eq!(r.be.grabs(), [true, false]);
+    wait_grabs(&r.be, &[true, false]);
 }
 
 #[test]
@@ -278,7 +295,7 @@ fn link_drop_auto_releases() {
     let Phase::AutoReleased { reason, .. } = &s.phase else { unreachable!() };
     assert!(reason.contains("link"), "{reason}");
     assert_eq!(banner::banner(&s).tone, banner::Tone::Warning);
-    assert_eq!(r.be.grabs(), [true, false]);
+    wait_grabs(&r.be, &[true, false]);
     // The yellow banner times out into "searching".
     wait(&r.h, "searching", |s| s.phase == Phase::Searching);
 }
@@ -369,7 +386,7 @@ fn shutdown_releases_and_stops_backend() {
     wait(&r.h, "captured", |s| s.phase == Phase::Captured);
     let mut watch = r.h.subscribe();
     r.h.shutdown();
-    assert_eq!(r.be.grabs(), [true, false]);
+    wait_grabs(&r.be, &[true, false]);
     assert!(*r.be.stopped.lock().unwrap());
     assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
     assert!(watch.borrow_and_update().stopped);
@@ -771,7 +788,7 @@ fn target_appearing_locally_force_releases() {
     let Phase::AutoReleased { reason, .. } = &s.phase else { unreachable!() };
     assert!(reason.contains("plugged into this computer"), "{reason}");
     assert_eq!(copy::auto_release_text(reason, KeyPlatform::Other), *reason);
-    assert_eq!(r.be.grabs(), [true, false]);
+    wait_grabs(&r.be, &[true, false]);
 }
 
 #[test]
