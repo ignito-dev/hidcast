@@ -15,7 +15,7 @@ board="${1:-nicenano}"
 shift || true
 extra=("$@")
 
-features="board-${board},test-mode,panic-bootloader"
+features="board-${board},test-mode,panic-bootloader,bootloader-anytime"
 for f in "${extra[@]+"${extra[@]}"}"; do features="${features},${f}"; done
 
 cargo build --release --no-default-features --features "${features}"

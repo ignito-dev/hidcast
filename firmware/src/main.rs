@@ -88,8 +88,13 @@ async fn main(spawner: Spawner) {
     let mpsl: Option<&'static MultiprotocolServiceLayer<'static>> =
         MultiprotocolServiceLayer::new(mpsl_p, Irqs, ble::lfclk_cfg()).ok().map(|m| &*MPSL.init(m));
     if let Some(m) = mpsl {
+        ble::stage(1);
         spawner.spawn(ble::mpsl_task(m).unwrap());
+    } else {
+        ble::stage(0x81);
     }
+    #[cfg(feature = "usb-log")]
+    spawner.spawn(ble::stage_logger().unwrap());
     // USB needs the 32 MHz crystal running the whole time. The guard lives
     // in this (never-returning) frame, so it is never released.
     let _hfxo = match mpsl {
