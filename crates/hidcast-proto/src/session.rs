@@ -167,12 +167,16 @@ pub struct HostEndpoint {
     dev_id: u64,
     psk: Psk,
     host_nonce: [u8; NONCE_LEN],
+    /// Exactly one Challenge (or Reject) is accepted per `start()`. Accepting
+    /// a second one would re-derive the same keys (same Nh, replayed Nd) and
+    /// restart the counter at 0, i.e. nonce reuse.
+    awaiting_challenge: bool,
     state: State,
 }
 
 impl HostEndpoint {
     pub fn new(dev_id: u64, psk: Psk) -> Self {
-        Self { dev_id, psk, host_nonce: [0; NONCE_LEN], state: State::Idle }
+        Self { dev_id, psk, host_nonce: [0; NONCE_LEN], awaiting_challenge: false, state: State::Idle }
     }
 
     pub fn is_active(&self) -> bool {
@@ -183,18 +187,25 @@ impl HostEndpoint {
     pub fn start<'a>(&mut self, nonce: &[u8; NONCE_LEN], out: &'a mut [u8]) -> Result<&'a [u8], SessionError> {
         self.state = State::Idle;
         self.host_nonce = *nonce;
+        self.awaiting_challenge = true;
         let hello = HandshakeH2D::Hello { proto: PROTO_VERSION, dev_id: self.dev_id, nonce: *nonce };
         Ok(encode_handshake(&hello, out)?)
     }
 
     pub fn on_frame(&mut self, frame: &mut [u8], out: &mut [u8]) -> Result<Processed<DeviceMsg>, SessionError> {
         match kind(frame)? {
+            // Plaintext handshake frames are unauthenticated: only accept one
+            // in reply to our own Hello, never mid-session (a forged Reject
+            // must not tear down an active session either).
+            KIND_HANDSHAKE if !self.awaiting_challenge => Err(SessionError::UnexpectedMessage),
             KIND_HANDSHAKE => match decode_handshake::<HandshakeD2H>(frame)? {
                 HandshakeD2H::Reject(r) => {
+                    self.awaiting_challenge = false;
                     self.state = State::Idle;
                     Err(SessionError::Rejected(r))
                 }
                 HandshakeD2H::Challenge { proto, nonce } => {
+                    self.awaiting_challenge = false;
                     if proto != PROTO_VERSION {
                         return Err(SessionError::Rejected(RejectReason::Version(proto)));
                     }
@@ -314,6 +325,38 @@ mod tests {
         let mut confirm = a[..p.reply_len].to_vec();
         assert!(matches!(dev.on_frame(&mut confirm, &[3; 32], &mut b), Err(SessionError::Frame(_))));
         assert!(!dev.is_active());
+    }
+
+    #[test]
+    fn replayed_challenge_cannot_reset_counters() {
+        let mut host = HostEndpoint::new(ID, PSK);
+        let mut dev = DeviceEndpoint::new(Some(KeyPage { dev_id: ID, psk: PSK }));
+        let mut a = [0u8; MAX_FRAME_LEN];
+        let mut b = [0u8; MAX_FRAME_LEN];
+        let mut hello = host.start(&[1; 32], &mut a).unwrap().to_vec();
+        let p = dev.on_frame(&mut hello, &[2; 32], &mut b).unwrap();
+        let challenge = b[..p.reply_len].to_vec();
+        let p = host.on_frame(&mut challenge.clone(), &mut a).unwrap();
+        let mut confirm = a[..p.reply_len].to_vec();
+        let p = dev.on_frame(&mut confirm, &[3; 32], &mut b).unwrap();
+        let dconfirm = b[..p.reply_len].to_vec();
+        host.on_frame(&mut dconfirm.clone(), &mut a).unwrap();
+        assert!(host.is_active());
+        let f1 = host.seal(&HostMsg::Heartbeat, &mut a).unwrap().to_vec();
+
+        // Attacker replays the Challenge (and Confirm) mid-session.
+        assert_eq!(host.on_frame(&mut challenge.clone(), &mut a), Err(SessionError::UnexpectedMessage));
+        assert!(host.is_active());
+        let f2 = host.seal(&HostMsg::Heartbeat, &mut a).unwrap().to_vec();
+        assert_ne!(f1[1..5], f2[1..5], "counter must keep increasing");
+
+        // A forged Reject mid-session is ignored too.
+        let mut rej = [0u8; MAX_FRAME_LEN];
+        let mut r = crate::frame::encode_handshake(&HandshakeD2H::Reject(RejectReason::UnknownDevice), &mut rej)
+            .unwrap()
+            .to_vec();
+        assert_eq!(host.on_frame(&mut r, &mut a), Err(SessionError::UnexpectedMessage));
+        assert!(host.is_active());
     }
 
     #[test]

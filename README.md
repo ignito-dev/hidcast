@@ -49,6 +49,9 @@ cargo run -p hidcast-app                           # the app window
 cargo run -p hidcast-app -- connect                # same, terminal only
 ```
 
+> After each flash macOS shows **"Disk Not Ejected Properly: NICENANO"**. That's expected: the
+> bootloader restarts the moment the last block arrives, so the drive vanishes without an eject.
+
 > **Don't run `connect` with the dongle plugged into the same computer.** The app would capture
 > what the dongle types and send it straight back.
 
