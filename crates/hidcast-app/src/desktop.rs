@@ -110,7 +110,7 @@ mod login {
     mod mac {
         use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
-        const LABEL: &str = "io.hidcast.HIDCast";
+        const LABEL: &str = "dev.ignito.hidcast.login";
 
         fn service() -> Option<objc2::rc::Retained<SMAppService>> {
             // Only from the bundle, and only where the class exists (13+).
