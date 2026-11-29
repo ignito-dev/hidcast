@@ -1,6 +1,7 @@
 //! `hidcast` binary entry point. All logic lives in the library modules.
 
 mod cli;
+mod control;
 mod firmware;
 mod store;
 

@@ -1,0 +1,316 @@
+//! btleplug implementation: scanning, tag matching and the BLE [`Transport`].
+//!
+//! Receivers are identified by their advertisement tag (HMAC over a rotating
+//! salt with the PSK, see [`hidcast_proto::adv`]), never by MAC address:
+//! macOS hides addresses and the firmware may use a random one.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use btleplug::api::{Central, CentralEvent, CentralState, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType};
+use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
+use futures::StreamExt;
+use hidcast_proto::adv::{self, COMPANY_ID, MFG_DATA_LEN, RX_CHAR_UUID, SERVICE_UUID, TX_CHAR_UUID};
+use hidcast_proto::crypto::Psk;
+use hidcast_proto::frame::MIN_ATT_MTU;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep_until};
+use uuid::Uuid;
+
+use crate::transport::{Connection, Connector, Transport};
+use crate::{LinkError, Result};
+
+pub const SERVICE: Uuid = Uuid::from_u128(SERVICE_UUID);
+pub const TX_CHAR: Uuid = Uuid::from_u128(TX_CHAR_UUID);
+pub const RX_CHAR: Uuid = Uuid::from_u128(RX_CHAR_UUID);
+
+/// What a scanned HIDCast receiver turned out to be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FoundKind {
+    /// Its tag matches the PSK of this known receiver.
+    Known { dev_id: u64 },
+    /// Advertises the "no key" marker (zero salt and tag).
+    Unprovisioned,
+    /// A HIDCast receiver whose key we don't hold (or that speaks another
+    /// protocol version, or whose manufacturer data hasn't arrived yet).
+    Unknown { proto: Option<u8> },
+}
+
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub kind: FoundKind,
+    pub rssi: Option<i16>,
+    pub local_name: Option<String>,
+    /// Platform peripheral handle (pass to [`BleConnector::with_peripheral`]).
+    pub id: PeripheralId,
+}
+
+/// The first Bluetooth adapter.
+pub async fn adapter() -> Result<Adapter> {
+    let manager = Manager::new().await?;
+    let a = manager.adapters().await?.into_iter().next().ok_or(LinkError::NoAdapter)?;
+    match a.adapter_state().await {
+        Ok(CentralState::PoweredOff) => return Err(LinkError::Ble("Bluetooth is turned off".into())),
+        Ok(s) => log::debug!("adapter state {s:?}"),
+        Err(e) => log::debug!("adapter state unavailable: {e}"),
+    }
+    Ok(a)
+}
+
+/// Classify one advertisement's HIDCast manufacturer data.
+pub fn classify(mfg: Option<&[u8]>, known: &[(u64, Psk)]) -> FoundKind {
+    let Some(d) = mfg else { return FoundKind::Unknown { proto: None } };
+    if let Some((id, _)) = known.iter().find(|(_, psk)| adv::matches(psk, d)) {
+        return FoundKind::Known { dev_id: *id };
+    }
+    if d.len() >= MFG_DATA_LEN && d[0] == hidcast_proto::PROTO_VERSION && d[1..MFG_DATA_LEN].iter().all(|&b| b == 0) {
+        return FoundKind::Unprovisioned;
+    }
+    FoundKind::Unknown { proto: d.first().copied() }
+}
+
+/// Scan for HIDCast receivers for `timeout`, matching each against the
+/// `known` (dev_id, PSK) pairs.
+pub async fn scan(known: &[(u64, Psk)], timeout: Duration) -> Result<Vec<Found>> {
+    let a = adapter().await?;
+    scan_with(&a, known, timeout, None).await
+}
+
+/// Like [`scan`] on a given adapter; with `stop_on`, returns as soon as that
+/// receiver is seen.
+pub async fn scan_with(
+    adapter: &Adapter,
+    known: &[(u64, Psk)],
+    timeout: Duration,
+    stop_on: Option<u64>,
+) -> Result<Vec<Found>> {
+    let mut events = adapter.events().await?;
+    adapter.start_scan(ScanFilter { services: vec![SERVICE] }).await?;
+    let deadline = Instant::now() + timeout;
+    let mut found: HashMap<PeripheralId, Found> = HashMap::new();
+
+    // Peripherals the OS already knows about from earlier scans.
+    if let Ok(ps) = adapter.peripherals().await {
+        for p in ps {
+            consider(&p, known, &mut found).await;
+        }
+    }
+    let done = |found: &HashMap<PeripheralId, Found>| {
+        stop_on.is_some_and(|want| found.values().any(|f| f.kind == FoundKind::Known { dev_id: want }))
+    };
+    while !done(&found) {
+        tokio::select! {
+            ev = events.next() => {
+                let Some(ev) = ev else { break };
+                let id = match ev {
+                    CentralEvent::DeviceDiscovered(id)
+                    | CentralEvent::DeviceUpdated(id)
+                    | CentralEvent::ManufacturerDataAdvertisement { id, .. }
+                    | CentralEvent::ServicesAdvertisement { id, .. }
+                    | CentralEvent::RssiUpdate { id, .. } => id,
+                    _ => continue,
+                };
+                if let Ok(p) = adapter.peripheral(&id).await {
+                    consider(&p, known, &mut found).await;
+                }
+            }
+            _ = sleep_until(deadline) => break,
+        }
+    }
+    if let Err(e) = adapter.stop_scan().await {
+        log::debug!("stop_scan: {e}");
+    }
+    let mut v: Vec<Found> = found.into_values().collect();
+    v.sort_by_key(|f| std::cmp::Reverse(f.rssi.unwrap_or(i16::MIN)));
+    Ok(v)
+}
+
+async fn consider(p: &Peripheral, known: &[(u64, Psk)], found: &mut HashMap<PeripheralId, Found>) {
+    let Ok(Some(props)) = p.properties().await else { return };
+    // The OS filter isn't honoured everywhere: check ourselves.
+    if !props.services.contains(&SERVICE) {
+        return;
+    }
+    let kind = classify(props.manufacturer_data.get(&COMPANY_ID).map(Vec::as_slice), known);
+    let id = p.id();
+    let entry = found.entry(id.clone()).or_insert_with(|| Found {
+        kind: kind.clone(),
+        rssi: props.rssi,
+        local_name: props.local_name.clone(),
+        id,
+    });
+    // Never downgrade a positive match (a later packet may lack mfg data).
+    if !matches!(entry.kind, FoundKind::Known { .. }) {
+        entry.kind = kind;
+    }
+    if props.rssi.is_some() {
+        entry.rssi = props.rssi;
+    }
+    if props.local_name.is_some() {
+        entry.local_name = props.local_name;
+    }
+}
+
+// --------------------------------------------------------------- connector ---
+
+/// Connects to one known receiver, rescanning for it whenever needed.
+pub struct BleConnector {
+    adapter: Adapter,
+    dev_id: u64,
+    psk: Psk,
+    peripheral: Option<PeripheralId>,
+    /// How long each connect attempt scans for the receiver (default 10 s).
+    pub scan_timeout: Duration,
+}
+
+impl BleConnector {
+    pub async fn new(dev_id: u64, psk: Psk) -> Result<Self> {
+        Ok(Self::with_adapter(adapter().await?, dev_id, psk))
+    }
+
+    pub fn with_adapter(adapter: Adapter, dev_id: u64, psk: Psk) -> Self {
+        Self { adapter, dev_id, psk, peripheral: None, scan_timeout: Duration::from_secs(10) }
+    }
+
+    /// Skip the first scan: use a peripheral already found by [`scan`].
+    pub fn with_peripheral(mut self, id: PeripheralId) -> Self {
+        self.peripheral = Some(id);
+        self
+    }
+
+    async fn find(&mut self) -> Result<Peripheral> {
+        if let Some(id) = &self.peripheral
+            && let Ok(p) = self.adapter.peripheral(id).await
+        {
+            return Ok(p);
+        }
+        let found = scan_with(&self.adapter, &[(self.dev_id, self.psk)], self.scan_timeout, Some(self.dev_id)).await?;
+        let f = found
+            .into_iter()
+            .find(|f| f.kind == FoundKind::Known { dev_id: self.dev_id })
+            .ok_or(LinkError::NotFound)?;
+        self.peripheral = Some(f.id.clone());
+        Ok(self.adapter.peripheral(&f.id).await?)
+    }
+
+    async fn open(&self, p: &Peripheral) -> Result<Connection> {
+        if !p.is_connected().await.unwrap_or(false) {
+            p.connect().await?;
+        }
+        p.discover_services().await?;
+        let chars = p.characteristics();
+        let find = |u: Uuid| -> Result<Characteristic> {
+            chars
+                .iter()
+                .find(|c| c.uuid == u && c.service_uuid == SERVICE)
+                .cloned()
+                .ok_or_else(|| LinkError::MissingCharacteristic(u.to_string()))
+        };
+        let tx = find(TX_CHAR)?;
+        let rx = find(RX_CHAR)?;
+        let mtu = p.mtu();
+        if mtu < MIN_ATT_MTU {
+            log::warn!("ATT MTU is {mtu}, below the {MIN_ATT_MTU} HIDCast needs; frames may be truncated");
+        }
+        // Get the stream before subscribing so no early notification is lost.
+        let mut notes = p.notifications().await?;
+        p.subscribe(&rx).await?;
+        let mut central = self.adapter.events().await?;
+
+        let (ntx, mut nrx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let closed = Arc::new(AtomicBool::new(false));
+        let pid = p.id();
+        let flag = closed.clone();
+        // Forward RX notifications; end the stream when the OS reports the
+        // disconnect (btleplug's notification stream doesn't end everywhere).
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    n = notes.next() => match n {
+                        Some(n) if n.uuid == RX_CHAR => {
+                            if ntx.send(n.value).is_err() { break; }
+                        }
+                        Some(_) => {}
+                        None => break,
+                    },
+                    e = central.next() => match e {
+                        Some(CentralEvent::DeviceDisconnected(id)) if id == pid => break,
+                        Some(_) => {}
+                        None => break,
+                    },
+                    _ = ntx.closed() => break,
+                }
+                if flag.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        let notifications = Box::pin(futures::stream::poll_fn(move |cx| nrx.poll_recv(cx)));
+        Ok(Connection { transport: Arc::new(BleTransport { p: p.clone(), tx, rx, closed }), notifications })
+    }
+}
+
+#[async_trait]
+impl Connector for BleConnector {
+    async fn connect(&mut self) -> Result<Connection> {
+        let p = self.find().await?;
+        match self.open(&p).await {
+            Ok(c) => Ok(c),
+            Err(e) => {
+                let _ = p.disconnect().await;
+                // The handle may be stale; rescan next time.
+                self.peripheral = None;
+                Err(e)
+            }
+        }
+    }
+}
+
+struct BleTransport {
+    p: Peripheral,
+    tx: Characteristic,
+    rx: Characteristic,
+    closed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Transport for BleTransport {
+    async fn send(&self, frame: &[u8]) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(LinkError::Closed);
+        }
+        Ok(self.p.write(&self.tx, frame, WriteType::WithoutResponse).await?)
+    }
+
+    async fn disconnect(&self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.p.unsubscribe(&self.rx).await;
+            if let Err(e) = self.p.disconnect().await {
+                log::debug!("disconnect: {e}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_adv() {
+        let psk = [7u8; 32];
+        let d = adv::encode_mfg_data(&psk, &[1, 2, 3, 4]);
+        assert_eq!(classify(Some(&d), &[(9, [1; 32]), (5, psk)]), FoundKind::Known { dev_id: 5 });
+        assert_eq!(classify(Some(&d), &[(9, [1; 32])]), FoundKind::Unknown { proto: Some(1) });
+        assert_eq!(classify(Some(&adv::encode_unprovisioned_mfg_data()), &[(5, psk)]), FoundKind::Unprovisioned);
+        assert_eq!(classify(None, &[]), FoundKind::Unknown { proto: None });
+    }
+
+    #[test]
+    fn uuids_match_proto() {
+        assert_eq!(SERVICE.to_string(), "5ea37ca7-42f4-463a-b4bd-61ea41930cce");
+    }
+}

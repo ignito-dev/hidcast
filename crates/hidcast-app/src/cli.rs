@@ -59,6 +59,12 @@ pub enum Cmd {
         #[command(flatten)]
         sel: SelectArgs,
     },
+    /// Scan over Bluetooth LE for HIDCast receivers.
+    Scan(crate::control::ScanArgs),
+    /// Connect over BLE, send text or keys to the target, disconnect (no input capture).
+    Send(crate::control::SendArgs),
+    /// KVM mode: forward this computer's keyboard and mouse to the target (hotkey toggles).
+    Connect(crate::control::ConnectArgs),
     /// Manage known receivers in the key store.
     Receivers {
         #[command(subcommand)]
@@ -161,6 +167,9 @@ pub fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Receivers { ref cmd } => receivers(cmd, &open_store()?),
+        Cmd::Scan(ref a) => crate::control::scan(a, &open_store()?),
+        Cmd::Send(ref a) => crate::control::send(a, &open_store()?),
+        Cmd::Connect(ref a) => crate::control::connect(a, &open_store()?),
     }
 }
 
