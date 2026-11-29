@@ -164,6 +164,15 @@ fn rig_app(
             link_down_release: Duration::from_millis(300),
             emergency_hold: Duration::from_millis(300),
             defer_grab_until_idle: false,
+            // The fake backend timestamps key events when the test thread
+            // sends them, so a busy CI runner that pauses the thread between
+            // the taps must not break a double tap or end the command layer.
+            hotkey: hidcast_capture::HotkeyConfig::DoubleTap {
+                key: hidcast_capture::HidKey::Keyboard(usage::RIGHT_ALT),
+                window_ms: 3000,
+            },
+            tap_max_hold: Duration::from_secs(3),
+            command_timeout: Duration::from_secs(30),
             ..Default::default()
         },
         key_delay: Duration::from_millis(1),
@@ -1150,14 +1159,16 @@ fn presses(m: &MockReceiver) -> Vec<hidcast_proto::hid::KeyboardReport> {
     keyboards(m).into_iter().filter(|k| k.keys[0] != 0).collect()
 }
 
-const SLOW: typing::TypeOptions = typing::TypeOptions { speed: typing::Speed::Slow, skip_blank_lines: false, line_wait_ms: 0 };
+/// Normal speed: the first progress report (after a chunk of 64) comes
+/// within a couple of seconds even with Windows' coarse sleeps.
+const STEADY: typing::TypeOptions = typing::TypeOptions { speed: typing::Speed::Normal, skip_blank_lines: false, line_wait_ms: 0 };
 
 #[test]
 fn typing_reports_progress_and_stops_mid_text() {
     let r = rig();
     wait(&r.h, "released", |s| s.phase == Phase::Released);
     let text = "a".repeat(3000);
-    type_text(&r, &text, SLOW, false);
+    type_text(&r, &text, STEADY, false);
     let s = wait(&r.h, "typing", |s| s.typing.as_ref().is_some_and(|t| t.done >= typing::CHUNK));
     assert_eq!(s.typing.as_ref().unwrap().total, 3000);
     assert!(s.macro_progress.is_none(), "typing has its own progress");
@@ -1175,7 +1186,7 @@ fn typing_reports_progress_and_stops_mid_text() {
 fn emergency_release_stops_typing() {
     let r = rig();
     wait(&r.h, "released", |s| s.phase == Phase::Released);
-    type_text(&r, &"b".repeat(3000), SLOW, false);
+    type_text(&r, &"b".repeat(3000), STEADY, false);
     wait(&r.h, "typing", |s| s.typing.as_ref().is_some_and(|t| t.done > 0));
     r.h.send(UiCommand::Capture);
     wait(&r.h, "captured", |s| s.phase == Phase::Captured);
@@ -1192,7 +1203,7 @@ fn emergency_release_stops_typing() {
 fn typing_keeps_running_across_a_user_release() {
     let r = rig();
     wait(&r.h, "released", |s| s.phase == Phase::Released);
-    type_text(&r, &"c".repeat(400), SLOW, false);
+    type_text(&r, &"c".repeat(400), STEADY, false);
     wait(&r.h, "typing", |s| s.typing.is_some());
     r.h.send(UiCommand::Capture);
     wait(&r.h, "captured", |s| s.phase == Phase::Captured);
