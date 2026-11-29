@@ -39,6 +39,17 @@ unsafe extern "C" {
     fn CFMachPortCreateRunLoopSource(alloc: CFTypeRef, port: CFMachPortRef, order: isize) -> CFRunLoopSourceRef;
     fn CFMachPortInvalidate(port: CFMachPortRef);
     fn CFRelease(cf: CFTypeRef);
+    static kCFBooleanTrue: CFTypeRef;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+    fn CFDictionaryCreate(
+        alloc: CFTypeRef,
+        keys: *const CFTypeRef,
+        values: *const CFTypeRef,
+        count: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFTypeRef;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -56,8 +67,6 @@ unsafe extern "C" {
     fn CGEventGetDoubleValueField(event: CGEventRef, field: u32) -> f64;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
     fn CGPreflightListenEventAccess() -> bool;
-    fn CGRequestListenEventAccess() -> bool;
-    fn CGRequestPostEventAccess() -> bool;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayHideCursor(display: u32) -> i32;
@@ -67,6 +76,8 @@ unsafe extern "C" {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> u8;
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -166,21 +177,18 @@ pub struct MacPermissions {
 }
 
 impl MacPermissions {
+    /// HIDCast creates an *active* (input-blocking) event tap, which needs
+    /// Accessibility. Accessibility also covers listening to events, so
+    /// Input Monitoring is not required on its own.
     pub fn granted(&self) -> bool {
-        self.input_monitoring && self.accessibility
+        self.accessibility
     }
 
     pub fn into_result(self) -> Result<()> {
         if self.granted() {
             return Ok(());
         }
-        let mut missing = Vec::new();
-        if !self.input_monitoring {
-            missing.push("Input Monitoring");
-        }
-        if !self.accessibility {
-            missing.push("Accessibility");
-        }
+        let missing = ["Accessibility"];
         Err(CaptureError::PermissionDenied(format!(
             "grant {} to this app (or the terminal running it) in System Settings → Privacy & Security, \
              then restart it",
@@ -189,17 +197,38 @@ impl MacPermissions {
     }
 }
 
-/// Check permissions without prompting.
+/// Check permissions without prompting. Accessibility implies the ability
+/// to listen to events, so `input_monitoring` is reported as granted with it.
 pub fn check_permissions() -> MacPermissions {
-    unsafe { MacPermissions { input_monitoring: CGPreflightListenEventAccess(), accessibility: AXIsProcessTrusted() != 0 } }
+    unsafe {
+        let ax = AXIsProcessTrusted() != 0;
+        MacPermissions { input_monitoring: ax || CGPreflightListenEventAccess(), accessibility: ax }
+    }
 }
 
-/// Ask the OS to show its permission prompts (each only once per app), then
-/// return the current state. Grants usually take effect after a restart.
+/// Ask macOS for Accessibility. Shows the system dialog ("HIDCast would like
+/// to control this computer…" with an Open System Settings button), which also
+/// adds HIDCast to the Accessibility list so the user only flips the switch.
+/// System Settings deep links are unreliable across macOS versions; the
+/// system dialog always lands on the right page.
 pub fn request_permissions() -> MacPermissions {
     unsafe {
-        CGRequestListenEventAccess();
-        CGRequestPostEventAccess();
+        if AXIsProcessTrusted() == 0 {
+            let keys = [kAXTrustedCheckOptionPrompt as CFTypeRef];
+            let values = [kCFBooleanTrue];
+            let dict = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            if !dict.is_null() {
+                AXIsProcessTrustedWithOptions(dict);
+                CFRelease(dict);
+            }
+        }
     }
     check_permissions()
 }
