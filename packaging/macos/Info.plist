@@ -4,7 +4,7 @@
 <dict>
   <key>CFBundleName</key><string>HIDCast</string>
   <key>CFBundleDisplayName</key><string>HIDCast</string>
-  <key>CFBundleIdentifier</key><string>io.hidcast.HIDCast</string>
+  <key>CFBundleIdentifier</key><string>dev.ignito.hidcast</string>
   <key>CFBundleExecutable</key><string>hidcast</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>HIDCast</string>
