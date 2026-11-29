@@ -28,6 +28,7 @@ app="dist/HIDCast.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/hidcast "$app/Contents/MacOS/hidcast"
+cp assets/icon/HIDCast.icns "$app/Contents/Resources/HIDCast.icns"
 sed "s/__VERSION__/${version:-0.1.0}/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 
 identity="${SIGN_IDENTITY:--}"

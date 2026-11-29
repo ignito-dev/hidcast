@@ -1,3 +1,5 @@
+<p><img src="assets/icon/png/hidcast-128.png" width="96" alt="HIDCast icon"></p>
+
 # HIDCast
 
 **A KVM without the V.** Control another computer (typically an industrial PC) with this
