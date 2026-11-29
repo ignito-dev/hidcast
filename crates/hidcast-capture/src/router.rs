@@ -188,6 +188,9 @@ struct Inner {
     tap: Tap,
     /// When both Shift keys became held while grabbed.
     emergency_since: Option<Instant>,
+    /// `false`: the hotkey and [`Router`]-initiated grabs are refused (see
+    /// [`Router::set_engage_allowed`]).
+    engage_allowed: bool,
 }
 
 /// Double-tap detector state.
@@ -240,6 +243,7 @@ impl Router {
                 link: None,
                 tap: Tap::Idle,
                 emergency_since: None,
+                engage_allowed: true,
             }),
             tx,
             mouse: Arc::new(MouseShared { acc: Mutex::new(MouseAccumulator::new()), notified: AtomicBool::new(false) }),
@@ -263,6 +267,24 @@ impl Router {
     /// One line for the UI, shown in every state.
     pub fn emergency_help() -> &'static str {
         "Emergency release: hold both Shift keys for 3 seconds."
+    }
+
+    /// Allow or refuse starting a grab. While refused, the hotkey is not
+    /// swallowed (its keys reach the local OS as ordinary keys) and does
+    /// nothing; a pending grab (Linux, waiting for keys to be released) is
+    /// cancelled. An existing grab is **not** ended: call
+    /// [`Router::force_release`] for that. The app uses this when taking
+    /// control would loop (the receiver is plugged into this computer).
+    pub fn set_engage_allowed(&self, allowed: bool) {
+        let mut g = lock(&self.inner);
+        g.engage_allowed = allowed;
+        if !allowed && g.mode == Mode::PendingGrab {
+            Cx { inner: &mut g, router: self }.release(ReleaseReason::PendingCancelled);
+        }
+    }
+
+    pub fn engage_allowed(&self) -> bool {
+        lock(&self.inner).engage_allowed
     }
 
     pub fn set_hotkey(&self, hotkey: HotkeyConfig) {
@@ -556,7 +578,7 @@ impl Cx<'_> {
             Mode::Released => {
                 // Swallow the second tap's press (and so its release); the
                 // grab starts on that release.
-                if is_chord || tap == TapSignal::SecondDown {
+                if self.inner.engage_allowed && (is_chord || tap == TapSignal::SecondDown) {
                     self.inner.swallowed_keys.insert(code, hid);
                     if is_chord {
                         self.engage(now);
@@ -705,6 +727,9 @@ impl Cx<'_> {
     }
 
     fn engage(&mut self, now: Instant) {
+        if !self.inner.engage_allowed {
+            return;
+        }
         if self.inner.cfg.defer_grab_until_idle && !self.all_idle() {
             self.inner.mode = Mode::PendingGrab;
             return;
@@ -1646,5 +1671,48 @@ mod tests {
         assert!(!t.r.is_grabbed());
         assert!(Router::emergency_help().contains("both Shift"));
         assert_eq!(RouterConfig::default().emergency_hold, Duration::from_secs(3));
+    }
+
+    // ------------------------------------------------------ engage allowed ---
+
+    #[test]
+    fn engage_refused_passes_hotkey_through() {
+        let mut t = T::tap();
+        assert!(t.r.engage_allowed());
+        t.r.set_engage_allowed(false);
+        assert!(!t.r.engage_allowed());
+        assert_eq!(t.press(RALT, 50), (Pass, Pass));
+        assert_eq!(t.press(RALT, 50), (Pass, Pass), "second tap reaches the OS");
+        assert_eq!(t.r.mode(), Mode::Released);
+        assert!(!t.r.is_grabbed());
+        assert!(t.out().is_empty());
+        // Chord hotkey: the final key passes too.
+        let t2 = T::new();
+        t2.r.set_engage_allowed(false);
+        assert_eq!(t2.hotkey(), [Pass, Pass, Pass]);
+        assert_eq!(t2.hotkey_up(), [Pass, Pass, Pass]);
+        assert!(!t2.r.is_grabbed());
+        // Allowed again: works as before.
+        t.r.set_engage_allowed(true);
+        t.at(400);
+        t.engage_tap();
+        assert!(t.r.is_grabbed());
+    }
+
+    #[test]
+    fn engage_refused_keeps_existing_grab_and_cancels_pending() {
+        let mut t = T::tap();
+        t.engage_tap();
+        t.r.set_engage_allowed(false);
+        assert!(t.r.is_grabbed(), "refusing new grabs does not end this one");
+        t.r.force_release();
+        assert_eq!(t.out(), vec![Output::ReleaseAll, Output::Released(ReleaseReason::Forced)]);
+        // Pending grab (keys still held) is cancelled.
+        let t = T::with(RouterConfig { defer_grab_until_idle: true, hotkey: HotkeyConfig::parse("Ctrl+Shift+F12").unwrap(), ..Default::default() });
+        t.hotkey();
+        assert_eq!(t.r.mode(), Mode::PendingGrab);
+        t.r.set_engage_allowed(false);
+        assert_eq!(t.r.mode(), Mode::Released);
+        assert_eq!(t.out(), vec![Output::Released(ReleaseReason::PendingCancelled)]);
     }
 }

@@ -109,7 +109,21 @@ struct Rig {
     be: FakeBackend,
 }
 
+fn bench1() -> ReceiverInfo {
+    ReceiverInfo { dev_id: ID, psk: PSK, name: "bench-1".into(), layout: Layout::EnUs }
+}
+
 fn rig_with(perm: Arc<dyn Permissions>, macros: Vec<MacroEntry>, prep: impl FnOnce(&MockReceiver)) -> Rig {
+    rig_full(perm, macros, prep, Arc::new(Fixed(vec![bench1()])), Arc::new(local::NoLocalUsb))
+}
+
+fn rig_full(
+    perm: Arc<dyn Permissions>,
+    macros: Vec<MacroEntry>,
+    prep: impl FnOnce(&MockReceiver),
+    receivers: Arc<dyn ReceiverSource>,
+    usb: Arc<dyn LocalUsb>,
+) -> Rig {
     let mock = MockReceiver::new(ID, PSK);
     prep(&mock);
     let be = FakeBackend::default();
@@ -117,8 +131,9 @@ fn rig_with(perm: Arc<dyn Permissions>, macros: Vec<MacroEntry>, prep: impl FnOn
         backend: Some(Box::new(be.clone())),
         permissions: perm,
         radio: Arc::new(MockRadio(mock.clone())),
-        receivers: Arc::new(Fixed(vec![ReceiverInfo { dev_id: ID, psk: PSK, name: "bench-1".into(), layout: Layout::EnUs }])),
+        receivers,
         macros: Arc::new(TestMacros(macros)),
+        local: usb,
     };
     let cfg = ControllerConfig {
         router: RouterConfig {
@@ -135,6 +150,10 @@ fn rig_with(perm: Arc<dyn Permissions>, macros: Vec<MacroEntry>, prep: impl FnOn
             c.backoff_max = Duration::from_millis(50);
             c.chord_hold = Duration::from_millis(5);
         })),
+        local_poll: Duration::from_millis(30),
+        search_long_after: Duration::from_millis(400),
+        bootloader_timeout: Duration::from_millis(500),
+        restart_timeout: Duration::from_millis(500),
         ..Default::default()
     };
     Rig { h: Controller::spawn(cfg, deps).unwrap(), mock, be }
@@ -477,4 +496,392 @@ fn user_release_keeps_panel_macro_running() {
     wait(&r.h, "released", |s| s.phase == Phase::Released);
     std::thread::sleep(Duration::from_millis(200));
     assert!(r.h.state().macro_progress.is_some(), "panel macro must keep running across a user release");
+}
+
+// ------------------------------------------------------ local receiver ---
+
+use hidcast_proto::usb::{Flavor, ResetInfo};
+use local::{BundledInfo, Detected, FwInfo, LocalKind, UsbBootloaderError, WriteMode};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The key store in memory.
+#[derive(Default)]
+struct MemStore {
+    rx: Mutex<Vec<(ReceiverInfo, String)>>,
+    backend: Mutex<Option<KeyBackend>>,
+    fail_switch: AtomicBool,
+}
+
+impl MemStore {
+    fn with(rs: Vec<ReceiverInfo>) -> Arc<Self> {
+        let s = MemStore::default();
+        *s.rx.lock().unwrap() = rs.into_iter().map(|r| (r, "nicenano".to_string())).collect();
+        *s.backend.lock().unwrap() = Some(KeyBackend::File);
+        Arc::new(s)
+    }
+    fn names(&self) -> Vec<String> {
+        self.rx.lock().unwrap().iter().map(|(r, _)| r.name.clone()).collect()
+    }
+    fn get(&self, name: &str) -> Option<ReceiverInfo> {
+        self.rx.lock().unwrap().iter().find(|(r, _)| r.name == name).map(|(r, _)| r.clone())
+    }
+}
+
+impl ReceiverSource for MemStore {
+    fn list(&self) -> Result<Vec<ReceiverInfo>, String> {
+        Ok(self.rx.lock().unwrap().iter().map(|(r, _)| r.clone()).collect())
+    }
+    fn add(&self, rx: &ReceiverInfo, board: &str) -> Result<(), String> {
+        let mut v = self.rx.lock().unwrap();
+        if v.iter().any(|(r, _)| r.name == rx.name || r.dev_id == rx.dev_id) {
+            return Err("exists".into());
+        }
+        v.push((rx.clone(), board.into()));
+        Ok(())
+    }
+    fn forget(&self, dev_id: u64) -> Result<(), String> {
+        self.rx.lock().unwrap().retain(|(r, _)| r.dev_id != dev_id);
+        Ok(())
+    }
+    fn rename(&self, dev_id: u64, name: &str) -> Result<(), String> {
+        let mut v = self.rx.lock().unwrap();
+        v.iter_mut().find(|(r, _)| r.dev_id == dev_id).ok_or("gone")?.0.name = name.into();
+        Ok(())
+    }
+    fn set_layout(&self, dev_id: u64, layout: Layout) -> Result<(), String> {
+        let mut v = self.rx.lock().unwrap();
+        v.iter_mut().find(|(r, _)| r.dev_id == dev_id).ok_or("gone")?.0.layout = layout;
+        Ok(())
+    }
+    fn key_store(&self) -> KeyStoreView {
+        KeyStoreView { backend: *self.backend.lock().unwrap(), switchable: true, detail: "memory".into(), busy: false }
+    }
+    fn set_key_store(&self, to: KeyBackend) -> Result<usize, String> {
+        if self.fail_switch.load(Ordering::SeqCst) {
+            return Err("keychain locked".into());
+        }
+        *self.backend.lock().unwrap() = Some(to);
+        Ok(self.rx.lock().unwrap().len())
+    }
+}
+
+/// This computer's USB, faked: what is plugged in, and a bootloader +
+/// flasher that records what it was asked to do.
+struct FakeUsb {
+    found: Mutex<Vec<Detected>>,
+    calls: Mutex<Vec<String>>,
+    usb_refuses: AtomicBool,
+    fail_write: AtomicBool,
+    /// The dev_id the board has (a provision changes it).
+    board_dev_id: Mutex<Option<u64>>,
+    flavor: Mutex<Option<Flavor>>,
+}
+
+impl FakeUsb {
+    fn new() -> Arc<Self> {
+        Arc::new(FakeUsb {
+            found: Mutex::new(vec![]),
+            calls: Mutex::new(vec![]),
+            usb_refuses: AtomicBool::new(false),
+            fail_write: AtomicBool::new(false),
+            board_dev_id: Mutex::new(None),
+            flavor: Mutex::new(Some(Flavor::Release)),
+        })
+    }
+    fn info(&self) -> FwInfo {
+        FwInfo {
+            dev_id: *self.board_dev_id.lock().unwrap(),
+            version: (0, 1, 0),
+            flavor: *self.flavor.lock().unwrap(),
+            board: "nicenano".into(),
+            last_reset: ResetInfo::default(),
+        }
+    }
+    /// A running receiver with `dev_id` and `flavor` is plugged in.
+    fn plug_running(&self, dev_id: Option<u64>, flavor: Option<Flavor>) {
+        *self.board_dev_id.lock().unwrap() = dev_id;
+        *self.flavor.lock().unwrap() = flavor;
+        *self.found.lock().unwrap() = vec![Detected::Running { serial: Some("S".into()), info: Ok(self.info()) }];
+    }
+    fn plug_bootloader(&self) {
+        *self.found.lock().unwrap() = vec![boot()];
+    }
+    fn unplug(&self) {
+        self.found.lock().unwrap().clear();
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+    fn log(&self, c: &str) {
+        self.calls.lock().unwrap().push(c.into());
+    }
+}
+
+fn boot() -> Detected {
+    Detected::Bootloader { kind: local::BootloaderKind::Uf2, location: "/fake".into(), board: Some("nicenano".into()), model: None }
+}
+
+impl LocalUsb for FakeUsb {
+    fn detect(&self) -> Vec<Detected> {
+        self.found.lock().unwrap().clone()
+    }
+    fn bundled(&self, _: &str) -> Option<BundledInfo> {
+        Some(BundledInfo { version: Some((0, 2, 0)), flavor: Some(Flavor::Release) })
+    }
+    fn identify(&self, _: Option<&str>) -> Result<(), String> {
+        self.log("identify");
+        Ok(())
+    }
+    fn enter_bootloader_usb(&self, _: Option<&str>) -> Result<(), UsbBootloaderError> {
+        self.log("usb-bootloader");
+        if self.usb_refuses.load(Ordering::SeqCst) { Err(UsbBootloaderError::Refused) } else { Ok(()) }
+    }
+    fn wait_bootloader(&self, _: Option<&str>, _: Duration) -> Result<Detected, String> {
+        self.log("wait-bootloader");
+        Ok(boot())
+    }
+    fn write(&self, _: &Detected, _: &str, mode: &WriteMode, progress: &mut dyn FnMut(f32)) -> Result<(), String> {
+        self.log(match mode {
+            WriteMode::Update => "write-update",
+            WriteMode::Provision(_) => "write-provision",
+        });
+        progress(0.5);
+        if self.fail_write.load(Ordering::SeqCst) {
+            return Err("drive vanished".into());
+        }
+        if let WriteMode::Provision(k) = mode {
+            *self.board_dev_id.lock().unwrap() = Some(k.dev_id);
+        }
+        *self.flavor.lock().unwrap() = Some(Flavor::Release);
+        progress(1.);
+        Ok(())
+    }
+    fn wait_running(&self, _: Duration) -> Result<FwInfo, String> {
+        self.log("wait-running");
+        let mut i = self.info();
+        i.version = (0, 2, 0);
+        Ok(i)
+    }
+}
+
+const OTHER: u64 = 0x5555_0000_0000_0001;
+
+fn local_rig(store: Arc<MemStore>, usb: Arc<FakeUsb>) -> Rig {
+    rig_full(Arc::new(Granted), vec![], |_| {}, store, usb)
+}
+
+fn job_done(r: &Rig) -> Result<String, String> {
+    let s = wait(&r.h, "job finished", |s| s.local_job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    s.local_job.unwrap().outcome.unwrap()
+}
+
+#[test]
+fn blocks_control_only_when_local_receiver_is_the_target() {
+    let usb = FakeUsb::new();
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    // A different receiver on this computer's USB does not block.
+    usb.plug_running(Some(OTHER), Some(Flavor::Release));
+    let s = wait(&r.h, "local seen", |s| s.local_device.is_some());
+    assert!(!s.local_device.as_ref().unwrap().is_target);
+    assert_eq!(s.local_device.as_ref().unwrap().kind, LocalKind::UnknownKey);
+    assert!(s.control_blocked.is_none());
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.h.send(UiCommand::Release);
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+
+    // The target itself plugged in here: button and hotkey refuse.
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let s = wait(&r.h, "blocked", |s| s.control_blocked.is_some());
+    assert!(s.local_device.as_ref().unwrap().is_target);
+    assert!(copy::link_line(&s).unwrap().contains("plugged into this computer"));
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "warning", |s| s.last_error.is_some());
+    r.be.double_tap_ralt();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(r.h.state().phase, Phase::Released);
+    assert_eq!(r.be.grabs(), [true, false], "no new grab");
+
+    // Unplugged: control works again.
+    usb.unplug();
+    wait(&r.h, "unblocked", |s| s.control_blocked.is_none() && s.local_device.is_none());
+    r.be.double_tap_ralt();
+    wait(&r.h, "captured again", |s| s.phase == Phase::Captured);
+}
+
+#[test]
+fn target_appearing_locally_force_releases() {
+    let usb = FakeUsb::new();
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let s = wait(&r.h, "auto-released", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    let Phase::AutoReleased { reason, .. } = &s.phase else { unreachable!() };
+    assert!(reason.contains("plugged into this computer"), "{reason}");
+    assert_eq!(copy::auto_release_text(reason, KeyPlatform::Other), *reason);
+    assert_eq!(r.be.grabs(), [true, false]);
+}
+
+#[test]
+fn set_up_new_dongle_stores_key_first() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_bootloader();
+    let r = local_rig(store.clone(), usb.clone());
+    let s = wait(&r.h, "new dongle", |s| s.local_device.as_ref().is_some_and(|d| matches!(d.kind, LocalKind::New(_))));
+    assert_eq!(s.local_device.unwrap().default_name, "HIDCast");
+    r.h.send(UiCommand::SetUpLocal { name: "Line 4".into(), layout: Layout::EnGb });
+    let out = job_done(&r);
+    assert_eq!(out.as_deref(), Ok("Done. Unplug it and plug it into the computer you want to control."));
+    assert_eq!(usb.calls(), ["write-provision", "wait-running"], "already in the bootloader");
+    let new = store.get("Line 4").expect("key stored");
+    assert_eq!(new.layout, Layout::EnGb);
+    assert_eq!(*usb.board_dev_id.lock().unwrap(), Some(new.dev_id), "the stored key is the one written");
+    r.h.send(UiCommand::DismissLocalJob);
+    wait(&r.h, "dismissed", |s| s.local_job.is_none());
+}
+
+#[test]
+fn failed_setup_rolls_back_the_key() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_bootloader();
+    usb.fail_write.store(true, Ordering::SeqCst);
+    let r = local_rig(store.clone(), usb.clone());
+    wait(&r.h, "new dongle", |s| s.local_device.is_some());
+    r.h.send(UiCommand::SetUpLocal { name: "Line 4".into(), layout: Layout::EnUs });
+    let e = job_done(&r).unwrap_err();
+    assert!(e.contains("drive vanished"), "{e}");
+    assert_eq!(store.names(), ["bench-1"], "new key removed");
+}
+
+#[test]
+fn failed_replace_key_restores_the_old_key() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    usb.fail_write.store(true, Ordering::SeqCst);
+    let r = local_rig(store.clone(), usb.clone());
+    wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::SetUpLocal { name: "bench-1".into(), layout: Layout::EnGb });
+    job_done(&r).unwrap_err();
+    let old = store.get("bench-1").expect("old key back");
+    assert_eq!((old.dev_id, old.psk), (ID, PSK));
+
+    // Now it works: the old key is replaced by a new one, same name.
+    usb.fail_write.store(false, Ordering::SeqCst);
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    r.h.send(UiCommand::DismissLocalJob);
+    wait(&r.h, "known again", |s| s.local_job.is_none() && s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::SetUpLocal { name: "bench-1".into(), layout: Layout::EnGb });
+    job_done(&r).unwrap();
+    let new = store.get("bench-1").unwrap();
+    assert_ne!(new.dev_id, ID);
+    assert_eq!(store.names().len(), 1);
+}
+
+#[test]
+fn update_uses_usb_for_dev_firmware() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    let s = wait(&r.h, "known", |s| s.local_device.is_some());
+    assert_eq!(s.local_device.as_ref().unwrap().update_path, local::UpdatePath::Usb);
+    assert!(s.local_device.unwrap().update_recommended);
+    r.h.send(UiCommand::UpdateLocal);
+    assert_eq!(job_done(&r).as_deref(), Ok("Updated to 0.2.0 (release)."));
+    assert_eq!(usb.calls(), ["usb-bootloader", "wait-bootloader", "write-update", "wait-running"]);
+    assert_eq!(r.mock.bootloader_requests(), 0);
+}
+
+#[test]
+fn update_uses_bluetooth_for_release_firmware() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::UpdateLocal);
+    job_done(&r).unwrap();
+    assert_eq!(usb.calls(), ["wait-bootloader", "write-update", "wait-running"], "no USB request");
+    assert_eq!(r.mock.bootloader_requests(), 1, "sealed EnterBootloader over the link");
+    // Reconnects to the target afterwards.
+    wait(&r.h, "reconnected", |s| s.link_up);
+}
+
+#[test]
+fn update_falls_back_to_bluetooth_when_usb_refuses() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), None);
+    usb.usb_refuses.store(true, Ordering::SeqCst);
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    let s = wait(&r.h, "known", |s| s.local_device.is_some());
+    assert_eq!(s.local_device.unwrap().update_path, local::UpdatePath::UsbThenBle);
+    r.h.send(UiCommand::UpdateLocal);
+    job_done(&r).unwrap();
+    assert_eq!(usb.calls()[0], "usb-bootloader");
+    assert_eq!(r.mock.bootloader_requests(), 1);
+}
+
+#[test]
+fn update_without_a_way_in_asks_for_the_reset_pads() {
+    // Release firmware, key set up on another computer.
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(OTHER), Some(Flavor::Release));
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    let s = wait(&r.h, "unknown", |s| s.local_device.is_some());
+    assert_eq!(s.local_device.unwrap().update_path, local::UpdatePath::Manual);
+    r.h.send(UiCommand::SetUpLocal { name: "x".into(), layout: Layout::EnUs });
+    let e = job_done(&r).unwrap_err();
+    assert_eq!(e, local::MANUAL_BOOTLOADER);
+    assert!(usb.calls().is_empty());
+}
+
+#[test]
+fn rename_layout_forget_and_identify() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let r = local_rig(store.clone(), usb.clone());
+    wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::RenameLocal("Press 2".into()));
+    wait(&r.h, "renamed", |s| s.local_device.as_ref().is_some_and(|d| d.name.as_deref() == Some("Press 2")));
+    r.h.send(UiCommand::SetLocalLayout(Layout::EnGbMac));
+    wait(&r.h, "layout", |s| s.local_device.as_ref().is_some_and(|d| d.layout == Some(Layout::EnGbMac)));
+    r.h.send(UiCommand::IdentifyLocal);
+    let end = Instant::now() + Duration::from_secs(2);
+    while !usb.calls().contains(&"identify".to_string()) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    r.h.send(UiCommand::ForgetLocal);
+    let s = wait(&r.h, "forgotten", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::UnknownKey));
+    assert!(store.names().is_empty());
+    assert_eq!(s.phase, Phase::NoReceivers);
+}
+
+#[test]
+fn key_store_switching() {
+    let store = MemStore::with(vec![bench1()]);
+    let r = local_rig(store.clone(), FakeUsb::new());
+    let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert_eq!(s.key_store.backend, Some(KeyBackend::File));
+    r.h.send(UiCommand::SetKeyStore(KeyBackend::Keychain));
+    wait(&r.h, "keychain", |s| s.key_store.backend == Some(KeyBackend::Keychain) && !s.key_store.busy);
+    store.fail_switch.store(true, Ordering::SeqCst);
+    r.h.send(UiCommand::SetKeyStore(KeyBackend::File));
+    let s = wait(&r.h, "error", |s| s.last_error.is_some() && !s.key_store.busy);
+    assert_eq!(s.key_store.backend, Some(KeyBackend::Keychain), "unchanged on failure");
+    assert!(s.last_error.unwrap().contains("keychain locked"));
+}
+
+#[test]
+fn searching_turns_into_not_found() {
+    let r = rig_with(Arc::new(Granted), vec![], |m| m.fail_next_connects(1000));
+    let s = wait(&r.h, "searching", |s| s.phase == Phase::Searching);
+    assert!(s.searching_since.is_some());
+    let s = wait(&r.h, "long", |s| s.search_long);
+    assert_eq!(copy::input_location(&s), "Receiver not found");
 }

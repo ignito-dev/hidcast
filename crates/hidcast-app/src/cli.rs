@@ -7,14 +7,16 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
-use hidcast_flash::detect::{self, DfuPort, Uf2Drive};
-use hidcast_flash::flash::{self, NordicDfuFlasher, Uf2Flasher};
+use hidcast_flash::detect;
+use hidcast_flash::flash::{self, NordicDfuFlasher};
 use hidcast_flash::mgmt::Receiver;
 use hidcast_flash::{Flasher, Mode, Progress};
 use hidcast_proto::board::{self, BoardProfile, Bootloader};
 use hidcast_proto::keypage::KeyPage;
 use hidcast_proto::usb::Flavor;
 
+use crate::controller::local::default_receiver_name;
+use crate::dongle::{Target, pick_target, wait_for_bootloader};
 use crate::firmware;
 use crate::store::{dev_id_hex, effective_layout, KeyStore, ReceiverMeta};
 
@@ -347,33 +349,6 @@ fn devices() -> Result<()> {
     Ok(())
 }
 
-enum Target {
-    Uf2(Uf2Drive),
-    Dfu(DfuPort),
-}
-
-impl Target {
-    fn profile(&self) -> Option<&'static BoardProfile> {
-        match self {
-            Target::Uf2(d) => d.profile,
-            Target::Dfu(p) => Some(p.profile),
-        }
-    }
-}
-
-fn pick_target(want: Option<&'static BoardProfile>) -> Result<Option<Target>> {
-    let mut targets: Vec<Target> = detect::find_uf2_drives().into_iter().map(Target::Uf2).collect();
-    targets.extend(detect::find_dfu_ports().into_iter().map(Target::Dfu));
-    if let Some(w) = want {
-        targets.retain(|t| t.profile().is_none_or(|p| p.name == w.name));
-    }
-    match targets.len() {
-        0 => Ok(None),
-        1 => Ok(targets.pop()),
-        n => bail!("{n} boards in bootloader mode are connected; unplug all but one"),
-    }
-}
-
 fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
     let want = match &a.board {
         Some(n) => Some(board::by_name(n).ok_or_else(|| {
@@ -522,18 +497,11 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
     };
 
     let result = (|| -> Result<()> {
-        let mut flasher: Box<dyn Flasher> = match target {
-            Target::Uf2(drive) => {
-                eprintln!("Flashing via UF2 drive {} (familyID {})", drive.root.display(), hex(family));
-                let mut f = Uf2Flasher::new(drive, profile)?;
-                f.family = Some(family);
-                Box::new(f)
-            }
-            Target::Dfu(port) => {
-                eprintln!("Flashing via Nordic DFU on {} (untested on hardware)", port.port_name);
-                Box::new(NordicDfuFlasher::new(port.port_name, profile)?)
-            }
-        };
+        match &target {
+            Target::Uf2(drive) => eprintln!("Flashing via UF2 drive {} (familyID {})", drive.root.display(), hex(family)),
+            Target::Dfu(port) => eprintln!("Flashing via Nordic DFU on {} (untested on hardware)", port.port_name),
+        }
+        let mut flasher: Box<dyn Flasher> = target.flasher(profile, Some(family))?;
         flasher.flash(&fw, &mode, &mut progress)?;
         Ok(())
     })();
@@ -569,22 +537,6 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
             bail!("receiver reports dev_id {:?}, expected {}: key page not applied", info.dev_id.map(dev_id_hex), dev_id_hex(k.dev_id));
         }
     Ok(())
-}
-
-fn wait_for_bootloader(want: Option<&'static BoardProfile>, timeout: Duration) -> Result<Target> {
-    let t0 = std::time::Instant::now();
-    loop {
-        if let Some(t) = pick_target(want)? {
-            return Ok(t);
-        }
-        if t0.elapsed() > timeout {
-            bail!(
-                "receiver did not reappear in bootloader mode within {}s; double-tap RST to GND instead",
-                timeout.as_secs()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
 }
 
 /// Write `bytes` to `path` readable by the owner only (Unix: mode 0600,
@@ -623,13 +575,7 @@ fn enter_bootloader(
     want: Option<&'static BoardProfile>,
     ble_only: bool,
 ) -> Result<(Option<u64>, Target)> {
-    let r = Receiver::open(serial).map_err(|e| {
-        anyhow!(
-            "no board in bootloader mode found ({e}).\n\
-             Plug the receiver into this computer, or double-tap RST to GND (UF2 boards) / press the side \
-             RESET button (PCA10059), then retry."
-        )
-    })?;
+    let r = Receiver::open(serial).map_err(crate::dongle::no_board_error)?;
     let info = r.get_info().ok();
     let dev_id = info.as_ref().and_then(|i| i.dev_id);
     match &info {
@@ -677,33 +623,18 @@ fn enter_bootloader(
     Ok((Some(id), t))
 }
 
-/// Connect over BLE, send the sealed EnterBootloader, wait for the ack.
+/// Connect over BLE, send the sealed EnterBootloader, wait for the ack
+/// (the same path the window uses).
 fn ble_enter_bootloader(dev_id: u64, psk: hidcast_proto::crypto::Psk) -> Result<()> {
-    use hidcast_link::{ble::BleConnector, Link, LinkConfig, LinkEvent};
+    use hidcast_link::{LinkConfig, ble::BleConnector};
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().context("starting tokio")?;
     rt.block_on(async {
         let connector = BleConnector::new(dev_id, psk).await.map_err(|e| anyhow!("Bluetooth: {e}"))?;
-        let (link, mut events) = Link::spawn(connector, LinkConfig::new(dev_id, psk), None);
-        let logger = tokio::spawn(async move {
-            while let Some(e) = events.recv().await {
-                match e {
-                    LinkEvent::Connecting { attempt } if attempt > 1 => eprintln!("  retrying (attempt {attempt})..."),
-                    LinkEvent::Disconnected(r) => log::info!("link: {r}"),
-                    LinkEvent::Error(m) => eprintln!("  link: {m}"),
-                    _ => {}
-                }
-            }
-        });
-        let r = async {
-            link.wait_active(Duration::from_secs(30))
-                .await
-                .map_err(|e| anyhow!("could not open a Bluetooth session to the receiver: {e}"))?;
-            link.enter_bootloader().await.map_err(|e| anyhow!("EnterBootloader over Bluetooth: {e}"))
-        }
-        .await;
-        link.shutdown().await;
-        logger.abort();
-        r
+        crate::controller::local::enter_bootloader_over_link(Box::new(connector), LinkConfig::new(dev_id, psk), |m| {
+            eprintln!("  {m}")
+        })
+        .await
+        .map_err(|e| anyhow!(e))
     })
 }
 
@@ -1003,28 +934,10 @@ fn macros_cmd(cmd: &MacrosCmd, path: &Path, store: &KeyStore) -> Result<()> {
     Ok(())
 }
 
-/// The default friendly name for a newly flashed receiver: "HIDCast", or
-/// "HIDCast 2", "HIDCast 3"… when that name is already in the key store.
-fn default_receiver_name<'a>(taken: impl IntoIterator<Item = &'a str>) -> String {
-    let taken: Vec<String> = taken.into_iter().map(str::to_lowercase).collect();
-    (1u32..)
-        .map(|n| if n == 1 { "HIDCast".to_string() } else { format!("HIDCast {n}") })
-        .find(|c| !taken.contains(&c.to_lowercase()))
-        .unwrap_or_else(|| "HIDCast".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
-
-    #[test]
-    fn default_names() {
-        assert_eq!(default_receiver_name([]), "HIDCast");
-        assert_eq!(default_receiver_name(["bench-1"]), "HIDCast");
-        assert_eq!(default_receiver_name(["HIDCast"]), "HIDCast 2");
-        assert_eq!(default_receiver_name(["hidcast", "HIDCast 2", "HIDCast 4"]), "HIDCast 3");
-    }
 
     #[test]
     fn cli_definition_is_valid() {

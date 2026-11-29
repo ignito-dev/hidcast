@@ -89,11 +89,26 @@ pub const PHASES: &[&str] = &[
     "auto-watchdog",
     "long-name",
     "long-name-auto",
+    "searching-long",
+    "local-new",
+    "local-known",
+    "local-known-update",
+    "local-unknown",
+    "local-is-target",
+    "flashing",
+    "flash-done",
+    "settings-keys",
 ];
 
 /// States that change only the hero: their "Send keys" heading must sit at
 /// the same y (checked by `scripts/check-hero.py`).
-pub const HERO_STATES: &[&str] = &["released", "captured", "command", "auto", "searching", "macro"];
+pub const HERO_STATES: &[&str] = &["released", "captured", "command", "auto", "searching", "searching-long", "macro"];
+
+/// States with the receiver panel: also rendered tall (`<phase>-tall-<tag>.png`)
+/// so the whole panel shows.
+fn also_tall(phase: &str) -> bool {
+    phase.starts_with("local-") || phase.starts_with("flash")
+}
 
 /// One hero-state render: (name, "Send keys" top, header ink (y, x), scale).
 type Geometry = (String, Option<usize>, Option<(usize, usize)>, usize);
@@ -187,10 +202,16 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
                 "focus" => Some("focus"),
                 "more" => Some("more"),
                 "settings" => Some("settings"),
+                "settings-keys" => Some("settings-keys"),
                 _ => None,
             };
-            let sizes: &[(f32, f32, &str)] =
-                if also_min(phase) { &[(520., 660., ""), (480., 600., "-min")] } else { &[(520., 660., "")] };
+            let sizes: &[(f32, f32, &str)] = if also_min(phase) {
+                &[(520., 660., ""), (480., 600., "-min")]
+            } else if also_tall(phase) {
+                &[(520., 660., ""), (520., 1000., "-tall")]
+            } else {
+                &[(520., 660., "")]
+            };
             for &(w, h, suffix) in sizes {
                 let st = state.clone();
                 let win = cx.open_window(size(px(w), px(h)), move |window, cx| {

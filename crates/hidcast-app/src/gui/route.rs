@@ -56,18 +56,21 @@ fn node(p: &Palette) -> Div {
         .text_color(p.text)
 }
 
-/// The name (truncated if long) over a small "Receiver" label, so a
-/// receiver called "HIDCast" never reads as the app itself.
-fn target_text(name: &str, sub: Hsla) -> Div {
+/// The name (truncated if long) over a small label ("Receiver", or
+/// "Searching…" / "Not found"), so a receiver called "HIDCast" never reads
+/// as the app itself.
+fn target_text(name: &str, label: &str, sub: Hsla) -> Div {
     div()
         .flex()
         .flex_col()
         .min_w_0()
         .child(div().truncate().line_height(relative(1.15)).child(name.to_string()))
-        .child(div().text_size(px(size::SMALL)).font_weight(FontWeight::NORMAL).line_height(relative(1.2)).text_color(sub).child("Receiver"))
+        .child(div().text_size(px(size::SMALL)).font_weight(FontWeight::NORMAL).line_height(relative(1.2)).text_color(sub).child(label.to_string()))
 }
 
-pub fn route(r: Route, host: &str, target: &str, p: &Palette) -> Div {
+/// `label`: the target node's second line; `tip`: its tooltip (why the last
+/// connection attempt failed).
+pub fn route(r: Route, host: &str, target: &str, label: &str, tip: Option<String>, p: &Palette) -> Div {
     let captured = r.mode == RouteMode::Captured;
     let host_node = node(p).child(host.to_string()).when(!captured, |d| {
         // The input marker: green = here, and the link is OK.
@@ -79,13 +82,19 @@ pub fn route(r: Route, host: &str, target: &str, p: &Palette) -> Div {
             .border_color(theme::amber())
             .text_color(theme::on_amber())
             .child(div().flex_none().size(px(9.)).rounded(px(2.)).bg(theme::on_amber()))
-            .child(target_text(target, theme::on_amber().opacity(0.72))),
+            .child(target_text(target, label, theme::on_amber().opacity(0.72))),
         RouteMode::Searching => {
-            node(p).border_dashed().border_color(p.cap_edge).bg(p.surface).text_color(p.muted).child(target_text(target, p.muted))
+            node(p).border_dashed().border_color(p.cap_edge).bg(p.surface).text_color(p.muted).child(target_text(target, label, p.muted))
         }
-        RouteMode::Released => node(p).child(target_text(target, p.muted)),
-    }
-    .max_w(relative(0.46));
+        RouteMode::Released => node(p).child(target_text(target, label, p.muted)),
+    };
+    let target_node = div()
+        .id("target-node")
+        .flex()
+        .flex_none()
+        .max_w(relative(0.46))
+        .child(target_node.max_w_full())
+        .when_some(tip, |d, tip| d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)));
     let p2 = *p;
     let line = canvas(|_, _, _| (), move |b, _, window, _| paint_line(b, r, &p2, window)).flex_1().min_w(px(40.)).h(px(NODE_H));
     div().flex().items_center().w_full().child(host_node).child(line).child(target_node)

@@ -1,7 +1,8 @@
 //! Locating the firmware image for a board.
 //!
-//! TODO: release builds embed the firmware (feature `embed-firmware`, built in
-//! CI); then `--firmware` becomes an override for development only.
+//! The app embeds the firmware for each board (feature `embed-firmware`, on by
+//! default): the "bundled firmware" the window sets up and updates receivers
+//! with. The CLI prefers `firmware/dist/` (or `--firmware`) when present.
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +16,33 @@ include!(concat!(env!("OUT_DIR"), "/embedded_firmware.rs"));
 /// Firmware embedded at build time for `board`, if any.
 pub fn embedded(board: &str) -> Option<&'static [u8]> {
     EMBEDDED.iter().find(|(b, _)| *b == board).map(|(_, d)| *d)
+}
+
+/// Version string embedded for `board` ("0.1.0").
+pub fn embedded_version(board: &str) -> Option<&'static str> {
+    EMBEDDED_VERSION.iter().find(|(b, _)| *b == board).map(|(_, v)| *v)
+}
+
+/// "0.1.0" → (0, 1, 0).
+pub fn parse_version(v: &str) -> Option<(u8, u8, u8)> {
+    let mut it = v.trim().split(['.', '-', '+']).map(|p| p.parse::<u8>());
+    Some((it.next()?.ok()?, it.next()?.ok()?, it.next()?.ok()?))
+}
+
+/// The firmware bundled with this app for one board.
+#[derive(Clone)]
+pub struct Bundled {
+    pub image: FlashImage,
+    pub version: Option<(u8, u8, u8)>,
+    pub flavor: Option<Flavor>,
+}
+
+/// The embedded firmware for `profile`, if this build has one.
+pub fn bundled(profile: &BoardProfile) -> Option<Bundled> {
+    let data = embedded(profile.name)?;
+    let image = FlashImage::from_bin(data, profile.app_start).ok()?;
+    let flavor = flavor(&image, &Source::Embedded, profile.name);
+    Some(Bundled { image, version: embedded_version(profile.name).and_then(parse_version), flavor })
 }
 
 /// Build flavor of an image: the marker the firmware embeds, else the
@@ -79,4 +107,27 @@ pub fn load(path: Option<&Path>, profile: &BoardProfile, base: Option<u32>) -> R
         profile.name,
         p.display()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions() {
+        assert_eq!(parse_version("0.1.0"), Some((0, 1, 0)));
+        assert_eq!(parse_version("1.2.3-rc1\n"), Some((1, 2, 3)));
+        assert_eq!(parse_version("1.2"), None);
+        assert_eq!(parse_version("x"), None);
+    }
+
+    #[test]
+    fn bundled_matches_tables() {
+        for b in hidcast_proto::board::ALL {
+            if let Some(f) = bundled(b) {
+                assert!(f.image.validate(b).is_ok(), "{}", b.name);
+                assert!(f.version.is_some(), "{}: version embedded", b.name);
+            }
+        }
+    }
 }

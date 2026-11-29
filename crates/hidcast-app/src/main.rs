@@ -6,6 +6,7 @@
 mod cli;
 mod control;
 mod controller;
+mod dongle;
 mod firmware;
 mod gui;
 mod store;

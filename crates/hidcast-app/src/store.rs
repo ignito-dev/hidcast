@@ -37,6 +37,15 @@ pub enum KeyStoreKind {
     Keychain,
 }
 
+impl KeyStoreKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            KeyStoreKind::File => "key file",
+            KeyStoreKind::Keychain => "system keychain",
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -52,7 +61,6 @@ impl Settings {
             Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
         }
     }
-    #[allow(dead_code)] // used by the settings UI (step 3)
     pub fn save(&self, config_dir: &Path) -> Result<()> {
         write_atomic(&config_dir.join(SETTINGS_FILE), toml::to_string_pretty(self)?.as_bytes(), false)
     }
@@ -249,6 +257,84 @@ fn write_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+}
+
+/// Copy every key in `ids` from `from` to `to`; if any copy fails, remove
+/// the ones already copied and fail. Returns how many keys were copied (ids
+/// with no key in `from` are skipped).
+pub fn copy_keys(from: &dyn SecretStore, to: &dyn SecretStore, ids: &[u64]) -> Result<usize> {
+    let mut done = Vec::new();
+    let r = (|| -> Result<()> {
+        for &id in ids {
+            if let Some(k) = from.get(id)? {
+                to.set(id, &k)?;
+                if to.get(id)? != Some(k) {
+                    bail!("{} did not keep key {}", to.describe(), dev_id_hex(id));
+                }
+                done.push(id);
+            }
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => Ok(done.len()),
+        Err(e) => {
+            for id in done {
+                let _ = to.delete(id);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Move every receiver's key to the `to` backend and record that in
+/// `settings.toml`. Keys are copied first (and checked), then the setting is
+/// saved, then the old copies are removed (best effort). On failure nothing
+/// changes. Returns the number of keys moved.
+pub fn switch_key_store(config_dir: &Path, to: KeyStoreKind) -> Result<usize> {
+    let file = || FileSecrets { path: config_dir.join(KEYS_FILE) };
+    let (from, dest, cleanup): (Box<dyn SecretStore>, Box<dyn SecretStore>, Box<dyn SecretStore>) = match to {
+        KeyStoreKind::Keychain => (
+            Box::new(MigratingSecrets { file: file(), legacy: Box::new(KeyringSecrets) }),
+            Box::new(KeyringSecrets),
+            Box::new(file()),
+        ),
+        KeyStoreKind::File => (Box::new(KeyringSecrets), Box::new(file()), Box::new(KeyringSecrets)),
+    };
+    switch_key_store_with(config_dir, to, &*from, &*dest, &*cleanup)
+}
+
+/// [`switch_key_store`] with the backends given (tests).
+pub fn switch_key_store_with(
+    config_dir: &Path,
+    to: KeyStoreKind,
+    from: &dyn SecretStore,
+    dest: &dyn SecretStore,
+    cleanup: &dyn SecretStore,
+) -> Result<usize> {
+    let mut settings = Settings::load(config_dir)?;
+    if settings.key_store == to {
+        return Ok(0);
+    }
+    let ids: Vec<u64> = KeyStore::new(config_dir.to_path_buf(), Box::new(FileSecrets { path: PathBuf::new() }))
+        .list()?
+        .iter()
+        .filter_map(|m| m.dev_id().ok())
+        .collect();
+    let n = copy_keys(from, dest, &ids).with_context(|| format!("copying keys to the {}", to.name()))?;
+    settings.key_store = to;
+    if let Err(e) = settings.save(config_dir) {
+        for &id in &ids {
+            let _ = dest.delete(id);
+        }
+        return Err(e);
+    }
+    for &id in &ids {
+        if let Err(e) = cleanup.delete(id) {
+            log::warn!("moved key {} but could not remove the old copy from {}: {e:#}", dev_id_hex(id), cleanup.describe());
+        }
+    }
+    Ok(n)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -550,6 +636,66 @@ mod tests {
         assert!(s.list().is_err());
         std::fs::write(dir.join("keys.json"), "{\"0000000000000001\": \"zz\"}").unwrap();
         assert!(s.psk(1).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn switch_moves_keys_and_saves_setting() {
+        let (s, dir) = temp_store("switch");
+        s.add(1, &[1; 32], "a", "nicenano").unwrap();
+        s.add(2, &[2; 32], "b", "nicenano").unwrap();
+        let file = FileSecrets { path: dir.join("keys.json") };
+        let other = FileSecrets { path: dir.join("other.json") };
+        let n = switch_key_store_with(&dir, KeyStoreKind::Keychain, &file, &other, &file).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(Settings::load(&dir).unwrap().key_store, KeyStoreKind::Keychain);
+        assert_eq!(other.get(1).unwrap(), Some([1; 32]));
+        assert_eq!(file.get(2).unwrap(), None, "old copy removed");
+        // Same backend: nothing to do.
+        assert_eq!(switch_key_store_with(&dir, KeyStoreKind::Keychain, &file, &other, &file).unwrap(), 0);
+        // And back.
+        assert_eq!(switch_key_store_with(&dir, KeyStoreKind::File, &other, &file, &other).unwrap(), 2);
+        assert_eq!(file.get(1).unwrap(), Some([1; 32]));
+        assert_eq!(Settings::load(&dir).unwrap().key_store, KeyStoreKind::File);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A store whose writes fail after `ok` successes.
+    struct Flaky {
+        inner: FileSecrets,
+        ok: std::cell::Cell<u32>,
+    }
+    impl SecretStore for Flaky {
+        fn set(&self, id: u64, psk: &Psk) -> Result<()> {
+            if self.ok.get() == 0 {
+                bail!("disk full");
+            }
+            self.ok.set(self.ok.get() - 1);
+            self.inner.set(id, psk)
+        }
+        fn get(&self, id: u64) -> Result<Option<Psk>> {
+            self.inner.get(id)
+        }
+        fn delete(&self, id: u64) -> Result<()> {
+            self.inner.delete(id)
+        }
+        fn describe(&self) -> String {
+            "flaky".into()
+        }
+    }
+
+    #[test]
+    fn failed_switch_changes_nothing() {
+        let (s, dir) = temp_store("switch-fail");
+        s.add(1, &[1; 32], "a", "nicenano").unwrap();
+        s.add(2, &[2; 32], "b", "nicenano").unwrap();
+        let file = FileSecrets { path: dir.join("keys.json") };
+        let flaky = Flaky { inner: FileSecrets { path: dir.join("other.json") }, ok: std::cell::Cell::new(1) };
+        assert!(switch_key_store_with(&dir, KeyStoreKind::Keychain, &file, &flaky, &file).is_err());
+        assert_eq!(Settings::load(&dir).unwrap().key_store, KeyStoreKind::File);
+        assert_eq!(file.get(1).unwrap(), Some([1; 32]));
+        assert_eq!(file.get(2).unwrap(), Some([2; 32]));
+        assert_eq!(flaky.get(1).unwrap(), None, "partial copy rolled back");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
