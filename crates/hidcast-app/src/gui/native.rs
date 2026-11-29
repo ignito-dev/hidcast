@@ -11,7 +11,11 @@
 
 use gpui_kit::Window;
 
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn click_through(_window: &Window) {}
+
 /// Make the overlay window ignore the mouse (best effort).
+#[cfg(any(target_os = "macos", windows))]
 pub fn click_through(window: &Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = HasWindowHandle::window_handle(window) else { return };

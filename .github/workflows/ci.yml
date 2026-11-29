@@ -35,6 +35,7 @@ jobs:
   firmware:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         board: [nicenano, pca10059]
         flavor: [dev, release]
@@ -44,12 +45,16 @@ jobs:
         with:
           targets: thumbv7em-none-eabihf
           components: llvm-tools
-      - name: libclang for nrf-sdc bindgen
-        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+      - name: libclang and ARM C headers for nrf-sdc / nrf-mpsl bindgen
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev gcc-arm-none-eabi libnewlib-arm-none-eabi
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: firmware
       - run: FLAVOR=${{ matrix.flavor }} ./firmware/build.sh ${{ matrix.board }}
+        env:
+          # nrf-sdc/nrf-mpsl bindgen doesn't pass a sysroot; older clang
+          # (Ubuntu's 18) then can't find newlib's stdint.h.
+          BINDGEN_EXTRA_CLANG_ARGS: --sysroot=/usr/lib/arm-none-eabi
       - uses: actions/upload-artifact@v4
         with:
           name: firmware-${{ matrix.board }}-${{ matrix.flavor }}
