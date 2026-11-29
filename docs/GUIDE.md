@@ -82,6 +82,41 @@ hidcast send --macro 1
 hidcast send --text "hello\n"            # uses the receiver's layout (en-US, en-GB, en-GB-mac)
 ```
 
+## In the window
+
+- **Settings** (the gear): the take-control hotkey (pick a preset, or record your own
+  combination), sounds, open HIDCast at login, and for the selected receiver its keyboard
+  layout, target computer (automatic, Windows, Mac or Linux) and the ⌘/Ctrl swap. Also where
+  keys are kept and a button that opens the log folder.
+- **Macros:** "Send keys" lists the soft keys you use most and the recent ones, plus your
+  macros. The macro editor adds, edits and reorders steps, sets the command key (1–9), the
+  systems a macro runs on and "Ask before running", and has a test run. Macros are saved in
+  `macros.toml` in the config folder, so the CLI sees them too.
+- **Type text:** type the clipboard, a text file (pick one or drop it on the window) or a few
+  lines you enter. A preview shows the first lines, highlights characters the receiver's layout
+  can't type, and estimates the time. Options per receiver: speed, Enter or skip blank lines,
+  and a wait after each line. A progress bar with **Stop** shows while it types; Stop lets go of
+  every key at once.
+- **Replace key** gives a receiver plugged into this computer a new key. If it already runs the
+  firmware bundled with the app, only the 4 KiB key page is written (16 UF2 blocks); otherwise
+  (or over Nordic DFU) the whole image is. `hidcast flash` does the same; `--full` forces the
+  whole image.
+
+Only one HIDCast window runs at a time; opening it again brings the window forward.
+
+### Logs
+
+The window logs to a file, kept at three files of 2 MB each:
+
+| OS | Folder |
+|---|---|
+| macOS | `~/Library/Logs/HIDCast` |
+| Windows | `%LOCALAPPDATA%\HIDCast\logs` |
+| Linux | `~/.local/state/hidcast` |
+
+`-v` logs more detail (`-vv` for everything). The command-line tool logs to the terminal
+(`RUST_LOG` works too).
+
 ## Dongle LED
 
 | Pattern | Meaning |
@@ -151,6 +186,39 @@ moves weekly).
   (`brew install llvm`, then add `$(brew --prefix llvm)/bin`). A Linux cross-check from macOS
   needs the packages above for the target (pkg-config), so it is done in CI instead.
 
+## Release builds
+
+`.github/workflows/release.yml` builds everything on a `v*` tag and makes a **draft** GitHub
+Release with SHA-256 sums. Run it by hand (Actions → Release → Run workflow) to build without
+releasing.
+
+- Release firmware for both boards (Linux), embedded into every app build.
+- Windows: the portable `HIDCast-<ver>-windows-x64.exe` and an Inno Setup installer
+  (`packaging/windows/hidcast.iss`).
+- macOS: separate `HIDCast-<ver>-macos-arm64.dmg` and `…-macos-x86_64.dmg` (a universal app
+  would be twice the size), built by `packaging/macos/build-app.sh`.
+- Linux: `HIDCast-<ver>-linux-x64.tar.gz` with the binary, udev rule, desktop file and icon.
+
+Locally: `packaging/macos/build-app.sh` (add `TARGET=x86_64-apple-darwin` for Intel), or
+`HIDCAST_FIRMWARE_DIR=firmware/dist/release cargo build --release -p hidcast-app` after
+`FLAVOR=release ./firmware/build.sh <board>`. The release profile uses LTO and `opt-level = "s"`,
+so it takes a few minutes.
+
+**Secrets** (all optional; without them the macOS app is signed ad-hoc and the release notes say
+so):
+
+| Secret | What |
+|---|---|
+| `MACOS_CERT_P12` | Developer ID Application certificate and key, `.p12`, base64 |
+| `MACOS_CERT_PASSWORD` | its password |
+| `NOTARY_KEY_P8`, `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID` | App Store Connect API key for notarization |
+| `APPLE_ID`, `APPLE_APP_PASSWORD`, `APPLE_TEAM_ID` | or an Apple ID with an app-specific password |
+| `TAP_TOKEN` | a token that can push to `ignito-dev/homebrew-tap` |
+
+**Homebrew:** after publishing a release, run the workflow by hand with `tap_version` set (e.g.
+`0.1.0`). It fills the cask template (`packaging/homebrew/hidcast.rb`) with the dmg checksums and
+opens a pull request against `ignito-dev/homebrew-tap`.
+
 ## Layout
 
 | Path | What |
@@ -162,7 +230,7 @@ moves weekly).
 | `crates/hidcast-macros` | macros and soft keys |
 | `crates/hidcast-app` | the `hidcast` binary: window, CLI, key store |
 | `firmware/` | Embassy firmware for the dongle (USB HID plus a BLE peripheral) |
-| `packaging/` | macOS `.app` bundle, Linux udev rule and desktop file |
+| `packaging/` | macOS `.app` bundle, Windows installer, Linux udev rule and desktop file, Homebrew cask |
 
 ## Licence
 
