@@ -46,7 +46,16 @@ Plug a new dongle into your laptop and HIDCast offers to set it up.
 Download the latest release from the
 [Releases page](https://github.com/ignito-dev/hidcast/releases).
 
-Homebrew support is planned.
+- **Windows:** run `HIDCast-…-windows-x64-setup.exe` (no admin rights needed), or use the
+  portable `HIDCast-…-windows-x64.exe` as is.
+- **macOS:** open `HIDCast-…-macos-arm64.dmg` (Apple silicon) or `…-macos-x86_64.dmg` (Intel)
+  and drag HIDCast to Applications. Or, from the first release on:
+  `brew install --cask ignito-dev/tap/hidcast`.
+- **Linux:** unpack `HIDCast-…-linux-x64.tar.gz` and follow `INSTALL.txt` inside.
+
+On first run, macOS asks for **Input Monitoring**, **Accessibility** and **Bluetooth**; HIDCast
+shows the steps and opens the right Settings pages. On Linux, join the `input` group and install
+the udev rule (see the [guide](docs/GUIDE.md#permissions)).
 
 ## Build from source
 
