@@ -26,6 +26,10 @@ pub struct ScanArgs {
     /// Seconds to scan.
     #[arg(long, default_value_t = 5.0)]
     pub timeout: f64,
+    /// Diagnostics: list every Bluetooth advertiser the OS reports, not just
+    /// HIDCast receivers.
+    #[arg(long)]
+    pub all: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -133,6 +137,29 @@ pub fn scan(a: &ScanArgs, store: &KeyStore) -> Result<()> {
         }
     }
     let secs = a.timeout.max(0.5);
+    if a.all {
+        eprintln!("Scanning for every Bluetooth advertiser for {secs:.1} s...");
+        let all = runtime()?.block_on(ble::scan_raw(Duration::from_secs_f64(secs))).map_err(ble_hint)?;
+        println!("{} advertiser(s) seen", all.len());
+        for d in &all {
+            let tag = match (d.hidcast_service, d.hidcast_mfg) {
+                (true, true) => "  <- HIDCast (service + data)",
+                (true, false) => "  <- HIDCast service, NO manufacturer data (scan response missing?)",
+                (false, true) => "  <- HIDCast data, NO service UUID",
+                _ => "",
+            };
+            let mfg: Vec<String> = d.manufacturer.iter().map(|(c, n)| format!("{c:04x}:{n}B")).collect();
+            println!(
+                "  {:<17} {:>4} dBm  {:<20} services={} mfg=[{}]{tag}",
+                d.address,
+                d.rssi.map(|r| r.to_string()).unwrap_or_else(|| "?".into()),
+                d.name.as_deref().unwrap_or("-"),
+                d.services.len(),
+                mfg.join(" ")
+            );
+        }
+        return Ok(());
+    }
     eprintln!("Scanning for HIDCast receivers for {secs:.1} s...");
     let found = runtime()?.block_on(ble::scan(&known, Duration::from_secs_f64(secs))).map_err(ble_hint)?;
     let rssi = |r: Option<i16>| r.map(|v| format!("{v} dBm")).unwrap_or_else(|| "? dBm".into());

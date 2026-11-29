@@ -17,7 +17,7 @@ use hidcast_proto::adv::{self, COMPANY_ID, MFG_DATA_LEN, RX_CHAR_UUID, SERVICE_U
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::frame::MIN_ATT_MTU;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{sleep, Instant, sleep_until};
 use uuid::Uuid;
 
 use crate::transport::{Connection, Connector, Transport};
@@ -144,6 +144,45 @@ pub async fn scan_with(
     let mut v: Vec<Found> = found.into_values().collect();
     v.sort_by_key(|f| std::cmp::Reverse((live.contains(&f.id), f.rssi.unwrap_or(i16::MIN))));
     Ok(v)
+}
+
+/// One advertiser as the OS reports it (diagnostics: `hidcast scan --all`).
+#[derive(Debug, Clone)]
+pub struct RawAdvertiser {
+    pub address: String,
+    pub name: Option<String>,
+    pub rssi: Option<i16>,
+    pub services: Vec<uuid::Uuid>,
+    /// (company id, data length).
+    pub manufacturer: Vec<(u16, usize)>,
+    /// Advertises the HIDCast service UUID.
+    pub hidcast_service: bool,
+    /// Carries manufacturer data under the HIDCast company ID.
+    pub hidcast_mfg: bool,
+}
+
+/// Scan with no filter at all and report every advertiser the OS delivers.
+/// For diagnosing platforms where HIDCast receivers aren't found.
+pub async fn scan_raw(timeout: Duration) -> Result<Vec<RawAdvertiser>> {
+    let adapter = adapter().await?;
+    adapter.start_scan(ScanFilter::default()).await?;
+    sleep(timeout).await;
+    let _ = adapter.stop_scan().await;
+    let mut out = Vec::new();
+    for p in adapter.peripherals().await? {
+        let Ok(Some(pr)) = p.properties().await else { continue };
+        out.push(RawAdvertiser {
+            address: pr.address.to_string(),
+            name: pr.local_name.clone(),
+            rssi: pr.rssi,
+            hidcast_service: pr.services.contains(&SERVICE),
+            hidcast_mfg: pr.manufacturer_data.contains_key(&COMPANY_ID),
+            services: pr.services.clone(),
+            manufacturer: pr.manufacturer_data.iter().map(|(k, v)| (*k, v.len())).collect(),
+        });
+    }
+    out.sort_by_key(|a| std::cmp::Reverse((a.hidcast_service || a.hidcast_mfg, a.rssi.unwrap_or(i16::MIN))));
+    Ok(out)
 }
 
 async fn consider(p: &Peripheral, known: &[(u64, Psk)], found: &mut HashMap<PeripheralId, Found>) {
