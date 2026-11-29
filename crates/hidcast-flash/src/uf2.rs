@@ -247,7 +247,9 @@ mod tests {
         assert_eq!(f.num_blocks as usize, data.len() / BLOCK_SIZE);
         let (start, end) = f.image.range().unwrap();
         assert_eq!(start, 0x1000, "dump starts after the MBR");
-        assert!(end <= NICENANO.app_end);
+        // CURRENT.UF2 spans exactly the bootloader's UF2 write window, which ends at
+        // USER_FLASH_END = 0xAD000: the key page (last writable page) is inside it.
+        assert_eq!(end, NICENANO.key_page + hidcast_proto::board::PAGE_SIZE);
         // SoftDevice present: its vector table is not erased.
         assert_ne!(f.image.byte_at(0x1000), Some(0xFF));
         // Application area is blank on the fresh board.

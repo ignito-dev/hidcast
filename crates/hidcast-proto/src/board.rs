@@ -46,13 +46,20 @@ pub const UF2_FAMILY_NRF52840: u32 = 0xADA5_2840;
 
 /// nice!nano (and clones). Verified on a real board: UF2 Bootloader 0.6.0,
 /// `Board-ID: nRF52840-nicenano`, S140 6.1.1 at 0x1000..0x26000.
+///
+/// The Adafruit bootloader only accepts UF2 writes in `0x1000..USER_FLASH_END`
+/// (`USER_FLASH_END = 0xAD000` in 0.6.0, src/usb/uf2/uf2cfg.h; the space above
+/// is reserved for bootloader updates / app data). Out-of-range blocks are
+/// rejected and not counted, so the transfer never completes. Hence the key
+/// page sits in the last writable page, 0xAC000. UF2 only erases pages it
+/// writes, so a firmware-only update preserves it.
 pub const NICENANO: BoardProfile = BoardProfile {
     name: "nicenano",
     match_board_ids: &["nRF52840-nicenano"],
     bootloader: Bootloader::AdafruitUf2 { family_id: UF2_FAMILY_NRF52840, gpregret_magic: 0x57 },
     app_start: 0x0002_6000,
-    app_end: 0x000E_C000,
-    key_page: 0x000E_C000,
+    app_end: 0x000A_C000,
+    key_page: 0x000A_C000,
     // Blue user LED on P0.15 (active high) on nice!nano v2; clones may differ.
     led: Some(Pin { port: 0, pin: 15, active_low: false }),
 };
