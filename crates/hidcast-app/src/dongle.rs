@@ -188,6 +188,7 @@ impl LocalUsb for DesktopUsb {
         let mode = match mode {
             WriteMode::Update => Mode::Update,
             WriteMode::Provision(k) => Mode::Provision(k.clone()),
+            WriteMode::KeyOnly(k) => Mode::KeyOnly(k.clone()),
         };
         let mut flasher = Self::target(target)?.flasher(profile, None).map_err(|e| format!("{e:#}"))?;
         let mut on = |p: Progress| match p {

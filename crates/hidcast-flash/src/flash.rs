@@ -21,6 +21,21 @@ pub enum Mode {
     Update,
     /// Firmware plus a fresh key page.
     Provision(KeyPage),
+    /// The key page alone, for a board that already runs current firmware.
+    /// The UF2 bootloader writes only the blocks it receives, so the
+    /// firmware stays as it is. Not possible over Nordic DFU, which replaces
+    /// the whole application.
+    KeyOnly(KeyPage),
+}
+
+impl Mode {
+    /// The key page this mode writes, if any.
+    pub fn key(&self) -> Option<&KeyPage> {
+        match self {
+            Mode::Update => None,
+            Mode::Provision(k) | Mode::KeyOnly(k) => Some(k),
+        }
+    }
 }
 
 /// Progress events for UIs.
@@ -42,12 +57,14 @@ pub trait Flasher {
     fn flash(&mut self, firmware: &FlashImage, mode: &Mode, progress: &mut dyn FnMut(Progress)) -> Result<()>;
 }
 
-/// Assemble the full image for `mode`, validating the firmware first.
+/// Assemble the image for `mode`, validating the firmware first. For
+/// [`Mode::KeyOnly`] that is the key page alone.
 pub fn build_image(firmware: &FlashImage, profile: &'static BoardProfile, mode: &Mode) -> Result<FlashImage> {
     firmware.validate(profile)?;
     match mode {
         Mode::Update => Ok(firmware.clone()),
         Mode::Provision(k) => firmware.with_key_page(profile, k),
+        Mode::KeyOnly(k) => FlashImage::from_bin(&k.encode_page(), profile.key_page),
     }
 }
 
@@ -191,14 +208,22 @@ impl Flasher for NordicDfuFlasher {
     }
 
     fn flash(&mut self, firmware: &FlashImage, mode: &Mode, progress: &mut dyn FnMut(Progress)) -> Result<()> {
-        if matches!(mode, Mode::Update) {
+        match mode {
             // The DFU bootloader replaces the whole application bank, so we
             // can't preserve a key page we don't know. Updates over DFU must
             // re-send the key page; the caller has to supply it.
-            return Err(Error::Dfu(
-                "firmware-only update is not possible over Nordic DFU (it erases the key page); re-provision instead"
-                    .into(),
-            ));
+            Mode::Update => {
+                return Err(Error::Dfu(
+                    "firmware-only update is not possible over Nordic DFU (it erases the key page); re-provision instead"
+                        .into(),
+                ));
+            }
+            Mode::KeyOnly(_) => {
+                return Err(Error::Dfu(
+                    "a key-only write is not possible over Nordic DFU (it needs the whole application image)".into(),
+                ));
+            }
+            Mode::Provision(_) => {}
         }
         let payload = Self::dfu_payload(firmware, self.profile, mode)?;
         let mut conn = DfuConnection::open_serial(&self.port_name)?;
@@ -262,6 +287,28 @@ mod tests {
         let prov = uf2::read(&build_uf2(&fw(), &NICENANO, &Mode::Provision(k.clone()), Some(0x239A_00B3)).unwrap()).unwrap();
         assert_eq!(prov.family_ids, vec![0x239A_00B3]);
         assert_eq!(prov.image.range().unwrap().1, NICENANO.key_page + 4096);
+    }
+
+    #[test]
+    fn key_only_is_the_key_page_blocks() {
+        let k = KeyPage { dev_id: 7, psk: [3; 32] };
+        let data = build_uf2(&fw(), &NICENANO, &Mode::KeyOnly(k.clone()), None).unwrap();
+        // 4 KiB page, 256 bytes per block.
+        assert_eq!(data.len() / uf2::BLOCK_SIZE, 16);
+        let r = uf2::read(&data).unwrap();
+        assert_eq!(r.image.range(), Some((NICENANO.key_page, NICENANO.key_page + 4096)));
+        let page = r.image.flatten(NICENANO.key_page).unwrap();
+        assert_eq!(KeyPage::decode(&page).unwrap(), k);
+        assert_eq!(Mode::KeyOnly(k.clone()).key(), Some(&k));
+        assert_eq!(Mode::Update.key(), None);
+    }
+
+    #[test]
+    fn key_only_refused_over_dfu() {
+        let k = KeyPage { dev_id: 7, psk: [3; 32] };
+        let mut f = NordicDfuFlasher::new("not-a-port".into(), &PCA10059).unwrap();
+        let fw = FlashImage::from_bin(&[1, 2, 3, 4], PCA10059.app_start).unwrap();
+        assert!(matches!(f.flash(&fw, &Mode::KeyOnly(k), &mut |_| {}), Err(Error::Dfu(_))));
     }
 
     #[test]

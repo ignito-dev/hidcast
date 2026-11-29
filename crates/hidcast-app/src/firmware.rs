@@ -60,6 +60,15 @@ pub fn flavor(img: &FlashImage, source: &Source, board: &str) -> Option<Flavor> 
     }
 }
 
+/// Version of an image: the `hidcast-<board>.version` file next to it, or
+/// the embedded copy. `None` = can't tell.
+pub fn version(source: &Source, board: &str) -> Option<(u8, u8, u8)> {
+    match source {
+        Source::File(p) => std::fs::read_to_string(p.with_extension("version")).ok().as_deref().and_then(parse_version),
+        Source::Embedded => embedded_version(board).and_then(parse_version),
+    }
+}
+
 /// `firmware/dist/hidcast-<board>.bin`, relative to the current directory
 /// or, failing that, to this source tree's repository root.
 pub fn default_path(board: &str) -> PathBuf {
@@ -119,6 +128,17 @@ mod tests {
         assert_eq!(parse_version("1.2.3-rc1\n"), Some((1, 2, 3)));
         assert_eq!(parse_version("1.2"), None);
         assert_eq!(parse_version("x"), None);
+    }
+
+    #[test]
+    fn version_file_next_to_the_image() {
+        let d = std::env::temp_dir().join(format!("hidcast-fwver-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let bin = d.join("hidcast-nicenano.bin");
+        assert_eq!(version(&Source::File(bin.clone()), "nicenano"), None);
+        std::fs::write(d.join("hidcast-nicenano.version"), "0.3.1\n").unwrap();
+        assert_eq!(version(&Source::File(bin), "nicenano"), Some((0, 3, 1)));
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

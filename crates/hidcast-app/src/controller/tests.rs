@@ -609,6 +609,8 @@ struct FakeUsb {
     /// The dev_id the board has (a provision changes it).
     board_dev_id: Mutex<Option<u64>>,
     flavor: Mutex<Option<Flavor>>,
+    /// The firmware version the board runs (the bundled one is 0.2.0).
+    version: Mutex<(u8, u8, u8)>,
 }
 
 impl FakeUsb {
@@ -620,12 +622,13 @@ impl FakeUsb {
             fail_write: AtomicBool::new(false),
             board_dev_id: Mutex::new(None),
             flavor: Mutex::new(Some(Flavor::Release)),
+            version: Mutex::new((0, 1, 0)),
         })
     }
     fn info(&self) -> FwInfo {
         FwInfo {
             dev_id: *self.board_dev_id.lock().unwrap(),
-            version: (0, 1, 0),
+            version: *self.version.lock().unwrap(),
             flavor: *self.flavor.lock().unwrap(),
             board: "nicenano".into(),
             last_reset: ResetInfo::default(),
@@ -678,23 +681,25 @@ impl LocalUsb for FakeUsb {
         self.log(match mode {
             WriteMode::Update => "write-update",
             WriteMode::Provision(_) => "write-provision",
+            WriteMode::KeyOnly(_) => "write-key-only",
         });
         progress(0.5);
         if self.fail_write.load(Ordering::SeqCst) {
             return Err("drive vanished".into());
         }
-        if let WriteMode::Provision(k) = mode {
+        if let Some(k) = mode.key() {
             *self.board_dev_id.lock().unwrap() = Some(k.dev_id);
         }
-        *self.flavor.lock().unwrap() = Some(Flavor::Release);
+        if !matches!(mode, WriteMode::KeyOnly(_)) {
+            *self.flavor.lock().unwrap() = Some(Flavor::Release);
+            *self.version.lock().unwrap() = (0, 2, 0);
+        }
         progress(1.);
         Ok(())
     }
     fn wait_running(&self, _: Duration) -> Result<FwInfo, String> {
         self.log("wait-running");
-        let mut i = self.info();
-        i.version = (0, 2, 0);
-        Ok(i)
+        Ok(self.info())
     }
 }
 
@@ -816,6 +821,34 @@ fn failed_replace_key_restores_the_old_key() {
     let new = store.get("bench-1").unwrap();
     assert_ne!(new.dev_id, ID);
     assert_eq!(store.names().len(), 1);
+}
+
+#[test]
+fn replace_key_on_current_firmware_writes_only_the_key() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    *usb.version.lock().unwrap() = (0, 2, 0);
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let r = local_rig(store.clone(), usb.clone());
+    let s = wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    assert!(!s.local_device.unwrap().update_recommended);
+    r.h.send(UiCommand::SetUpLocal { name: "bench-1".into(), layout: Layout::EnGb });
+    job_done(&r).unwrap();
+    assert_eq!(usb.calls(), ["wait-bootloader", "write-key-only", "wait-running"]);
+    let new = store.get("bench-1").unwrap();
+    assert_ne!(new.dev_id, ID);
+    assert_eq!(*usb.board_dev_id.lock().unwrap(), Some(new.dev_id));
+}
+
+#[test]
+fn replace_key_on_outdated_firmware_writes_the_whole_image() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::SetUpLocal { name: "bench-1".into(), layout: Layout::EnGb });
+    job_done(&r).unwrap();
+    assert_eq!(usb.calls(), ["wait-bootloader", "write-provision", "wait-running"], "0.1.0 runs, 0.2.0 bundled");
 }
 
 #[test]
