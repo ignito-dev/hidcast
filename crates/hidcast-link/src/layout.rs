@@ -21,6 +21,12 @@ pub enum Layout {
     /// US English (ANSI).
     #[default]
     EnUs,
+    /// United Kingdom, Windows/Linux (ISO): `"` on Shift+2, `£` on Shift+3,
+    /// `@` on Shift+', `#~` next to Enter, `\|` left of Z, AltGr+4 = `€`.
+    EnGb,
+    /// British, macOS (ISO): `@` on Shift+2, `£` on Shift+3, `#` on
+    /// Option+3, `€` on Option+2; otherwise like US.
+    EnGbMac,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -32,11 +38,13 @@ pub enum LayoutError {
 }
 
 impl Layout {
-    pub const ALL_NAMES: &'static [&'static str] = &["en-US"];
+    pub const ALL_NAMES: &'static [&'static str] = &["en-US", "en-GB", "en-GB-mac"];
 
     pub fn name(self) -> &'static str {
         match self {
             Layout::EnUs => "en-US",
+            Layout::EnGb => "en-GB",
+            Layout::EnGbMac => "en-GB-mac",
         }
     }
 
@@ -45,6 +53,8 @@ impl Layout {
     pub fn stroke(self, c: char) -> Option<Stroke> {
         match self {
             Layout::EnUs => en_us(c),
+            Layout::EnGb => en_gb(c),
+            Layout::EnGbMac => en_gb_mac(c),
         }
     }
 
@@ -79,6 +89,8 @@ impl FromStr for Layout {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "en-us" | "us" | "en" => Ok(Layout::EnUs),
+            "en-gb" | "uk" | "gb" | "en-gb-win" => Ok(Layout::EnGb),
+            "en-gb-mac" | "uk-mac" | "gb-mac" => Ok(Layout::EnGbMac),
             _ => Err(LayoutError::UnknownLayout(s.to_string())),
         }
     }
@@ -132,6 +144,42 @@ fn en_us(c: char) -> Option<Stroke> {
     }
 }
 
+/// UK (Windows/Linux, ISO). Differences from US only.
+fn en_gb(c: char) -> Option<Stroke> {
+    const S: u8 = modifier::LEFT_SHIFT;
+    const ALTGR: u8 = modifier::RIGHT_ALT;
+    let k = |usage, modifiers| Some(Stroke { usage, modifiers });
+    match c {
+        '"' => k(0x1F, S),
+        '£' => k(0x20, S),
+        '\'' => k(0x34, 0),
+        '@' => k(0x34, S),
+        '#' => k(0x32, 0), // Non-US # (ISO key next to Enter)
+        '~' => k(0x32, S),
+        '\\' => k(0x64, 0), // Non-US \ (ISO key left of Z)
+        '|' => k(0x64, S),
+        '`' => k(0x35, 0),
+        '¬' => k(0x35, S),
+        '¦' => k(0x35, ALTGR),
+        '€' => k(0x21, ALTGR),
+        _ => en_us(c),
+    }
+}
+
+/// British (macOS, ISO). Differences from US only. `@`, `"` and `~` verified
+/// on a real British-layout Mac.
+fn en_gb_mac(c: char) -> Option<Stroke> {
+    const S: u8 = modifier::LEFT_SHIFT;
+    const OPT: u8 = modifier::LEFT_ALT;
+    let k = |usage, modifiers| Some(Stroke { usage, modifiers });
+    match c {
+        '£' => k(0x20, S),
+        '#' => k(0x20, OPT),
+        '€' => k(0x1F, OPT),
+        _ => en_us(c),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +189,26 @@ mod tests {
         for c in (0x20u8..0x7F).map(char::from) {
             assert!(Layout::EnUs.stroke(c).is_some(), "{c:?}");
         }
+    }
+
+    #[test]
+    fn uk_layouts_cover_ascii_and_differ_where_expected() {
+        for l in [Layout::EnGb, Layout::EnGbMac] {
+            for c in (0x20u8..0x7F).map(char::from) {
+                assert!(l.stroke(c).is_some(), "{l} {c:?}");
+            }
+            assert!(l.stroke('£').is_some() && l.stroke('€').is_some(), "{l}");
+        }
+        let gb = |c| Layout::EnGb.stroke(c).unwrap();
+        assert_eq!(gb('@'), Stroke { usage: 0x34, modifiers: modifier::LEFT_SHIFT });
+        assert_eq!(gb('"'), Stroke { usage: 0x1F, modifiers: modifier::LEFT_SHIFT });
+        assert_eq!(gb('#'), Stroke { usage: 0x32, modifiers: 0 });
+        assert_eq!(gb('\\'), Stroke { usage: 0x64, modifiers: 0 });
+        let mac = |c| Layout::EnGbMac.stroke(c).unwrap();
+        assert_eq!(mac('#'), Stroke { usage: 0x20, modifiers: modifier::LEFT_ALT });
+        assert_eq!(mac('@'), Layout::EnUs.stroke('@').unwrap());
+        assert_eq!("uk".parse::<Layout>().unwrap(), Layout::EnGb);
+        assert_eq!("en-GB-mac".parse::<Layout>().unwrap(), Layout::EnGbMac);
     }
 
     #[test]
