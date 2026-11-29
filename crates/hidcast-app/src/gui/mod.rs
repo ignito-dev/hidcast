@@ -1,29 +1,40 @@
-//! The HIDCast window (eframe/egui). A front-end over
+//! The HIDCast window, built with GPUI (Zed's UI framework) and
+//! gpui-component (Longbridge's GPUI Kit). A front-end over
 //! [`crate::controller::Controller`]: it renders the [`UiState`] snapshot and
-//! sends [`UiCommand`]s. Sound, the clipboard and the overlay window live
-//! here; all state logic lives in the controller.
+//! sends [`UiCommand`](crate::controller::UiCommand)s. Sound, the clipboard
+//! and the overlay window live here; all state logic lives in the controller.
 //!
 //! No tray icon and no hidden mode (PLAN.md §5c): closing the window quits
 //! and releases everything.
 
 mod app;
+mod assets;
 pub mod audio;
+mod native;
+mod overlay;
+mod route;
 mod shot;
+mod theme;
+mod widgets;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use gpui_kit::*;
 use hidcast_capture::{HotkeyConfig, RouterConfig, default_backend};
 use hidcast_link::Layout;
 
 use crate::control::{BleRadio, ConfigMacros, DesktopPermissions, StoreReceivers};
 use crate::controller::{
     CaptureView, Controller, ControllerConfig, Deps, KeyPlatform, MacroProgress, MacroView, Phase,
-    PermissionProblem, ReceiverView, UiState, banner, capture_ext,
+    PermissionProblem, ReceiverView, UiState, banner, capture_ext, copy,
 };
 use crate::store::KeyStore;
+use app::{Cmd, HidcastView, Mode};
 
 /// `hidcast [gui]` options.
 #[derive(clap::Parser, Debug)]
@@ -45,29 +56,31 @@ pub struct GuiArgs {
     pub hotkey: Option<String>,
     /// Development: show the window with canned state (no Bluetooth, no
     /// capture, no key store) and exit. Value: the phase to show
-    /// (released, captured, command, auto, searching, permissions).
+    /// (released, captured, command, auto, searching, permissions, empty, macro).
     #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "released", require_equals = true)]
     pub gui_smoke_test: Option<String>,
     /// With --gui-smoke-test: seconds before exiting (default 2).
     #[arg(long, hide = true, default_value_t = 2.0)]
     pub gui_smoke_secs: f64,
-    /// With --gui-smoke-test: save PNGs of this app's own windows here.
+    /// Development (feature `gui-shots`): render every canned state, light
+    /// and dark, to PNGs in DIR offscreen, then exit. No window is shown.
     #[arg(long, hide = true, value_name = "DIR")]
-    pub gui_smoke_shot: Option<PathBuf>,
+    pub gui_shots: Option<PathBuf>,
 }
 
-/// Where the window gets its state from.
-pub enum Source {
-    Live(crate::controller::ControllerHandle),
-    /// Canned state; commands are ignored.
-    Demo(Box<UiState>),
-}
+actions!(hidcast, [Quit, FocusNext, FocusPrev]);
 
 pub fn run(a: GuiArgs) -> Result<()> {
     let hotkey = match &a.hotkey {
         Some(s) => HotkeyConfig::parse(s).map_err(|e| anyhow!("bad --hotkey {s:?}: {e}"))?,
         None => HotkeyConfig::default(),
     };
+    if let Some(dir) = &a.gui_shots {
+        #[cfg(feature = "gui-shots")]
+        return shot::render_all(dir, &hotkey);
+        #[cfg(not(feature = "gui-shots"))]
+        return Err(anyhow!("--gui-shots {}: rebuild with `--features gui-shots`", dir.display()));
+    }
     let demo = a.gui_smoke_test.clone();
     let initial = match (&demo, &a.receiver) {
         (None, Some(sel)) => {
@@ -77,53 +90,112 @@ pub fn run(a: GuiArgs) -> Result<()> {
         _ => None,
     };
     let quit_after = demo.as_ref().map(|_| Duration::from_secs_f64(a.gui_smoke_secs.max(0.2)));
-    let shot = match (&demo, &a.gui_smoke_shot) {
-        (Some(phase), Some(dir)) => Some((dir.clone(), phase.clone())),
-        _ => None,
-    };
 
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("HIDCast")
-            .with_app_id("hidcast")
-            .with_inner_size([780.0, 860.0])
-            .with_min_inner_size([520.0, 480.0])
-            .with_position([120.0, 90.0])
-            // glow picks one GL config for every window: it must allow alpha
-            // for the transparent overlay. The panels paint an opaque background.
-            .with_transparent(true),
-        ..Default::default()
-    };
-    let config_dir = a.config_dir.clone();
-    let keystore_file = a.keystore_file.clone();
-    eframe::run_native(
-        "HIDCast",
-        options,
-        Box::new(move |cc| {
-            let source = match &demo {
-                Some(phase) => Source::Demo(Box::new(demo_state(phase, &hotkey))),
-                None => {
-                    let ctx = cc.egui_ctx.clone();
-                    let deps = Deps {
-                        backend: Some(default_backend()),
-                        permissions: Arc::new(DesktopPermissions),
-                        radio: Arc::new(BleRadio),
-                        receivers: Arc::new(StoreReceivers { config_dir: config_dir.clone(), keystore_file }),
-                        macros: Arc::new(ConfigMacros { config_dir }),
-                    };
-                    let cfg = ControllerConfig {
-                        router: RouterConfig { hotkey: hotkey.clone(), ..Default::default() },
-                        initial,
-                        repaint: Some(Arc::new(move || ctx.request_repaint())),
-                        ..Default::default()
-                    };
-                    Source::Live(Controller::spawn(cfg, deps)?)
-                }
+    // The controller (and its runtime) lives outside GPUI so that quitting
+    // always reaches `shutdown`, which releases every key on the target.
+    let handle = Rc::new(RefCell::new(None));
+    let (state, cmd, rx) = match &demo {
+        Some(phase) => (demo_state(phase, &hotkey), Cmd::default(), None),
+        None => {
+            let deps = Deps {
+                backend: Some(default_backend()),
+                permissions: Arc::new(DesktopPermissions),
+                radio: Arc::new(BleRadio),
+                receivers: Arc::new(StoreReceivers { config_dir: a.config_dir.clone(), keystore_file: a.keystore_file.clone() }),
+                macros: Arc::new(ConfigMacros { config_dir: a.config_dir.clone() }),
             };
-            Ok(Box::new(app::HidcastApp::new(cc, source, quit_after.map(|d| Instant::now() + d), shot)))
-        }),
-    )
-    .map_err(|e| anyhow!("window: {e}"))
+            let cfg = ControllerConfig {
+                router: RouterConfig { hotkey: hotkey.clone(), ..Default::default() },
+                initial,
+                ..Default::default()
+            };
+            let h = Controller::spawn(cfg, deps)?;
+            let rx = h.subscribe();
+            if let Some(mut n) = h.take_notices() {
+                // Notices go to the log (`-v`).
+                h.runtime().spawn(async move {
+                    while let Some(n) = n.recv().await {
+                        if n.warn { log::warn!("{}", n.text) } else { log::info!("{}", n.text) }
+                    }
+                });
+            }
+            let s = h.state();
+            *handle.borrow_mut() = Some(h);
+            (s, Cmd::live(handle.clone()), Some(rx))
+        }
+    };
+    let mode = if demo.is_some() { Mode::Demo } else { Mode::Live };
+
+    let shutdown = {
+        let handle = handle.clone();
+        move || {
+            if let Some(mut h) = handle.borrow_mut().take() {
+                h.shutdown();
+            }
+        }
+    };
+    let quit_hook = shutdown.clone();
+    gpui_kit::application().with_assets(assets::HidcastAssets).run(move |cx: &mut App| {
+        gpui_kit::init(cx);
+        native::set_app_icon();
+        theme::apply(app::is_dark(cx.window_appearance()), cx);
+        cx.bind_keys([KeyBinding::new(if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" }, Quit, None)]);
+        cx.bind_keys([KeyBinding::new("tab", FocusNext, None), KeyBinding::new("shift-tab", FocusPrev, None)]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.set_menus(vec![Menu::new("HIDCast").items([MenuItem::action("Quit HIDCast", Quit)])]);
+
+        let opts = WindowOptions {
+            titlebar: Some(TitlebarOptions { title: Some("HIDCast".into()), ..Default::default() }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(520.), px(660.)), cx))),
+            window_min_size: Some(size(px(480.), px(600.))),
+            app_id: Some("hidcast".into()),
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+        let opened = gpui_kit::open_window(opts, cx, |window, cx| {
+            cx.new(|cx| {
+                let mut v = HidcastView::new(cmd, state, mode, window, cx);
+                if let Some(rx) = rx {
+                    v.watch(rx, cx);
+                }
+                v
+            })
+        });
+        let (win, _view) = match opened {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("error: window: {e:#}");
+                cx.quit();
+                return;
+            }
+        };
+        let main_id = win.window_id();
+        // Closing the window quits HIDCast (and releases everything).
+        cx.on_window_closed(move |cx, id| {
+            if id == main_id {
+                cx.quit();
+            }
+        })
+        .detach();
+        let hook = quit_hook.clone();
+        cx.on_app_quit(move |_| {
+            hook();
+            async {}
+        })
+        .detach();
+        if let Some(d) = quit_after {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(d).await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        }
+        cx.activate(true);
+    });
+    // In case the event loop returned without the quit hook.
+    shutdown();
+    Ok(())
 }
 
 /// Canned state for `--gui-smoke-test=<phase>`.
@@ -169,6 +241,7 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
         platform: p,
         hotkey_text: banner::hotkey_text(hotkey, p),
         hotkey_short: banner::hotkey_short(hotkey, p),
+        hotkey_caps: copy::hotkey_caps(hotkey, p),
         emergency_text: capture_ext::emergency_help(),
         ..Default::default()
     };
@@ -189,6 +262,16 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
         "permissions" => {
             s.capture.running = false;
             s.capture.permissions = vec![PermissionProblem::InputMonitoring, PermissionProblem::Accessibility];
+        }
+        "empty" => {
+            s.phase = Phase::NoReceivers;
+            s.receivers.clear();
+            s.target = None;
+            s.target_dev_id = None;
+            s.link_up = false;
+            s.leds = None;
+            s.rssi = None;
+            s.macros.clear();
         }
         "macro" => s.macro_progress = Some(MacroProgress { name: "Login".into(), done: 1, total: 3 }),
         _ => {}

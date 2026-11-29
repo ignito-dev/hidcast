@@ -24,8 +24,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
+          # GUI = GPUI: xkbcommon (+x11), Wayland, X11/xcb, fontconfig/freetype; Vulkan at runtime.
           sudo apt-get install -y libdbus-1-dev pkg-config libasound2-dev \
-            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libfontconfig-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
