@@ -44,7 +44,7 @@ Plug a new dongle into your laptop and HIDCast offers to set it up.
 ## Install
 
 Download the latest release from the
-[Releases page](https://github.com/ignito-pg/hidcast/releases).
+[Releases page](https://github.com/ignito-dev/hidcast/releases).
 
 Homebrew support is planned.
 
