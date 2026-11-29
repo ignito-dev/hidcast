@@ -68,8 +68,72 @@ pub fn save(path: &Path, width: u32, height: u32, rgba: &[u8]) {
 }
 
 /// Canned states rendered by `--gui-shots`.
-pub const PHASES: &[&str] =
-    &["released", "captured", "command", "auto", "searching", "permissions", "empty", "macro", "clipboard", "confirm", "focus", "more", "settings"];
+pub const PHASES: &[&str] = &[
+    "released",
+    "captured",
+    "command",
+    "auto",
+    "searching",
+    "permissions",
+    "empty",
+    "macro",
+    "clipboard",
+    "confirm",
+    "focus",
+    "more",
+    "settings",
+    "auto-emergency",
+    "auto-limit",
+    "auto-os",
+    "auto-forced",
+    "auto-watchdog",
+    "long-name",
+    "long-name-auto",
+];
+
+/// States that change only the hero: their "Send keys" heading must sit at
+/// the same y (checked by `scripts/check-hero.py`).
+pub const HERO_STATES: &[&str] = &["released", "captured", "command", "auto", "searching", "macro"];
+
+/// One hero-state render: (name, "Send keys" top, header ink (y, x), scale).
+type Geometry = (String, Option<usize>, Option<(usize, usize)>, usize);
+
+/// RGBA image view for the geometry checks.
+struct Shot<'a> {
+    w: usize,
+    h: usize,
+    px: &'a [u8],
+}
+
+impl Shot<'_> {
+    fn at(&self, x: usize, y: usize) -> [u8; 3] {
+        let i = (y * self.w + x) * 4;
+        [self.px[i], self.px[i + 1], self.px[i + 2]]
+    }
+    /// Top of the "Send keys" heading: the first inked row in the left
+    /// third below the first full-width hairline under the header. The
+    /// hero's red banner and route borders never span the width in the
+    /// hairline colour, so they can't be mistaken for it.
+    fn send_keys_top(&self, bg: [u8; 3], hairline: [u8; 3]) -> Option<usize> {
+        let (x0, x1) = (self.w / 10, self.w * 9 / 10);
+        let start = self.h / 8;
+        let line = (start..self.h).find(|&y| (x0..x1).all(|x| self.at(x, y) == hairline))?;
+        let (l0, l1) = (self.w / 20, self.w / 3);
+        (line + 2..self.h).find(|&y| (l0..l1).any(|x| self.at(x, y) != bg))
+    }
+    /// First inked (row, column) of the header text, skipping the frame.
+    fn header_ink(&self, bg: [u8; 3], frame: usize) -> Option<(usize, usize)> {
+        let (x0, x1) = (frame + 2, self.w / 2);
+        let y = (frame + 2..self.h / 10).find(|&y| (x0..x1).any(|x| self.at(x, y) != bg))?;
+        let x = (x0..x1).find(|&x| (frame + 2..self.h / 10).any(|y| self.at(x, y) != bg))?;
+        Some((y, x))
+    }
+}
+
+/// Phases also rendered at the window's minimum size (`<phase>-min-<tag>.png`).
+fn also_min(phase: &str) -> bool {
+    phase.starts_with("auto") || phase.starts_with("long-name") || matches!(phase, "released" | "captured" | "command")
+}
 
 #[cfg(feature = "gui-shots")]
 pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow::Result<()> {
@@ -91,7 +155,7 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
         // Final frames, not entrance animations.
         cx.set_reduce_motion(true);
     });
-    let shoot = |cx: &mut HeadlessAppContext, win: AnyWindowHandle, name: String| -> anyhow::Result<()> {
+    let shoot = |cx: &mut HeadlessAppContext, win: AnyWindowHandle, name: String| -> anyhow::Result<(usize, usize, Vec<u8>)> {
         for _ in 0..3 {
             cx.run_until_parked();
             let _ = cx.update_window(win, |_, window, _| window.refresh());
@@ -101,11 +165,20 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
         save(&dir.join(name), img.width(), img.height(), img.as_raw());
         let _ = cx.update_window(win, |_, window, _| window.remove_window());
         cx.run_until_parked();
-        Ok(())
+        Ok((img.width() as usize, img.height() as usize, img.into_raw()))
     };
+    let mut problems = Vec::new();
     for dark in [false, true] {
         cx.update(|cx| theme::apply(dark, cx));
         let tag = if dark { "dark" } else { "light" };
+        let pal = if dark { theme::Palette::dark() } else { theme::Palette::light() };
+        let rgb = |c: Hsla| {
+            let c = c.to_rgb();
+            [(c.r * 255.).round() as u8, (c.g * 255.).round() as u8, (c.b * 255.).round() as u8]
+        };
+        let (bg, hairline) = (rgb(pal.surface), rgb(pal.hairline));
+        // (phase, size) -> "Send keys" top / header ink, physical px.
+        let mut tops: Vec<Geometry> = Vec::new();
         for phase in PHASES {
             let state = super::demo_state(phase, hotkey);
             let dialog = match *phase {
@@ -116,23 +189,56 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
                 "settings" => Some("settings"),
                 _ => None,
             };
-            let st = state.clone();
-            let w = cx.open_window(size(px(520.), px(660.)), move |window, cx| {
-                let v = cx.new(|cx| {
-                    let mut v = HidcastView::new(Cmd::default(), st, Mode::Shot, window, cx);
-                    v.demo_dialog = dialog;
-                    v
-                });
-                cx.new(|cx| gpui_kit::base::Root::new(v, window, cx))
-            })?;
-            shoot(&mut cx, w.into(), format!("{phase}-{tag}.png"))?;
+            let sizes: &[(f32, f32, &str)] =
+                if also_min(phase) { &[(520., 660., ""), (480., 600., "-min")] } else { &[(520., 660., "")] };
+            for &(w, h, suffix) in sizes {
+                let st = state.clone();
+                let win = cx.open_window(size(px(w), px(h)), move |window, cx| {
+                    let v = cx.new(|cx| {
+                        let mut v = HidcastView::new(Cmd::default(), st, Mode::Shot, window, cx);
+                        v.demo_dialog = dialog;
+                        v
+                    });
+                    cx.new(|cx| gpui_kit::base::Root::new(v, window, cx))
+                })?;
+                let img = shoot(&mut cx, win.into(), format!("{phase}{suffix}-{tag}.png"))?;
+                if HERO_STATES.contains(phase) {
+                    let im = Shot { w: img.0, h: img.1, px: &img.2 };
+                    let scale = im.w / w as usize;
+                    let frame = (super::app::FRAME as usize) * scale;
+                    tops.push((format!("{phase}{suffix}"), im.send_keys_top(bg, hairline), im.header_ink(bg, frame), scale));
+                }
+            }
             if crate::controller::banner::is_captured(&state.phase) {
                 let st = state.clone();
                 let w = cx.open_window(size(px(overlay::W), px(overlay::H)), move |_, cx| cx.new(|_| OverlayView::canned(st)))?;
                 shoot(&mut cx, w.into(), format!("overlay-{phase}-{tag}.png"))?;
             }
         }
+        // Fixed geometry: per window size, every hero state puts "Send
+        // keys" and the header text at the same pixel.
+        for suffix in ["", "-min"] {
+            let group: Vec<_> = tops.iter().filter(|(n, ..)| n.ends_with("-min") == (suffix == "-min")).collect();
+            for (name, top, ink, scale) in &group {
+                let logical = top.map(|t| format!("{:.1}", t as f32 / *scale as f32)).unwrap_or_else(|| "not found".into());
+                eprintln!("geometry {tag}: {name:<14} \"Send keys\" top y = {logical} pt, header ink at {ink:?} px");
+            }
+            if let Some((first, top0, ink0, _)) = group.first() {
+                for (name, top, ink, _) in &group[1..] {
+                    if top != top0 || top.is_none() {
+                        problems.push(format!("{tag}: \"Send keys\" in {name} at {top:?}, in {first} at {top0:?}"));
+                    }
+                    if ink != ink0 {
+                        problems.push(format!("{tag}: header text in {name} at {ink:?}, in {first} at {ink0:?}"));
+                    }
+                }
+            }
+        }
     }
+    if !problems.is_empty() {
+        anyhow::bail!("the layout moves between states:\n  {}", problems.join("\n  "));
+    }
+    eprintln!("geometry: OK (hero height {} pt in every state)", super::app::hero::H);
     Ok(())
 }
 

@@ -74,13 +74,38 @@ pub fn shift_cap(p: KeyPlatform) -> &'static str {
     if p == KeyPlatform::Mac { "⇧" } else { "Shift" }
 }
 
-fn target(s: &UiState) -> &str {
-    s.target.as_deref().unwrap_or("the receiver")
+/// Whether a receiver name could be mistaken for the app ("HIDCast",
+/// "HIDCast 2", the default names from `hidcast flash`).
+pub fn shares_app_name(name: &str) -> bool {
+    name.trim().to_lowercase().starts_with("hidcast")
+}
+
+/// The receiver as a label (headings, lists): its name, or "HIDCast
+/// receiver" when the bare name would read as the app.
+pub fn target_label(name: &str) -> String {
+    if shares_app_name(name) { format!("{name} receiver") } else { name.to_string() }
+}
+
+/// The receiver in the middle of a sentence: its name, or "the HIDCast
+/// receiver" ("Everything you type goes to the HIDCast receiver.").
+pub fn target_phrase(name: &str) -> String {
+    if shares_app_name(name) { format!("the {name} receiver") } else { name.to_string() }
+}
+
+fn target(s: &UiState) -> String {
+    match &s.target {
+        Some(t) => target_phrase(t),
+        None => "the receiver".into(),
+    }
 }
 
 /// The hero line: where the keyboard and mouse go right now.
 pub fn input_location(s: &UiState) -> String {
-    let at = if banner::is_captured(&s.phase) { target(s) } else { host(s.platform) };
+    let at = match (&s.target, banner::is_captured(&s.phase)) {
+        (Some(t), true) => target_label(t),
+        (None, true) => "the receiver".into(),
+        (_, false) => host(s.platform).to_string(),
+    };
     format!("Keyboard and mouse: {at}")
 }
 
@@ -122,7 +147,16 @@ pub fn auto_release_text(reason: &str, p: KeyPlatform) -> String {
     format!("{what}, so control returned to {}.", host(p))
 }
 
-/// Window title: "HIDCast" or "HIDCast: controlling bench-1".
+/// The auto-release banner's second line: how to take control again.
+pub fn auto_release_hint(s: &UiState) -> String {
+    if s.hotkey_short.is_empty() {
+        format!("Click {TAKE_CONTROL} to control {} again.", target(s))
+    } else {
+        format!("{} to take control again.", banner::cap_first(&s.hotkey_short))
+    }
+}
+
+/// Window title: "HIDCast" or "HIDCast: controlling Line 4".
 pub fn window_title(s: &UiState) -> String {
     if banner::is_captured(&s.phase) { format!("HIDCast: controlling {}", target(s)) } else { "HIDCast".into() }
 }
@@ -142,7 +176,9 @@ pub fn command_keys(s: &UiState) -> Vec<(String, String)> {
 pub fn overlay_lead(s: &UiState) -> Option<String> {
     match s.phase {
         Phase::Captured => Some(format!("Controlling {}. {RETURN_CONTROL}:", target(s))),
-        Phase::CommandLayer => Some(format!("{}: press one key", target(s))),
+        Phase::CommandLayer => {
+            Some(format!("{}: press one key", s.target.as_deref().map(target_label).unwrap_or_else(|| "Receiver".into())))
+        }
         _ => None,
     }
 }
@@ -158,6 +194,9 @@ pub const PRIMARY_SOFT_KEYS: [(&str, &str); 5] = [
 ];
 
 /// Signal strength 0–4 from a scan RSSI (`None` = unknown).
+// The top bar now uses the live `UiState::signal_bars`; this one is left for
+// scan RSSI (e.g. the receiver picker).
+#[allow(dead_code)]
 pub fn signal_bars(rssi: Option<i16>) -> Option<u8> {
     rssi.map(|r| match r {
         r if r >= -60 => 4,
@@ -172,7 +211,7 @@ mod tests {
     use super::*;
 
     fn st(phase: Phase, p: KeyPlatform) -> UiState {
-        UiState { phase, target: Some("bench-1".into()), link_up: true, platform: p, ..UiState::default() }
+        UiState { phase, target: Some("Line 4".into()), link_up: true, platform: p, ..UiState::default() }
     }
 
     #[test]
@@ -196,9 +235,9 @@ mod tests {
         assert_eq!(input_location(&r), "Keyboard and mouse: this Mac");
         assert_eq!(window_title(&r), "HIDCast");
         let c = st(Phase::Captured, KeyPlatform::Other);
-        assert_eq!(input_location(&c), "Keyboard and mouse: bench-1");
-        assert_eq!(window_title(&c), "HIDCast: controlling bench-1");
-        assert_eq!(overlay_lead(&c).unwrap(), "Controlling bench-1. Return control:");
+        assert_eq!(input_location(&c), "Keyboard and mouse: Line 4");
+        assert_eq!(window_title(&c), "HIDCast: controlling Line 4");
+        assert_eq!(overlay_lead(&c).unwrap(), "Controlling Line 4. Return control:");
         assert!(overlay_lead(&r).is_none());
         assert_eq!(
             auto_release_text("the link to the receiver was lost", KeyPlatform::Mac),
@@ -208,6 +247,22 @@ mod tests {
         let mut down = c.clone();
         down.link_up = false;
         assert!(link_line(&down).unwrap().contains("link lost"));
+    }
+
+    #[test]
+    fn app_named_receiver() {
+        let mut c = st(Phase::Captured, KeyPlatform::Mac);
+        c.target = Some("HIDCast".into());
+        assert_eq!(input_location(&c), "Keyboard and mouse: HIDCast receiver");
+        assert_eq!(link_line(&c).unwrap(), "Everything you type goes to the HIDCast receiver.");
+        assert_eq!(window_title(&c), "HIDCast: controlling the HIDCast receiver");
+        assert_eq!(overlay_lead(&c).unwrap(), "Controlling the HIDCast receiver. Return control:");
+        let mut r = c.clone();
+        r.phase = Phase::Released;
+        r.target = Some("HIDCast 2".into());
+        assert_eq!(link_line(&r).unwrap(), "Connected to the HIDCast 2 receiver.");
+        assert_eq!(target_label("Line 4"), "Line 4");
+        assert_eq!(target_phrase("Line 4"), "Line 4");
     }
 
     #[test]

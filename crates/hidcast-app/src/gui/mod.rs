@@ -198,12 +198,16 @@ pub fn run(a: GuiArgs) -> Result<()> {
     Ok(())
 }
 
+fn auto(reason: &str) -> Phase {
+    Phase::AutoReleased { reason: reason.into(), until: Instant::now() + Duration::from_secs(3600) }
+}
+
 /// Canned state for `--gui-smoke-test=<phase>`.
 fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
     let p = KeyPlatform::current();
     let mut s = UiState {
         phase: Phase::Released,
-        target: Some("bench-1".into()),
+        target: Some("HIDCast".into()),
         target_dev_id: Some(0xA1B2_C3D4_E5F6_0718),
         link_up: true,
         rssi: Some(-58),
@@ -212,7 +216,7 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
         receivers: vec![
             ReceiverView {
                 dev_id: 0xA1B2_C3D4_E5F6_0718,
-                name: "bench-1".into(),
+                name: "HIDCast".into(),
                 layout: Layout::EnUs,
                 rssi: Some(-58),
                 in_range: true,
@@ -220,7 +224,7 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             },
             ReceiverView {
                 dev_id: 0x0102_0304_0506_0708,
-                name: "press-7".into(),
+                name: "HIDCast 2".into(),
                 layout: Layout::EnGb,
                 rssi: None,
                 in_range: false,
@@ -248,11 +252,19 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
     match phase {
         "captured" => s.phase = Phase::Captured,
         "command" => s.phase = Phase::CommandLayer,
-        "auto" => {
-            s.phase = Phase::AutoReleased {
-                reason: "the link to the receiver was lost".into(),
-                until: Instant::now() + Duration::from_secs(3600),
-            }
+        "auto" => s.phase = auto("the link to the receiver was lost"),
+        // The other auto-release reasons (shots check the banner text wraps).
+        "auto-emergency" => s.phase = auto("emergency release (both Shift keys held)"),
+        "auto-limit" => s.phase = auto("maximum capture time reached"),
+        "auto-os" => s.phase = auto("the OS turned input capture off"),
+        "auto-forced" => s.phase = auto("released by HIDCast (screen locked, error or shutdown)"),
+        "auto-watchdog" => s.phase = auto("the receiver's watchdog fired (firmware hung) and it released every key; please report this"),
+        // A 24-character receiver name.
+        "long-name" | "long-name-auto" => {
+            let long = "Line 4 Packaging Station";
+            s.target = Some(long.into());
+            s.receivers[0].name = long.into();
+            s.phase = if phase == "long-name" { Phase::Captured } else { auto("the link to the receiver was lost") };
         }
         "searching" => {
             s.phase = Phase::Searching;
