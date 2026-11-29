@@ -1,7 +1,8 @@
 //! Command-line interface. `main.rs` only parses and dispatches here so the
 //! same operations can later back the GUI.
 
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -14,7 +15,7 @@ use hidcast_proto::board::{self, BoardProfile, Bootloader};
 use hidcast_proto::keypage::KeyPage;
 
 use crate::firmware;
-use crate::store::{dev_id_hex, KeyStore};
+use crate::store::{dev_id_hex, effective_layout, KeyStore, ReceiverMeta};
 
 #[derive(Parser, Debug)]
 #[command(name = "hidcast", version, about = "HIDCast: flash, provision and manage HIDCast receivers")]
@@ -61,8 +62,8 @@ pub enum Cmd {
     },
     /// Scan over Bluetooth LE for HIDCast receivers.
     Scan(crate::control::ScanArgs),
-    /// Connect over BLE, send text or keys to the target, disconnect (no input capture).
-    Send(crate::control::SendArgs),
+    /// Connect over BLE, send text, keys, a soft key or a macro to the target, disconnect (no input capture).
+    Send(SendCmd),
     /// KVM mode: forward this computer's keyboard and mouse to the target (hotkey toggles).
     Connect(crate::control::ConnectArgs),
     /// Manage known receivers in the key store.
@@ -70,6 +71,75 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: ReceiversCmd,
     },
+    /// List, inspect and check macros (macros.toml) and soft keys.
+    Macros {
+        /// Macros file (default: macros.toml in the config dir).
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        #[command(subcommand)]
+        cmd: MacrosCmd,
+    },
+}
+
+/// `send`: the plain send options plus `--macro` / `--soft`. `--layout`
+/// defaults to the receiver's layout (`receivers set-layout`).
+#[derive(clap::Args, Debug)]
+#[command(mut_group("what", |g| g.args(["macro_sel", "soft"])))]
+#[command(mut_arg("layout", |a| a
+    .default_value(LAYOUT_FROM_RECEIVER)
+    .help("Target keyboard layout for --text/--macro (default: the receiver's layout, see `receivers set-layout`)")))]
+pub struct SendCmd {
+    #[command(flatten)]
+    pub base: crate::control::SendArgs,
+    /// Run a macro by name or slot number (see `hidcast macros list`).
+    #[arg(long = "macro", value_name = "NAME|SLOT")]
+    pub macro_sel: Option<String>,
+    /// Send one soft key / chord, e.g. "Ctrl+Alt+Del" or "Sleep" (see `hidcast macros soft-keys`).
+    #[arg(long, value_name = "CHORD")]
+    pub soft: Option<String>,
+    /// Macros file for --macro (default: macros.toml in the config dir).
+    #[arg(long, value_name = "PATH")]
+    pub macros_file: Option<PathBuf>,
+    /// Don't ask before running a macro marked `confirm = true`.
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+}
+
+/// So code written against the plain `SendArgs` (`a.chord`, …) keeps working.
+impl std::ops::Deref for SendCmd {
+    type Target = crate::control::SendArgs;
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+const LAYOUT_FROM_RECEIVER: &str = "receiver";
+
+#[derive(Subcommand, Debug)]
+pub enum MacrosCmd {
+    /// List macros (only those offered for --receiver, if given).
+    List {
+        #[arg(long, short)]
+        receiver: Option<String>,
+    },
+    /// Show exactly what a macro sends.
+    Show {
+        /// Macro name or slot number.
+        name: String,
+        /// Check its text against this receiver's layout.
+        #[arg(long, short)]
+        receiver: Option<String>,
+    },
+    /// Validate every macro against the layouts of the receivers it targets.
+    Check,
+    /// Write a commented example macros.toml.
+    Init {
+        /// Overwrite an existing file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// List the built-in soft keys (for `send --soft`).
+    SoftKeys,
 }
 
 #[derive(clap::Args, Debug)]
@@ -124,6 +194,9 @@ pub enum ReceiversCmd {
     Rename { receiver: String, new_name: String },
     /// Delete a receiver's key and metadata.
     Forget { receiver: String },
+    /// Set the target PC's keyboard layout, used to type text and macros
+    /// (en-US, en-GB, en-GB-mac).
+    SetLayout { receiver: String, layout: String },
 }
 
 pub fn parse_u32(s: &str) -> Result<u32, String> {
@@ -137,6 +210,13 @@ pub fn parse_u32(s: &str) -> Result<u32, String> {
 
 pub fn run(cli: Cli) -> Result<()> {
     let open_store = || KeyStore::open(cli.config_dir.clone(), cli.keystore_file.clone());
+    let macros_path = |file: Option<&Path>| -> Result<PathBuf> {
+        Ok(match (file, &cli.config_dir) {
+            (Some(f), _) => f.to_path_buf(),
+            (None, Some(d)) => d.join("macros.toml"),
+            (None, None) => hidcast_macros::default_path()?,
+        })
+    };
     match cli.cmd {
         Cmd::Devices => devices(),
         Cmd::Flash(ref a) => flash_cmd(a, &open_store()?),
@@ -168,7 +248,11 @@ pub fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Receivers { ref cmd } => receivers(cmd, &open_store()?),
         Cmd::Scan(ref a) => crate::control::scan(a, &open_store()?),
-        Cmd::Send(ref a) => crate::control::send(a, &open_store()?),
+        Cmd::Send(a) => {
+            let path = macros_path(a.macros_file.as_deref())?;
+            send_cmd(a, &open_store()?, &path)
+        }
+        Cmd::Macros { ref file, ref cmd } => macros_cmd(cmd, &macros_path(file.as_deref())?, &open_store()?),
         Cmd::Connect(ref a) => crate::control::connect(a, &open_store()?),
     }
 }
@@ -487,7 +571,14 @@ fn receivers(cmd: &ReceiversCmd, store: &KeyStore) -> Result<()> {
                 println!("No receivers. Provision one with `hidcast flash`.");
             }
             for r in l {
-                println!("{}  {:<20} {:<10} created {}", r.dev_id, r.name, r.board, r.created);
+                println!(
+                    "{}  {:<20} {:<10} layout {:<10} created {}",
+                    r.dev_id,
+                    r.name,
+                    r.board,
+                    effective_layout(&r).name(),
+                    r.created
+                );
             }
         }
         ReceiversCmd::Rename { receiver, new_name } => {
@@ -497,6 +588,242 @@ fn receivers(cmd: &ReceiversCmd, store: &KeyStore) -> Result<()> {
         ReceiversCmd::Forget { receiver } => {
             let r = store.forget(receiver)?;
             println!("Forgot {} ({:?}). Re-flash that receiver to use it again.", r.dev_id, r.name);
+        }
+        ReceiversCmd::SetLayout { receiver, layout } => {
+            let l: hidcast_link::Layout = layout.parse()?;
+            let r = store.set_layout(receiver, l)?;
+            println!("{:?} now types with layout {}", r.name, l);
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------- send / macros ---
+
+/// `--receiver NAME`, or the only known receiver.
+fn select_receiver(store: &KeyStore, sel: Option<&str>) -> Result<ReceiverMeta> {
+    match sel {
+        Some(s) => store.find(s),
+        None => {
+            let mut all = store.list()?;
+            match all.len() {
+                0 => bail!("no receivers in the key store; provision one with `hidcast flash`"),
+                1 => Ok(all.pop().expect("one")),
+                n => {
+                    let names: Vec<_> = all.iter().map(|r| r.name.as_str()).collect();
+                    bail!("{n} receivers known ({}); choose one with --receiver", names.join(", "))
+                }
+            }
+        }
+    }
+}
+
+fn load_macros(path: &Path) -> Result<(hidcast_macros::MacroSet, bool)> {
+    if path.exists() {
+        Ok((hidcast_macros::MacroSet::load(path)?, true))
+    } else {
+        Ok((hidcast_macros::MacroSet::builtin(), false))
+    }
+}
+
+/// `--layout` if given, else the selected receiver's layout (en-US if the
+/// receiver can't be determined; selecting it then fails with a clear error).
+fn send_layout(a: &SendCmd, store: &KeyStore) -> Result<hidcast_link::Layout> {
+    if a.base.layout != LAYOUT_FROM_RECEIVER {
+        return Ok(a.base.layout.parse()?);
+    }
+    Ok(select_receiver(store, a.base.sel.receiver.as_deref()).map(|r| effective_layout(&r)).unwrap_or_default())
+}
+
+fn send_cmd(mut a: SendCmd, store: &KeyStore, macros_path: &Path) -> Result<()> {
+    let layout = send_layout(&a, store)?;
+    a.base.layout = layout.name().to_string();
+    if a.macro_sel.is_none() && a.soft.is_none() {
+        return crate::control::send(&a.base, store);
+    }
+    let meta = select_receiver(store, a.base.sel.receiver.as_deref())?;
+    let dev_id = meta.dev_id()?;
+    let psk = store.psk(dev_id)?.ok_or_else(|| anyhow!("no key for receiver {:?} in {}", meta.name, store.describe()))?;
+
+    // Resolve and check everything before touching the radio.
+    enum What {
+        Soft(String, Vec<hidcast_capture::HidKey>),
+        Macro(hidcast_macros::Macro),
+    }
+    let what = if let Some(s) = &a.soft {
+        let keys = hidcast_macros::chord_keys(s).map_err(|e| anyhow!(e))?;
+        What::Soft(hidcast_macros::chord_name(&keys), keys)
+    } else {
+        let sel = a.macro_sel.as_deref().expect("group");
+        let (set, from_file) = load_macros(macros_path)?;
+        let m = set.find(sel, Some(&meta.name)).map_err(|e| {
+            let src = if from_file { macros_path.display().to_string() } else { "built-in examples".into() };
+            anyhow!("{e} for receiver {:?} in {src} (see `hidcast macros list --receiver {}`)", meta.name, meta.name)
+        })?;
+        hidcast_macros::validate(m, layout)?;
+        println!("Macro {:?} on {:?} (layout {layout}) sends:", m.name, meta.name);
+        for line in hidcast_macros::describe(m) {
+            println!("  {line}");
+        }
+        if m.confirm && !a.yes && !confirm("Run it?")? {
+            bail!("cancelled");
+        }
+        What::Macro(m.clone())
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let mut cfg = hidcast_link::LinkConfig::new(dev_id, psk);
+    cfg.key_delay = Duration::from_millis(a.base.key_delay);
+    eprintln!("Connecting to {:?} ({})...", meta.name, meta.dev_id);
+    rt.block_on(async {
+        let connector = hidcast_link::ble::BleConnector::new(dev_id, psk).await.map_err(|e| anyhow!("{e}"))?;
+        let (link, mut events) = hidcast_link::Link::spawn(connector, cfg, None);
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+        let r = async {
+            link.wait_active(Duration::from_secs(a.base.connect_timeout))
+                .await
+                .map_err(|e| anyhow!("could not connect: {e}"))?;
+            eprintln!("Connected; session active.");
+            for left in (1..=a.base.delay).rev() {
+                eprint!("\rsending in {left}s... focus the target ");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if a.base.delay > 0 {
+                eprintln!();
+            }
+            match &what {
+                What::Soft(name, keys) => {
+                    link.send_chord(keys).await?;
+                    println!("Sent {name}.");
+                }
+                What::Macro(m) => {
+                    let cancel = hidcast_macros::CancellationToken::new();
+                    let c2 = cancel.clone();
+                    tokio::spawn(async move {
+                        if tokio::signal::ctrl_c().await.is_ok() {
+                            c2.cancel();
+                        }
+                    });
+                    eprintln!("(Ctrl+C cancels and releases all keys)");
+                    hidcast_macros::run(&link, m, layout, Duration::ZERO, &cancel, |done, total| {
+                        eprint!("\r  step {done}/{total}");
+                    })
+                    .await?;
+                    eprintln!();
+                    println!("Macro {:?} done.", m.name);
+                }
+            }
+            anyhow::Ok(())
+        }
+        .await;
+        link.shutdown().await;
+        r
+    })
+}
+
+fn confirm(q: &str) -> Result<bool> {
+    eprint!("{q} [y/N] ");
+    std::io::stderr().flush().ok();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes" | "Yes"))
+}
+
+fn macros_cmd(cmd: &MacrosCmd, path: &Path, store: &KeyStore) -> Result<()> {
+    use hidcast_macros::{describe, soft_key_groups, soft_keys, validate, write_template};
+    let source = |from_file: bool| {
+        if from_file {
+            format!("{}", path.display())
+        } else {
+            format!("built-in examples (no {}; create it with `hidcast macros init`)", path.display())
+        }
+    };
+    match cmd {
+        MacrosCmd::Init { force } => {
+            write_template(path, *force)?;
+            println!("Wrote example macros to {}. Edit it, then run `hidcast macros check`.", path.display());
+        }
+        MacrosCmd::SoftKeys => {
+            for g in soft_key_groups() {
+                println!("{g}:");
+                for k in soft_keys().iter().filter(|k| k.group == *g) {
+                    println!("  {:<18} --soft {:?}", k.label, k.chord);
+                }
+            }
+        }
+        MacrosCmd::List { receiver } => {
+            let (set, from_file) = load_macros(path)?;
+            println!("Macros from {}:", source(from_file));
+            let list: Vec<_> = match receiver {
+                Some(r) => set.for_target(&store.find(r)?.name),
+                None => set.macros.iter().collect(),
+            };
+            if list.is_empty() {
+                println!("  (none)");
+            }
+            for m in list {
+                let slot = m.slot.map(|s| format!("[{s}]")).unwrap_or_else(|| "   ".into());
+                let targets = m.targets.as_ref().map(|t| t.join(", ")).unwrap_or_else(|| "all receivers".into());
+                println!(
+                    "  {slot} {:<24} {} step(s), {targets}{}",
+                    m.name,
+                    m.steps.len(),
+                    if m.confirm { ", asks first" } else { "" }
+                );
+            }
+        }
+        MacrosCmd::Show { name, receiver } => {
+            let (set, from_file) = load_macros(path)?;
+            let rx = receiver.as_deref().map(|r| store.find(r)).transpose()?;
+            let m = set.find(name, rx.as_ref().map(|r| r.name.as_str()))?;
+            println!("{} (from {})", m.name, source(from_file));
+            if let Some(s) = m.slot {
+                println!("  command layer: hotkey prefix, then {s}");
+            }
+            println!("  receivers: {}", m.targets.as_ref().map(|t| t.join(", ")).unwrap_or_else(|| "all".into()));
+            println!("  confirm: {}", if m.confirm { "always asks before running" } else { "no" });
+            println!("  sends:");
+            for (i, line) in describe(m).iter().enumerate() {
+                println!("    {:>2}. {line}", i + 1);
+            }
+            if let Some(r) = &rx {
+                let l = effective_layout(r);
+                match validate(m, l) {
+                    Ok(()) => println!("  OK for {:?} (layout {l})", r.name),
+                    Err(e) => bail!("not runnable on {:?}: {e}", r.name),
+                }
+            }
+        }
+        MacrosCmd::Check => {
+            let (set, from_file) = load_macros(path)?;
+            let receivers = store.list()?;
+            println!("Checking {} macro(s) from {}", set.macros.len(), source(from_file));
+            let mut problems = 0;
+            for m in &set.macros {
+                if let Some(t) = &m.targets {
+                    for n in t.iter().filter(|n| !receivers.iter().any(|r| &r.name == *n)) {
+                        println!("  warning: {:?} targets unknown receiver {n:?}", m.name);
+                    }
+                }
+                let mut layouts: Vec<(String, hidcast_link::Layout)> = receivers
+                    .iter()
+                    .filter(|r| m.applies_to(&r.name))
+                    .map(|r| (r.name.clone(), effective_layout(r)))
+                    .collect();
+                if layouts.is_empty() {
+                    layouts.push(("(default)".into(), hidcast_link::Layout::default()));
+                }
+                for (rname, l) in layouts {
+                    if let Err(e) = validate(m, l) {
+                        problems += 1;
+                        println!("  ERROR on {rname} ({l}): {e}");
+                    }
+                }
+            }
+            if problems > 0 {
+                bail!("{problems} problem(s) found");
+            }
+            println!("All macros OK.");
         }
     }
     Ok(())
@@ -510,6 +837,83 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("hidcast").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn send_args_macro_soft_and_layout_default() {
+        let Cmd::Send(a) = parse(&["send", "--macro", "Login"]).cmd else { panic!() };
+        assert_eq!(a.macro_sel.as_deref(), Some("Login"));
+        assert_eq!(a.base.layout, LAYOUT_FROM_RECEIVER);
+        let Cmd::Send(a) = parse(&["send", "--soft", "Ctrl+Alt+Del", "--layout", "en-GB"]).cmd else { panic!() };
+        assert_eq!(a.soft.as_deref(), Some("Ctrl+Alt+Del"));
+        assert_eq!(a.base.layout, "en-GB");
+        let Cmd::Send(a) = parse(&["send", "--text", "hi"]).cmd else { panic!() };
+        assert_eq!(a.base.text.as_deref(), Some("hi"));
+        for bad in [&["send"][..], &["send", "--macro", "1", "--text", "x"], &["send", "--soft", "Win", "--chord", "Win"]] {
+            assert!(Cli::try_parse_from(std::iter::once("hidcast").chain(bad.iter().copied())).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn set_layout_and_send_layout_resolution() {
+        let d = tmp("layout");
+        let store = KeyStore::open(Some(d.clone()), Some(d.join("k.json"))).unwrap();
+        store.add(0x42, &[9; 32], "bench-1", "nicenano").unwrap();
+        let k = d.join("k.json");
+        let base = |extra: &[&str]| {
+            let mut v = vec!["--config-dir", d.to_str().unwrap(), "--keystore-file", k.to_str().unwrap()];
+            v.extend_from_slice(extra);
+            parse(&v)
+        };
+        let send = |extra: &[&str]| match base(extra).cmd {
+            Cmd::Send(a) => send_layout(&a, &store).unwrap(),
+            _ => panic!(),
+        };
+        assert_eq!(send(&["send", "--text", "x"]), hidcast_link::Layout::EnUs);
+        run(base(&["receivers", "set-layout", "bench-1", "en-GB"])).unwrap();
+        assert_eq!(send(&["send", "--text", "x"]), hidcast_link::Layout::EnGb);
+        assert_eq!(send(&["send", "--text", "x", "--layout", "en-US"]), hidcast_link::Layout::EnUs);
+        assert!(run(base(&["receivers", "set-layout", "bench-1", "de-DE"])).is_err());
+        assert!(run(base(&["receivers", "list"])).is_ok());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn macros_subcommands() {
+        let d = tmp("macros");
+        let k = d.join("k.json");
+        let run_args = |extra: &[&str]| {
+            let mut v = vec!["--config-dir", d.to_str().unwrap(), "--keystore-file", k.to_str().unwrap()];
+            v.extend_from_slice(extra);
+            run(parse(&v))
+        };
+        // No file: built-in examples.
+        run_args(&["macros", "list"]).unwrap();
+        run_args(&["macros", "show", "1"]).unwrap();
+        run_args(&["macros", "init"]).unwrap();
+        assert!(run_args(&["macros", "init"]).is_err(), "no overwrite without --force");
+        run_args(&["macros", "init", "--force"]).unwrap();
+        run_args(&["macros", "check"]).unwrap();
+        run_args(&["macros", "soft-keys"]).unwrap();
+        // A macro with £ is fine for an en-GB receiver, not for en-US.
+        let store = KeyStore::open(Some(d.clone()), Some(k.clone())).unwrap();
+        store.add(0x42, &[9; 32], "bench-1", "nicenano").unwrap();
+        std::fs::write(d.join("macros.toml"), "[[macro]]\nname = \"pound\"\nsteps = [{ type = \"£5\" }]\n").unwrap();
+        assert!(run_args(&["macros", "check"]).is_err());
+        assert!(run_args(&["macros", "show", "pound", "--receiver", "bench-1"]).is_err());
+        run_args(&["receivers", "set-layout", "bench-1", "uk"]).unwrap();
+        run_args(&["macros", "check"]).unwrap();
+        run_args(&["macros", "show", "pound", "--receiver", "bench-1"]).unwrap();
+        assert!(run_args(&["macros", "show", "nope"]).is_err());
+        // Syntax errors carry file:line:col.
+        std::fs::write(d.join("macros.toml"), "[[macro]]\nname = \"x\"\nsteps = [{ chord = \"Ctrl+Nope\" }]\n").unwrap();
+        let e = format!("{:#}", run_args(&["macros", "list"]).unwrap_err());
+        assert!(e.contains("macros.toml:3:"), "{e}");
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
