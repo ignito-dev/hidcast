@@ -4,6 +4,8 @@
 #   ./build.sh                 # nicenano (default features)
 #   ./build.sh pca10059
 #   ./build.sh nicenano usb-log   # extra features after the board name
+#   FLAVOR=release ./build.sh nicenano   # release: no test-mode, no
+#                                        # bootloader-anytime, panic -> reset
 #
 # Output: dist/hidcast-<board>.bin (raw image, starts at the board's app base
 # address printed below) and the ELF path. The host flasher wraps the .bin
@@ -15,7 +17,15 @@ board="${1:-nicenano}"
 shift || true
 extra=("$@")
 
-features="board-${board},test-mode,panic-bootloader,bootloader-anytime"
+flavor="${FLAVOR:-dev}"
+case "${flavor}" in
+  # Dev: TEST_TYPE request, panic reboots into the UF2 bootloader, and the host
+  # may request the bootloader at any time (no 30 s window).
+  dev) features="board-${board},test-mode,panic-bootloader,bootloader-anytime" ;;
+  # Release: none of the above. ENTER_BOOTLOADER only within 30 s of plug-in.
+  release) features="board-${board}" ;;
+  *) echo "FLAVOR must be dev or release" >&2; exit 2 ;;
+esac
 for f in "${extra[@]+"${extra[@]}"}"; do features="${features},${f}"; done
 
 cargo build --release --no-default-features --features "${features}"
@@ -32,10 +42,12 @@ if [[ ! -x "${objcopy}" ]]; then
 fi
 [[ -n "${objcopy}" ]] || { echo "no objcopy found: rustup component add llvm-tools" >&2; exit 1; }
 
-mkdir -p dist
-bin="dist/hidcast-${board}.bin"
+outdir="dist"
+[[ "${flavor}" == "release" ]] && outdir="dist/release"
+mkdir -p "${outdir}"
+bin="${outdir}/hidcast-${board}.bin"
 "${objcopy}" -O binary "${elf}" "${bin}"
-cp "${elf}" "dist/hidcast-${board}.elf"
+cp "${elf}" "${outdir}/hidcast-${board}.elf"
 
 base="$("${objcopy%objcopy}readobj" --sections "${elf}" 2>/dev/null \
   | awk '/Name: .vector_table/{f=1} f&&/Address:/{print $2; exit}')" || true
@@ -43,7 +55,7 @@ base="$("${objcopy%objcopy}readobj" --sections "${elf}" 2>/dev/null \
 size="$(wc -c < "${bin}" | tr -d ' ')"
 
 echo
-echo "board:   ${board}"
-echo "ELF:     ${elf} (copied to $(pwd)/dist/hidcast-${board}.elf)"
+echo "board:   ${board} (${flavor})"
+echo "ELF:     ${elf} (copied to $(pwd)/${outdir}/hidcast-${board}.elf)"
 echo "BIN:     $(pwd)/${bin} (${size} bytes)"
 echo "base:    ${base}   (flash the .bin at this address)"

@@ -54,9 +54,6 @@ pub struct Processed<M> {
 }
 
 impl<M> Processed<M> {
-    fn none() -> Self {
-        Self { reply_len: 0, msg: None, became_active: false }
-    }
     fn reply(n: usize) -> Self {
         Self { reply_len: n, msg: None, became_active: false }
     }
