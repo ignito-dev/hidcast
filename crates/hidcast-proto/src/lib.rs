@@ -10,6 +10,7 @@
 extern crate std;
 
 pub mod adv;
+pub mod board;
 pub mod crc;
 pub mod crypto;
 pub mod frame;
