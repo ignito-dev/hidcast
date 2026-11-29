@@ -69,6 +69,30 @@ pub enum WriteMode {
     Update,
     /// Firmware plus this key.
     Provision(KeyPage),
+    /// This key alone; the firmware on the board is kept (UF2 only).
+    KeyOnly(KeyPage),
+}
+
+impl WriteMode {
+    pub fn key(&self) -> Option<&KeyPage> {
+        match self {
+            WriteMode::Update => None,
+            WriteMode::Provision(k) | WriteMode::KeyOnly(k) => Some(k),
+        }
+    }
+}
+
+/// A new key can be written without the firmware when the board already
+/// runs exactly the firmware we would write (same version and flavor) and
+/// its bootloader is UF2, which writes only the blocks it receives. Nordic
+/// DFU needs a whole application image; outdated or unreadable firmware gets
+/// the full image too (pure, tested).
+pub fn key_only(running: Option<&FwInfo>, bundled: Option<&BundledInfo>, bootloader: BootloaderKind) -> bool {
+    let (Some(r), Some(b)) = (running, bundled) else { return false };
+    bootloader == BootloaderKind::Uf2
+        && b.version == Some(r.version)
+        && b.flavor.is_some()
+        && b.flavor == r.flavor
 }
 
 /// This computer's USB, for receivers plugged into it.
@@ -653,11 +677,23 @@ pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
                 return Err(format!("Could not save the key: {e}"));
             }
             rollback = Some(rb);
-            WriteMode::Provision(k)
+            let running = match &req.start {
+                Detected::Running { info: Ok(i), .. } => Some(i),
+                _ => None,
+            };
+            let kind = match &target {
+                Detected::Bootloader { kind, .. } => *kind,
+                Detected::Running { .. } => BootloaderKind::Uf2,
+            };
+            if key_only(running, ctx.usb.bundled(&req.board).as_ref(), kind) {
+                WriteMode::KeyOnly(k)
+            } else {
+                WriteMode::Provision(k)
+            }
         }
     };
 
-    ctx.step("Writing firmware…");
+    ctx.step(if matches!(mode, WriteMode::KeyOnly(_)) { "Writing the new key…" } else { "Writing firmware…" });
     (ctx.progress)(JobStep::Fraction(0.));
     // From here a cancelled job keeps the key: the board may have it.
     if let Some(rb) = rollback.as_mut() {
@@ -683,8 +719,8 @@ pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
         Ok(i) => i,
         Err(e) => return Err(format!("The firmware was written, but the receiver didn't start: {e}")),
     };
-    match &mode {
-        WriteMode::Provision(k) if info.dev_id != Some(k.dev_id) => {
+    match mode.key() {
+        Some(k) if info.dev_id != Some(k.dev_id) => {
             if let Some(rb) = rollback.as_mut() {
                 rb.armed = true;
                 rb.run();
@@ -778,6 +814,22 @@ mod tests {
         let d = resolve(&[boot, running(Some(6), Flavor::Release, (0, 2, 0)), other], &rs, Some(6), &bundled, p).unwrap();
         assert!(d.is_target);
         assert_eq!(d.others, 2);
+    }
+
+    #[test]
+    fn key_only_when_firmware_is_current() {
+        let fw = |v, f| FwInfo { dev_id: Some(5), version: v, flavor: f, board: "nicenano".into(), last_reset: ResetInfo::default() };
+        let b = BundledInfo { version: Some((0, 2, 0)), flavor: Some(Flavor::Release) };
+        let uf2 = BootloaderKind::Uf2;
+        assert!(key_only(Some(&fw((0, 2, 0), Some(Flavor::Release))), Some(&b), uf2));
+        assert!(!key_only(Some(&fw((0, 1, 0), Some(Flavor::Release))), Some(&b), uf2), "outdated");
+        assert!(!key_only(Some(&fw((0, 2, 0), Some(Flavor::Dev))), Some(&b), uf2), "other flavor");
+        assert!(!key_only(Some(&fw((0, 2, 0), None)), Some(&b), uf2), "flavor unknown");
+        assert!(!key_only(Some(&fw((0, 2, 0), Some(Flavor::Release))), Some(&b), BootloaderKind::NordicDfu), "DFU needs the app");
+        assert!(!key_only(None, Some(&b), uf2), "already in the bootloader: firmware unknown");
+        assert!(!key_only(Some(&fw((0, 2, 0), Some(Flavor::Release))), None, uf2));
+        let nb = BundledInfo { version: None, flavor: Some(Flavor::Release) };
+        assert!(!key_only(Some(&fw((0, 2, 0), Some(Flavor::Release))), Some(&nb), uf2), "bundled version unknown");
     }
 
     #[test]

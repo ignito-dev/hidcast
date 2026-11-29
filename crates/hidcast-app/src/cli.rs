@@ -15,7 +15,7 @@ use hidcast_proto::board::{self, BoardProfile, Bootloader};
 use hidcast_proto::keypage::KeyPage;
 use hidcast_proto::usb::Flavor;
 
-use crate::controller::local::default_receiver_name;
+use crate::controller::local::{self, BootloaderKind, BundledInfo, FwInfo, default_receiver_name};
 use crate::dongle::{Target, pick_target, wait_for_bootloader};
 use crate::firmware;
 use crate::store::{dev_id_hex, effective_layout, KeyStore, ReceiverMeta};
@@ -183,6 +183,10 @@ pub struct FlashArgs {
     /// Firmware update only: keep the existing key page.
     #[arg(long)]
     pub update: bool,
+    /// With a new key: write the whole image even when the receiver already
+    /// runs this firmware (normally only its key page is rewritten then).
+    #[arg(long, conflicts_with = "update")]
+    pub full: bool,
     /// Override the UF2 familyID (e.g. 0xADA52840, or 0x239A00B3 for nice!nano).
     #[arg(long, value_parser = parse_u32, value_name = "ID")]
     pub family: Option<u32>,
@@ -369,8 +373,10 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
         None => None,
     };
 
-    // A running receiver we came from (for update over DFU and for messages).
+    // A running receiver we came from (for update over DFU, a key-only
+    // write, and messages).
     let mut came_from_dev_id: Option<u64> = None;
+    let mut came_from_fw: Option<FwInfo> = None;
 
     // Find what we're flashing. A dry run with --board needs no hardware.
     let target = if a.dry_run.is_some() && want.is_some() {
@@ -382,7 +388,8 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
             None => {
                 // A running HIDCast receiver: ask it to enter its bootloader.
                 let (id, t) = enter_bootloader(a.serial.as_deref(), store, want, false)?;
-                came_from_dev_id = id;
+                came_from_dev_id = id.as_ref().map(|i| i.0);
+                came_from_fw = id.and_then(|i| i.1);
                 Some(t)
             }
         }
@@ -401,7 +408,8 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
     let (lo, hi) = fw.range().ok_or_else(|| anyhow!("firmware image is empty"))?;
     eprintln!("Firmware {source}: {} bytes at {}..{} for board {}", fw.data_len(), hex(lo), hex(hi), profile.name);
     fw.validate(profile)?;
-    match firmware::flavor(&fw, &source, profile.name) {
+    let fw_flavor = firmware::flavor(&fw, &source, profile.name);
+    match fw_flavor {
         Some(Flavor::Release) => eprintln!("Firmware flavor: release"),
         Some(Flavor::Dev) => eprintln!(
             "\n\
@@ -440,7 +448,20 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
         let mut psk = [0u8; 32];
         getrandom::fill(&mut psk).map_err(|e| anyhow!("OS random number generator failed: {e}"))?;
         let dev_id = getrandom::u64().map_err(|e| anyhow!("OS random number generator failed: {e}"))?;
-        (Mode::Provision(KeyPage { dev_id, psk }), true)
+        let k = KeyPage { dev_id, psk };
+        // Already running this firmware: the key page alone (UF2 writes
+        // only the blocks it gets). Nordic DFU needs the whole application.
+        let image = BundledInfo { version: firmware::version(&source, profile.name), flavor: fw_flavor };
+        let kind = if is_dfu { BootloaderKind::NordicDfu } else { BootloaderKind::Uf2 };
+        if !a.full && local::key_only(came_from_fw.as_ref(), Some(&image), kind) {
+            eprintln!(
+                "The receiver already runs this firmware ({}): writing only the new key. Pass --full to rewrite the firmware too.",
+                local::fw_text(image.version, image.flavor)
+            );
+            (Mode::KeyOnly(k), true)
+        } else {
+            (Mode::Provision(k), true)
+        }
     };
     let family = a.family.unwrap_or_else(|| flash::default_family(profile));
 
@@ -457,13 +478,13 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
         } else {
             (flash::build_uf2(&fw, profile, &mode, Some(family))?, "UF2")
         };
-        if matches!(mode, Mode::Provision(_)) {
+        if mode.key().is_some() {
             write_secret_file(out, &bytes).with_context(|| format!("writing {}", out.display()))?;
         } else {
             std::fs::write(out, &bytes).with_context(|| format!("writing {}", out.display()))?;
         }
         println!("Dry run: wrote {what} ({} bytes) to {}", bytes.len(), out.display());
-        if matches!(mode, Mode::Provision(_)) {
+        if mode.key().is_some() {
             eprintln!(
                 "WARNING: {} contains the receiver's key in plain text. Anyone who can read it can control \
                  the target PC. It was created readable by you only{}; delete it once flashed.",
@@ -476,8 +497,9 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
         }
         match &mode {
             Mode::Update => println!("  mode: update (key page not included)"),
-            Mode::Provision(k) => {
-                println!("  mode: provision, dev_id {}, key page at {}", dev_id_hex(k.dev_id), hex(profile.key_page));
+            Mode::Provision(k) | Mode::KeyOnly(k) => {
+                let what = if matches!(mode, Mode::KeyOnly(_)) { "key only" } else { "provision" };
+                println!("  mode: {what}, dev_id {}, key page at {}", dev_id_hex(k.dev_id), hex(profile.key_page));
                 if new_key && a.save_key {
                     let m = store.add(k.dev_id, &k.psk, &friendly(k)?, profile.name)?;
                     println!("  key saved as {:?} ({})", m.name, store.describe());
@@ -494,7 +516,7 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
     // Save the key before writing, so a flashed board is never orphaned; roll
     // back if the flash fails.
     let saved = match (&mode, new_key) {
-        (Mode::Provision(k), true) => Some(store.add(k.dev_id, &k.psk, &friendly(k)?, profile.name)?),
+        (Mode::Provision(k) | Mode::KeyOnly(k), true) => Some(store.add(k.dev_id, &k.psk, &friendly(k)?, profile.name)?),
         _ => None,
     };
 
@@ -543,7 +565,7 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
         info.board,
         info.dev_id.map(dev_id_hex).unwrap_or_else(|| "none (unprovisioned)".into())
     );
-    if let Mode::Provision(k) = &mode
+    if let Some(k) = mode.key()
         && info.dev_id != Some(k.dev_id) {
             bail!("receiver reports dev_id {:?}, expected {}: key page not applied", info.dev_id.map(dev_id_hex), dev_id_hex(k.dev_id));
         }
@@ -571,8 +593,12 @@ fn flavor_name(f: Option<Flavor>) -> &'static str {
     f.map(|f| f.name()).unwrap_or("unknown-flavor")
 }
 
+/// A running receiver's dev_id and what it ran (when readable).
+type CameFrom = (u64, Option<FwInfo>);
+
 /// Put the receiver plugged into *this* computer's USB into its bootloader
-/// and wait for it there. Returns its dev_id (if known) and the bootloader.
+/// and wait for it there. Returns its dev_id (if known) with what it ran,
+/// and the bootloader.
 ///
 /// Dev firmware accepts the USB vendor request. Release firmware refuses it
 /// (otherwise the target PC could use it to read the key page), so then we
@@ -585,10 +611,12 @@ fn enter_bootloader(
     store: &KeyStore,
     want: Option<&'static BoardProfile>,
     ble_only: bool,
-) -> Result<(Option<u64>, Target)> {
+) -> Result<(Option<CameFrom>, Target)> {
     let r = Receiver::open(serial).map_err(crate::dongle::no_board_error)?;
     let info = r.get_info().ok();
     let dev_id = info.as_ref().and_then(|i| i.dev_id);
+    let running = info.as_ref().map(crate::dongle::fw_info);
+    let came = |id: Option<u64>| id.map(|i| (i, running.clone()));
     match &info {
         Some(i) => eprintln!(
             "Found running receiver (board {}, {} firmware); asking it to enter the bootloader...",
@@ -602,7 +630,7 @@ fn enter_bootloader(
         Ok(()) => {
             eprintln!("  accepted over USB (dev firmware).");
             drop(r);
-            return Ok((dev_id, wait_for_bootloader(want, Duration::from_secs(15))?));
+            return Ok((came(dev_id), wait_for_bootloader(want, Duration::from_secs(15))?));
         }
         Err(hidcast_flash::Error::Refused(_)) if ble_only => eprintln!("  --ble: skipping the USB request."),
         Err(hidcast_flash::Error::Refused(_)) => {
@@ -631,7 +659,7 @@ fn enter_bootloader(
         Err(e) => eprintln!("  {e:#}; checking whether it reached the bootloader anyway..."),
     }
     let t = wait_for_bootloader(want, Duration::from_secs(15))?;
-    Ok((Some(id), t))
+    Ok((came(Some(id)), t))
 }
 
 /// Connect over BLE, send the sealed EnterBootloader, wait for the ack
