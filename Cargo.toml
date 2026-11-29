@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hidcast-proto",
+    "crates/hidcast-flash",
+    "crates/hidcast-capture",
+    "crates/hidcast-link",
+    "crates/hidcast-macros",
+    "crates/hidcast-app",
+]
+# Firmware is a separate workspace (thumbv7em-none-eabihf).
+exclude = ["firmware"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+
+# Fast, debuggable builds while developing (the defaults, stated).
+[profile.dev]
+opt-level = 0
+incremental = true
+
+# Small release binaries: GPUI is most of the size, and "s" makes no visible
+# difference to this app's responsiveness. Keep unwinding: GPUI may rely on it.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+strip = true
+panic = "unwind"

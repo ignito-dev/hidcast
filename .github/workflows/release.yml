@@ -1,0 +1,322 @@
+name: Release
+
+# Tags v*: build everything and create a draft GitHub Release.
+# Run by hand (workflow_dispatch): build everything, no release. With
+# `tap_version` set, only update the Homebrew tap from that release instead.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tap_version:
+        description: "Only open a Homebrew tap PR for this released version (e.g. 0.1.0)"
+        required: false
+        default: ""
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    if: github.event_name == 'push' || inputs.tap_version == ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+          components: llvm-tools
+      - name: libclang and ARM C headers for nrf-sdc / nrf-mpsl bindgen
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev gcc-arm-none-eabi libnewlib-arm-none-eabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware
+      - name: Release firmware
+        env:
+          BINDGEN_EXTRA_CLANG_ARGS: --sysroot=/usr/lib/arm-none-eabi
+        run: |
+          FLAVOR=release ./firmware/build.sh nicenano
+          FLAVOR=release ./firmware/build.sh pca10059
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-release
+          path: |
+            firmware/dist/release/*.bin
+            firmware/dist/release/*.flavor
+            firmware/dist/release/*.version
+          if-no-files-found: error
+
+  windows:
+    needs: firmware
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware-release
+          path: fw
+      - name: Version
+        run: echo "VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_ENV"
+      - name: Build
+        env:
+          HIDCAST_FIRMWARE_DIR: ${{ github.workspace }}\fw
+        run: cargo build --release --locked -p hidcast-app --features embed-firmware
+      - name: Portable exe
+        run: |
+          mkdir -p dist
+          cp target/release/hidcast.exe "dist/HIDCast-$VERSION-windows-x64.exe"
+      - name: Installer (Inno Setup)
+        run: |
+          iscc="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          [[ -x "$iscc" ]] || choco install innosetup -y --no-progress
+          "$iscc" "//DAppVersion=$VERSION" "//DSourceExe=..\\..\\target\\release\\hidcast.exe" \
+            "//DOutputDir=..\\..\\dist" packaging/windows/hidcast.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.exe
+          if-no-files-found: error
+
+  macos:
+    needs: firmware
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    outputs:
+      notarized: ${{ steps.sign.outputs.notarized }}
+    env:
+      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+      NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+      NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+      NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware-release
+          path: firmware/dist/release
+      - name: Version
+        run: echo "VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_ENV"
+      - name: Signing identity (only with secrets)
+        id: sign
+        run: |
+          if [[ -z "$MACOS_CERT_P12" ]]; then
+            echo "No MACOS_CERT_P12 secret: the app is signed ad-hoc."
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/hidcast-signing.keychain-db"
+          pw="$(uuidgen)"
+          security create-keychain -p "$pw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          id="$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application[^"]*\)".*/\1/p' | head -1)"
+          [[ -n "$id" ]] || id="$(security find-identity -v -p codesigning "$kc" | awk 'NR==1 {print $2}')"
+          echo "SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
+          echo "KEYCHAIN=$kc" >> "$GITHUB_ENV"
+          if [[ -n "$NOTARY_KEY_P8" ]]; then
+            # App Store Connect API key: notarytool submit --key/--key-id/--issuer.
+            umask 077
+            printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+            echo "NOTARY_KEY=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
+            echo "NOTARY_ISSUER=$NOTARY_ISSUER_ID" >> "$GITHUB_ENV"
+            echo "NOTARIZED=1" >> "$GITHUB_ENV"
+          elif [[ -n "$APPLE_ID" ]]; then
+            xcrun notarytool store-credentials hidcast-notary --apple-id "$APPLE_ID" \
+              --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --keychain "$kc"
+            echo "NOTARY_PROFILE=hidcast-notary" >> "$GITHUB_ENV"
+            echo "NOTARY_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+            echo "NOTARIZED=1" >> "$GITHUB_ENV"
+          fi
+          [[ -n "$NOTARY_KEY_P8$APPLE_ID" ]] && echo "notarized=true" >> "$GITHUB_OUTPUT" || echo "notarized=false" >> "$GITHUB_OUTPUT"
+      - name: Build the app and dmg
+        env:
+          SKIP_FIRMWARE: "1"
+          TARGET: ${{ matrix.target }}
+          OUT_NAME: HIDCast-${{ env.VERSION }}-macos-${{ matrix.arch }}
+        run: packaging/macos/build-app.sh
+      - name: Check signature, notarization and stapling
+        run: |
+          dmg="dist/HIDCast-$VERSION-macos-${{ matrix.arch }}.dmg"
+          codesign -dv --verbose=2 dist/HIDCast.app 2>&1 | grep -E "Authority|TeamIdentifier|Timestamp|flags" || true
+          if [[ -n "${NOTARIZED:-}" ]]; then
+            xcrun stapler validate dist/HIDCast.app
+            xcrun stapler validate "$dmg"
+            spctl -a -vvv -t install "$dmg"
+            spctl -a -vvv -t exec dist/HIDCast.app
+          else
+            echo "Not notarized (no signing secrets); skipping the Gatekeeper checks."
+          fi
+      - name: Remove the signing keychain and key
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/notary.p8"
+          [[ -z "${KEYCHAIN:-}" ]] || security delete-keychain "$KEYCHAIN"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  linux:
+    needs: firmware
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: System deps (BlueZ D-Bus, audio, GUI)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config libasound2-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libfontconfig-dev libfreetype-dev
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware-release
+          path: fw
+      - name: Version
+        run: echo "VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_ENV"
+      - name: Build
+        env:
+          HIDCAST_FIRMWARE_DIR: ${{ github.workspace }}/fw
+        run: cargo build --release --locked -p hidcast-app --features embed-firmware
+      - name: Tarball
+        run: |
+          name="HIDCast-$VERSION-linux-x64"
+          mkdir -p "dist/$name"
+          cp target/release/hidcast packaging/linux/70-hidcast.rules packaging/linux/hidcast.desktop \
+            LICENSE-MIT LICENSE-APACHE firmware/LICENSE-NORDIC "dist/$name/"
+          cp assets/icon/png/hidcast-256.png "dist/$name/hidcast.png"
+          cat > "dist/$name/INSTALL.txt" <<'EOF'
+          HIDCast for Linux
+
+            install -Dm755 hidcast ~/.local/bin/hidcast
+            install -Dm644 hidcast.desktop ~/.local/share/applications/hidcast.desktop
+            install -Dm644 hidcast.png ~/.local/share/icons/hicolor/256x256/apps/hidcast.png
+            sudo install -m644 70-hidcast.rules /etc/udev/rules.d/
+            sudo udevadm control --reload && sudo udevadm trigger
+            sudo usermod -aG input "$USER"    # then log out and in again
+
+          The window needs a Vulkan driver (e.g. mesa-vulkan-drivers).
+          EOF
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Check the tag matches Cargo.toml
+        run: |
+          v="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          [[ "v$v" == "$GITHUB_REF_NAME" ]] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $v"; exit 1; }
+      - name: Checksums and notes
+        env:
+          SIGNED: ${{ needs.macos.outputs.notarized }}
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          {
+            echo "## Downloads"
+            echo
+            echo "- **Windows:** \`HIDCast-*-windows-x64-setup.exe\` (installer) or \`HIDCast-*-windows-x64.exe\` (portable)"
+            echo "- **macOS:** \`HIDCast-*-macos-arm64.dmg\` (Apple silicon) or \`HIDCast-*-macos-x86_64.dmg\` (Intel)"
+            echo "- **Linux:** \`HIDCast-*-linux-x64.tar.gz\` (see INSTALL.txt inside)"
+            echo
+            if [[ "$SIGNED" != "true" ]]; then
+              echo "> The macOS app in this release is **not notarized**. Right-click it and"
+              echo "> choose Open the first time, or run \`xattr -dr com.apple.quarantine /Applications/HIDCast.app\`."
+              echo
+            fi
+            echo "SHA-256 checksums are in \`SHA256SUMS.txt\`."
+          } > ../notes.md
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --title "HIDCast ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md artifacts/*
+
+  # Manual: open a PR against ignito-dev/homebrew-tap for a published
+  # release. Needs a TAP_TOKEN secret (a token that can push to the tap).
+  tap:
+    if: github.event_name == 'workflow_dispatch' && inputs.tap_version != ''
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.tap_version }}
+      TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cask from the release checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ -n "$TAP_TOKEN" ]] || { echo "TAP_TOKEN secret is not set"; exit 1; }
+          gh release download "v$VERSION" -p SHA256SUMS.txt
+          arm="$(awk '/macos-arm64\.dmg/ {print $1}' SHA256SUMS.txt)"
+          intel="$(awk '/macos-x86_64\.dmg/ {print $1}' SHA256SUMS.txt)"
+          [[ -n "$arm" && -n "$intel" ]] || { echo "dmg checksums missing"; exit 1; }
+          sed -e "s/^  version \".*\"/  version \"$VERSION\"/" \
+              -e "s/REPLACE_WITH_SHA256_OF_ARM64_DMG/$arm/" \
+              -e "s/REPLACE_WITH_SHA256_OF_X86_64_DMG/$intel/" \
+              -e '/^# /d' packaging/homebrew/hidcast.rb > hidcast.rb
+          cat hidcast.rb
+      - name: Pull request against the tap
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          git clone "https://x-access-token:$TAP_TOKEN@github.com/ignito-dev/homebrew-tap.git" tap
+          cd tap
+          branch="hidcast-$VERSION"
+          git checkout -b "$branch"
+          mkdir -p Casks
+          cp ../hidcast.rb Casks/hidcast.rb
+          git add Casks/hidcast.rb
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "hidcast $VERSION"
+          git push -u origin "$branch"
+          gh pr create --repo ignito-dev/homebrew-tap --head "$branch" --title "hidcast $VERSION" \
+            --body "Update the HIDCast cask to $VERSION."

@@ -1,0 +1,1347 @@
+//! Controller state machine against the mock receiver and a fake capture
+//! backend that injects RawEvents.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use hidcast_capture::{CaptureBackend, EventSink, HidKey, OsKey, RawEvent, RouterConfig, parse_chord};
+use hidcast_link::mock::MockReceiver;
+use hidcast_link::{Connector, Layout};
+use hidcast_proto::crypto::Psk;
+use hidcast_proto::hid::{modifier, usage};
+use hidcast_proto::msg::{DeviceMsg, HostMsg};
+
+use super::*;
+
+const ID: u64 = 0x1234_5678_9ABC_DEF0;
+const PSK: Psk = [7; 32];
+
+#[derive(Clone, Default)]
+struct FakeBackend {
+    sink: Arc<Mutex<Option<Arc<dyn EventSink>>>>,
+    grabs: Arc<Mutex<Vec<bool>>>,
+    stopped: Arc<Mutex<bool>>,
+}
+
+impl CaptureBackend for FakeBackend {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    fn start(&mut self, sink: Arc<dyn EventSink>) -> hidcast_capture::Result<()> {
+        *self.sink.lock().unwrap() = Some(sink);
+        Ok(())
+    }
+    fn set_grab(&mut self, grab: bool) -> hidcast_capture::Result<()> {
+        let mut g = self.grabs.lock().unwrap();
+        if g.last() != Some(&grab) {
+            g.push(grab);
+        }
+        Ok(())
+    }
+    fn stop(&mut self) {
+        *self.stopped.lock().unwrap() = true;
+    }
+}
+
+impl FakeBackend {
+    fn key(&self, u: u8, down: bool) {
+        let s = self.sink.lock().unwrap().clone().expect("backend started");
+        s.on_event(RawEvent::Key { code: OsKey::Hid(HidKey::Keyboard(u)), down, repeat: false });
+    }
+    fn tap(&self, u: u8) {
+        self.key(u, true);
+        std::thread::sleep(Duration::from_millis(5));
+        self.key(u, false);
+    }
+    fn double_tap_ralt(&self) {
+        self.tap(usage::RIGHT_ALT);
+        std::thread::sleep(Duration::from_millis(20));
+        self.tap(usage::RIGHT_ALT);
+    }
+    fn grabs(&self) -> Vec<bool> {
+        self.grabs.lock().unwrap().clone()
+    }
+}
+
+struct MockRadio(MockReceiver);
+#[async_trait]
+impl Radio for MockRadio {
+    async fn connector(&self, _rx: &ReceiverInfo) -> Result<Box<dyn Connector>, String> {
+        Ok(Box::new(self.0.connector()))
+    }
+    async fn scan(&self, _known: &[(u64, Psk)], _dur: Duration) -> Result<Vec<ScanHit>, String> {
+        Ok(vec![ScanHit { dev_id: Some(ID), rssi: Some(-55), label: "bench-1".into() }])
+    }
+}
+
+struct Fixed(Vec<ReceiverInfo>);
+impl ReceiverSource for Fixed {
+    fn list(&self) -> Result<Vec<ReceiverInfo>, String> {
+        Ok(self.0.clone())
+    }
+}
+
+struct Granted;
+impl Permissions for Granted {
+    fn check(&self) -> Vec<PermissionProblem> {
+        vec![]
+    }
+}
+
+struct Denied;
+impl Permissions for Denied {
+    fn check(&self) -> Vec<PermissionProblem> {
+        vec![PermissionProblem::InputMonitoring]
+    }
+}
+
+struct TestMacros(Vec<MacroEntry>);
+impl MacroProvider for TestMacros {
+    fn for_target(&self, _rx: &ReceiverInfo) -> Result<Vec<MacroEntry>, String> {
+        Ok(self.0.clone())
+    }
+}
+
+struct Rig {
+    h: ControllerHandle,
+    mock: MockReceiver,
+    be: FakeBackend,
+}
+
+fn bench1() -> ReceiverInfo {
+    ReceiverInfo { dev_id: ID, psk: PSK, name: "bench-1".into(), layout: Layout::EnUs, ..Default::default() }
+}
+
+fn rig_with(perm: Arc<dyn Permissions>, macros: Vec<MacroEntry>, prep: impl FnOnce(&MockReceiver)) -> Rig {
+    rig_full(perm, macros, prep, Arc::new(Fixed(vec![bench1()])), Arc::new(local::NoLocalUsb))
+}
+
+fn rig_full(
+    perm: Arc<dyn Permissions>,
+    macros: Vec<MacroEntry>,
+    prep: impl FnOnce(&MockReceiver),
+    receivers: Arc<dyn ReceiverSource>,
+    usb: Arc<dyn LocalUsb>,
+) -> Rig {
+    rig_on(KeyPlatform::Other, perm, macros, prep, receivers, usb)
+}
+
+fn rig_on(
+    platform: KeyPlatform,
+    perm: Arc<dyn Permissions>,
+    macros: Vec<MacroEntry>,
+    prep: impl FnOnce(&MockReceiver),
+    receivers: Arc<dyn ReceiverSource>,
+    usb: Arc<dyn LocalUsb>,
+) -> Rig {
+    rig_app(platform, perm, macros, prep, receivers, usb, Arc::new(NoAppStore))
+}
+
+fn rig_app(
+    platform: KeyPlatform,
+    perm: Arc<dyn Permissions>,
+    macros: Vec<MacroEntry>,
+    prep: impl FnOnce(&MockReceiver),
+    receivers: Arc<dyn ReceiverSource>,
+    usb: Arc<dyn LocalUsb>,
+    app: Arc<dyn AppStore>,
+) -> Rig {
+    let mock = MockReceiver::new(ID, PSK);
+    prep(&mock);
+    let be = FakeBackend::default();
+    let deps = Deps {
+        backend: Some(Box::new(be.clone())),
+        permissions: perm,
+        radio: Arc::new(MockRadio(mock.clone())),
+        receivers,
+        macros: Arc::new(TestMacros(macros)),
+        local: usb,
+        app,
+    };
+    let cfg = ControllerConfig {
+        router: RouterConfig {
+            link_down_release: Duration::from_millis(300),
+            emergency_hold: Duration::from_millis(300),
+            defer_grab_until_idle: false,
+            // The fake backend timestamps key events when the test thread
+            // sends them, so a busy CI runner that pauses the thread between
+            // the taps must not break a double tap or end the command layer.
+            hotkey: hidcast_capture::HotkeyConfig::DoubleTap {
+                key: hidcast_capture::HidKey::Keyboard(usage::RIGHT_ALT),
+                window_ms: 3000,
+            },
+            tap_max_hold: Duration::from_secs(3),
+            command_timeout: Duration::from_secs(30),
+            ..Default::default()
+        },
+        key_delay: Duration::from_millis(1),
+        auto_release_banner: Duration::from_millis(600),
+        platform,
+        link_tweak: Some(Arc::new(|c: &mut LinkConfig| {
+            c.backoff_min = Duration::from_millis(20);
+            c.backoff_max = Duration::from_millis(50);
+            c.chord_hold = Duration::from_millis(5);
+        })),
+        local_poll: Duration::from_millis(30),
+        search_long_after: Duration::from_millis(400),
+        bootloader_timeout: Duration::from_millis(500),
+        restart_timeout: Duration::from_millis(500),
+        ..Default::default()
+    };
+    Rig { h: Controller::spawn(cfg, deps).unwrap(), mock, be }
+}
+
+fn rig() -> Rig {
+    rig_with(Arc::new(Granted), vec![], |_| {})
+}
+
+fn wait(h: &ControllerHandle, what: &str, pred: impl Fn(&UiState) -> bool) -> UiState {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let s = h.state();
+        if pred(&s) {
+            return s;
+        }
+        if Instant::now() > end {
+            panic!("timed out waiting for {what}; state: {s:#?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn keyboards(m: &MockReceiver) -> Vec<hidcast_proto::hid::KeyboardReport> {
+    m.received().into_iter().filter_map(|m| if let HostMsg::Keyboard(r) = m { Some(r) } else { None }).collect()
+}
+
+#[test]
+fn searching_to_captured_to_command_to_released() {
+    // Two refused connects first: we must see "searching" before "released".
+    let r = rig_with(Arc::new(Granted), vec![], |m| m.fail_next_connects(2));
+    let s = wait(&r.h, "searching", |s| s.phase == Phase::Searching);
+    assert_eq!(s.target.as_deref(), Some("bench-1"));
+    assert!(s.capture.running);
+    let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert!(s.link_up);
+    assert_eq!(banner::banner(&s).tone, banner::Tone::Released);
+
+    r.be.double_tap_ralt();
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    assert_eq!(r.be.grabs(), [true]);
+
+    // Keys go to the target.
+    r.mock.clear_log();
+    r.be.key(0x04, true);
+    let end = Instant::now() + Duration::from_secs(2);
+    while !keyboards(&r.mock).iter().any(|k| k.keys[0] == 0x04) {
+        assert!(Instant::now() < end, "A never reached the target: {:?}", r.mock.received());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    r.be.key(0x04, false);
+
+    r.be.double_tap_ralt();
+    let s = wait(&r.h, "command layer", |s| s.phase == Phase::CommandLayer);
+    assert_eq!(banner::banner(&s).tone, banner::Tone::Command);
+
+    r.be.tap(usage::ESCAPE);
+    let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert!(!matches!(s.phase, Phase::AutoReleased { .. }));
+    assert_eq!(r.be.grabs(), [true, false]);
+    assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
+}
+
+#[test]
+fn capture_and_release_buttons() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.h.send(UiCommand::Release);
+    // A user release is blue, not the yellow auto-release.
+    let s = wait(&r.h, "released", |s| s.phase != Phase::Captured);
+    assert_eq!(s.phase, Phase::Released);
+    assert_eq!(r.be.grabs(), [true, false]);
+}
+
+#[test]
+fn link_drop_auto_releases() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.mock.fail_next_connects(1000);
+    r.mock.drop_link();
+    let s = wait(&r.h, "link down while captured", |s| !s.link_up);
+    assert_eq!(s.phase, Phase::Captured, "still captured during the grace period");
+    assert!(banner::banner(&s).body.contains("link is down"));
+    let s = wait(&r.h, "auto-released", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    let Phase::AutoReleased { reason, .. } = &s.phase else { unreachable!() };
+    assert!(reason.contains("link"), "{reason}");
+    assert_eq!(banner::banner(&s).tone, banner::Tone::Warning);
+    assert_eq!(r.be.grabs(), [true, false]);
+    // The yellow banner times out into "searching".
+    wait(&r.h, "searching", |s| s.phase == Phase::Searching);
+}
+
+#[test]
+fn soft_key_reaches_target() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.mock.clear_log();
+    r.h.send(UiCommand::SendSoftKey(parse_chord("Win+R").unwrap()));
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        let k = keyboards(&r.mock);
+        if k.iter().any(|k| k.modifiers == modifier::LEFT_GUI && k.keys[0] == 0x15) && k.last().unwrap().keys[0] == 0 {
+            break;
+        }
+        assert!(Instant::now() < end, "Win+R not sent: {k:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Not grabbed by a soft key.
+    assert!(r.be.grabs().is_empty());
+}
+
+#[test]
+fn macro_runs_and_cancels() {
+    let quick = MacroEntry::test("quick", Some(1), false, &["Win+R"], 0);
+    let slow = MacroEntry::test("slow", Some(2), false, &["Win+R", "Win+R", "Win+R"], 2000);
+    let confirm = MacroEntry::test("careful", Some(3), true, &["Win+R"], 0);
+    let r = rig_with(Arc::new(Granted), vec![quick, slow, confirm], |_| {});
+    let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert_eq!(s.macros.len(), 3);
+    assert!(s.macros.iter().all(|m| m.needs_confirm), "first use on a target needs confirmation");
+
+    r.h.send(UiCommand::RunMacro("quick".into()));
+    let s = wait(&r.h, "quick done", |s| s.macro_progress.is_none() && !s.macros[0].needs_confirm);
+    assert!(s.macros[2].needs_confirm, "confirm = true always asks");
+
+    r.h.send(UiCommand::RunMacro("slow".into()));
+    wait(&r.h, "slow running", |s| s.macro_progress.as_ref().is_some_and(|p| p.done >= 2));
+    let t = Instant::now();
+    r.h.send(UiCommand::CancelMacro);
+    wait(&r.h, "slow cancelled", |s| s.macro_progress.is_none());
+    assert!(t.elapsed() < Duration::from_millis(1500), "cancel interrupts the delay");
+    assert!(r.h.state().last_error.is_none(), "{:?}", r.h.state().last_error);
+
+    // Command layer slot 3 asks for confirmation in the window.
+    r.be.double_tap_ralt();
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.be.double_tap_ralt();
+    wait(&r.h, "command", |s| s.phase == Phase::CommandLayer);
+    r.be.tap(0x20); // "3"
+    wait(&r.h, "confirm request", |s| s.confirm_request.as_deref() == Some("careful"));
+}
+
+#[test]
+fn type_clipboard_validates_layout() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::TypeText { text: "naïve".into(), options: Default::default(), skip_unsupported: false });
+    let s = wait(&r.h, "error", |s| s.last_error.is_some());
+    assert!(s.last_error.unwrap().contains("can't type"));
+    r.h.send(UiCommand::ClearError);
+    r.mock.clear_log();
+    r.h.send(UiCommand::TypeText { text: "ab".into(), options: Default::default(), skip_unsupported: false });
+    wait(&r.h, "typed", |s| s.typing.is_none() && keyboards(&r.mock).len() >= 4);
+}
+
+#[test]
+fn leds_and_permissions() {
+    let r = rig_with(Arc::new(Denied), vec![], |_| {});
+    let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert_eq!(s.capture.permissions, [PermissionProblem::InputMonitoring]);
+    assert!(!s.capture.running, "no capture without permission");
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "error", |s| s.last_error.is_some());
+    assert!(r.be.grabs().is_empty());
+
+    assert!(r.mock.notify(&DeviceMsg::Leds(hidcast_proto::hid::led::CAPS_LOCK)));
+    let s = wait(&r.h, "leds", |s| s.leds.is_some());
+    assert_eq!(leds_text(s.leds.unwrap()), "Caps on, Num off, Scroll off");
+}
+
+#[test]
+fn shutdown_releases_and_stops_backend() {
+    let mut r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    let mut watch = r.h.subscribe();
+    r.h.shutdown();
+    assert_eq!(r.be.grabs(), [true, false]);
+    assert!(*r.be.stopped.lock().unwrap());
+    assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
+    assert!(watch.borrow_and_update().stopped);
+}
+
+#[test]
+fn rescan_marks_in_range() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::Rescan);
+    let s = wait(&r.h, "scan", |s| s.receivers.first().is_some_and(|v| v.in_range));
+    assert_eq!(s.receivers[0].rssi, Some(-55));
+    // The scan RSSI is for the picker only; the top bar waits for the live value.
+    assert!(!s.rssi_live);
+}
+
+#[test]
+fn live_rssi_follows_the_session() {
+    let r = rig();
+    wait(&r.h, "link up", |s| s.link_up);
+    let s = r.h.state();
+    assert_eq!((s.rssi, s.rssi_live, s.signal_bars()), (None, false, None));
+    assert_eq!(s.signal_tip(), "Signal strength not reported yet");
+    assert!(r.mock.notify(&DeviceMsg::LinkQuality { rssi: -58 }));
+    let s = wait(&r.h, "live rssi", |s| s.rssi == Some(-58));
+    assert!(s.rssi_live);
+    assert_eq!(s.signal_bars(), Some(4));
+    assert_eq!(s.signal_tip(), "Signal \u{2212}58 dBm");
+    assert!(r.mock.notify(&DeviceMsg::LinkQuality { rssi: -83 }));
+    let s = wait(&r.h, "weaker", |s| s.rssi == Some(-83));
+    assert_eq!(s.signal_bars(), Some(1));
+    r.mock.fail_next_connects(1000);
+    r.mock.drop_link();
+    let s = wait(&r.h, "cleared", |s| !s.link_up);
+    assert_eq!((s.rssi, s.rssi_live, s.signal_bars()), (None, false, None));
+}
+
+#[test]
+fn rssi_bar_thresholds() {
+    let cases = [(0, 4), (-60, 4), (-61, 3), (-70, 3), (-71, 2), (-80, 2), (-81, 1), (-90, 1), (-91, 0), (-127, 0)];
+    for (rssi, bars) in cases {
+        assert_eq!(rssi_bars(rssi), bars, "{rssi} dBm");
+    }
+}
+
+fn slow_macro() -> MacroEntry {
+    MacroEntry::test("slow", Some(2), false, &["Win+R", "Win+R", "Win+R"], 2000)
+}
+
+fn wait_running(r: &Rig) {
+    wait(&r.h, "macro running", |s| s.macro_progress.as_ref().is_some_and(|p| p.done >= 1));
+}
+
+/// After the job ends nothing may press a key any more.
+fn assert_stopped_sending(r: &Rig) {
+    wait(&r.h, "macro cancelled", |s| s.macro_progress.is_none());
+    assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
+    r.mock.clear_log();
+    std::thread::sleep(Duration::from_millis(300));
+    let pressed: Vec<_> = keyboards(&r.mock).into_iter().filter(|k| k.modifiers != 0 || k.keys[0] != 0).collect();
+    assert!(pressed.is_empty(), "kept sending after release: {pressed:?}");
+}
+
+/// Run "slow" from the command layer (slot 2), already confirmed once.
+fn start_from_command_layer(r: &Rig) {
+    r.h.send(UiCommand::RunMacro("slow".into()));
+    wait_running(r);
+    r.h.send(UiCommand::CancelMacro);
+    wait(&r.h, "first run cancelled", |s| s.macro_progress.is_none());
+    r.be.double_tap_ralt();
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.be.double_tap_ralt();
+    wait(&r.h, "command", |s| s.phase == Phase::CommandLayer);
+    r.be.tap(0x1F); // "2"
+    wait(&r.h, "back to captured", |s| s.phase == Phase::Captured);
+    wait_running(r);
+}
+
+#[test]
+fn emergency_release_cancels_macro() {
+    let r = rig_with(Arc::new(Granted), vec![slow_macro()], |_| {});
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    // Started from the panel while released: only an automatic release stops it.
+    r.h.send(UiCommand::RunMacro("slow".into()));
+    wait_running(&r);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.be.key(usage::LEFT_SHIFT, true);
+    r.be.key(usage::RIGHT_SHIFT, true);
+    let s = wait(&r.h, "emergency release", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    r.be.key(usage::LEFT_SHIFT, false);
+    r.be.key(usage::RIGHT_SHIFT, false);
+    let Phase::AutoReleased { reason, .. } = &s.phase else { unreachable!() };
+    assert!(reason.contains("emergency"), "{reason}");
+    assert_stopped_sending(&r);
+}
+
+#[test]
+fn link_loss_auto_release_cancels_macro() {
+    let r = rig_with(Arc::new(Granted), vec![slow_macro()], |_| {});
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::RunMacro("slow".into()));
+    wait_running(&r);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.mock.fail_next_connects(1000);
+    r.mock.drop_link();
+    wait(&r.h, "auto-released", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    wait(&r.h, "macro cancelled", |s| s.macro_progress.is_none());
+}
+
+#[test]
+fn forced_release_cancels_macro() {
+    // `force_release` (screen lock, errors) is automatic too.
+    let r = rig_with(Arc::new(Granted), vec![slow_macro()], |_| {});
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::RunMacro("slow".into()));
+    wait_running(&r);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.h.router.force_release();
+    wait(&r.h, "auto-released", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    assert_stopped_sending(&r);
+}
+
+#[test]
+fn hotkey_release_cancels_macro_started_while_captured() {
+    let r = rig_with(Arc::new(Granted), vec![slow_macro()], |_| {});
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    start_from_command_layer(&r);
+    r.be.double_tap_ralt();
+    wait(&r.h, "command", |s| s.phase == Phase::CommandLayer);
+    r.be.tap(usage::ESCAPE);
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert_stopped_sending(&r);
+}
+
+#[test]
+fn release_button_cancels_macro_started_while_captured() {
+    let r = rig_with(Arc::new(Granted), vec![slow_macro()], |_| {});
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    start_from_command_layer(&r);
+    r.h.send(UiCommand::Release);
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert_stopped_sending(&r);
+}
+
+#[test]
+fn user_release_keeps_panel_macro_running() {
+    let r = rig_with(Arc::new(Granted), vec![slow_macro()], |_| {});
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::RunMacro("slow".into()));
+    wait_running(&r);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.h.send(UiCommand::Release);
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(r.h.state().macro_progress.is_some(), "panel macro must keep running across a user release");
+}
+
+// ------------------------------------------------------ local receiver ---
+
+use hidcast_proto::usb::{Flavor, ResetInfo};
+use local::{BundledInfo, Detected, FwInfo, LocalKind, UsbBootloaderError, WriteMode};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The key store in memory.
+#[derive(Default)]
+struct MemStore {
+    rx: Mutex<Vec<(ReceiverInfo, String)>>,
+    backend: Mutex<Option<KeyBackend>>,
+    fail_switch: AtomicBool,
+}
+
+impl MemStore {
+    fn with(rs: Vec<ReceiverInfo>) -> Arc<Self> {
+        let s = MemStore::default();
+        *s.rx.lock().unwrap() = rs.into_iter().map(|r| (r, "nicenano".to_string())).collect();
+        *s.backend.lock().unwrap() = Some(KeyBackend::File);
+        Arc::new(s)
+    }
+    fn names(&self) -> Vec<String> {
+        self.rx.lock().unwrap().iter().map(|(r, _)| r.name.clone()).collect()
+    }
+    fn get(&self, name: &str) -> Option<ReceiverInfo> {
+        self.rx.lock().unwrap().iter().find(|(r, _)| r.name == name).map(|(r, _)| r.clone())
+    }
+}
+
+impl ReceiverSource for MemStore {
+    fn list(&self) -> Result<Vec<ReceiverInfo>, String> {
+        Ok(self.rx.lock().unwrap().iter().map(|(r, _)| r.clone()).collect())
+    }
+    fn add(&self, rx: &ReceiverInfo, board: &str) -> Result<(), String> {
+        let mut v = self.rx.lock().unwrap();
+        if v.iter().any(|(r, _)| r.name == rx.name || r.dev_id == rx.dev_id) {
+            return Err("exists".into());
+        }
+        v.push((rx.clone(), board.into()));
+        Ok(())
+    }
+    fn forget(&self, dev_id: u64) -> Result<(), String> {
+        self.rx.lock().unwrap().retain(|(r, _)| r.dev_id != dev_id);
+        Ok(())
+    }
+    fn rename(&self, dev_id: u64, name: &str) -> Result<(), String> {
+        let mut v = self.rx.lock().unwrap();
+        v.iter_mut().find(|(r, _)| r.dev_id == dev_id).ok_or("gone")?.0.name = name.into();
+        Ok(())
+    }
+    fn set_layout(&self, dev_id: u64, layout: Layout) -> Result<(), String> {
+        let mut v = self.rx.lock().unwrap();
+        v.iter_mut().find(|(r, _)| r.dev_id == dev_id).ok_or("gone")?.0.layout = layout;
+        Ok(())
+    }
+    fn set_target_os(&self, dev_id: u64, os: Option<TargetOs>) -> Result<(), String> {
+        let mut v = self.rx.lock().unwrap();
+        v.iter_mut().find(|(r, _)| r.dev_id == dev_id).ok_or("gone")?.0.os_override = os;
+        Ok(())
+    }
+    fn set_swap(&self, dev_id: u64, swap: SwapSetting) -> Result<(), String> {
+        let mut v = self.rx.lock().unwrap();
+        v.iter_mut().find(|(r, _)| r.dev_id == dev_id).ok_or("gone")?.0.swap = swap;
+        Ok(())
+    }
+    fn key_store(&self) -> KeyStoreView {
+        KeyStoreView { backend: *self.backend.lock().unwrap(), switchable: true, detail: "memory".into(), busy: false }
+    }
+    fn set_key_store(&self, to: KeyBackend) -> Result<usize, String> {
+        if self.fail_switch.load(Ordering::SeqCst) {
+            return Err("keychain locked".into());
+        }
+        *self.backend.lock().unwrap() = Some(to);
+        Ok(self.rx.lock().unwrap().len())
+    }
+}
+
+/// This computer's USB, faked: what is plugged in, and a bootloader +
+/// flasher that records what it was asked to do.
+struct FakeUsb {
+    found: Mutex<Vec<Detected>>,
+    calls: Mutex<Vec<String>>,
+    usb_refuses: AtomicBool,
+    fail_write: AtomicBool,
+    /// The dev_id the board has (a provision changes it).
+    board_dev_id: Mutex<Option<u64>>,
+    flavor: Mutex<Option<Flavor>>,
+    /// The firmware version the board runs (the bundled one is 0.2.0).
+    version: Mutex<(u8, u8, u8)>,
+}
+
+impl FakeUsb {
+    fn new() -> Arc<Self> {
+        Arc::new(FakeUsb {
+            found: Mutex::new(vec![]),
+            calls: Mutex::new(vec![]),
+            usb_refuses: AtomicBool::new(false),
+            fail_write: AtomicBool::new(false),
+            board_dev_id: Mutex::new(None),
+            flavor: Mutex::new(Some(Flavor::Release)),
+            version: Mutex::new((0, 1, 0)),
+        })
+    }
+    fn info(&self) -> FwInfo {
+        FwInfo {
+            dev_id: *self.board_dev_id.lock().unwrap(),
+            version: *self.version.lock().unwrap(),
+            flavor: *self.flavor.lock().unwrap(),
+            board: "nicenano".into(),
+            last_reset: ResetInfo::default(),
+        }
+    }
+    /// A running receiver with `dev_id` and `flavor` is plugged in.
+    fn plug_running(&self, dev_id: Option<u64>, flavor: Option<Flavor>) {
+        *self.board_dev_id.lock().unwrap() = dev_id;
+        *self.flavor.lock().unwrap() = flavor;
+        *self.found.lock().unwrap() = vec![Detected::Running { serial: Some("S".into()), info: Ok(self.info()) }];
+    }
+    fn plug_bootloader(&self) {
+        *self.found.lock().unwrap() = vec![boot()];
+    }
+    fn unplug(&self) {
+        self.found.lock().unwrap().clear();
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+    fn log(&self, c: &str) {
+        self.calls.lock().unwrap().push(c.into());
+    }
+}
+
+fn boot() -> Detected {
+    Detected::Bootloader { kind: local::BootloaderKind::Uf2, location: "/fake".into(), board: Some("nicenano".into()), model: None }
+}
+
+impl LocalUsb for FakeUsb {
+    fn detect(&self) -> Vec<Detected> {
+        self.found.lock().unwrap().clone()
+    }
+    fn bundled(&self, _: &str) -> Option<BundledInfo> {
+        Some(BundledInfo { version: Some((0, 2, 0)), flavor: Some(Flavor::Release) })
+    }
+    fn identify(&self, _: Option<&str>) -> Result<(), String> {
+        self.log("identify");
+        Ok(())
+    }
+    fn enter_bootloader_usb(&self, _: Option<&str>) -> Result<(), UsbBootloaderError> {
+        self.log("usb-bootloader");
+        if self.usb_refuses.load(Ordering::SeqCst) { Err(UsbBootloaderError::Refused) } else { Ok(()) }
+    }
+    fn wait_bootloader(&self, _: Option<&str>, _: Duration) -> Result<Detected, String> {
+        self.log("wait-bootloader");
+        Ok(boot())
+    }
+    fn write(&self, _: &Detected, _: &str, mode: &WriteMode, progress: &mut dyn FnMut(f32)) -> Result<(), String> {
+        self.log(match mode {
+            WriteMode::Update => "write-update",
+            WriteMode::Provision(_) => "write-provision",
+            WriteMode::KeyOnly(_) => "write-key-only",
+        });
+        progress(0.5);
+        if self.fail_write.load(Ordering::SeqCst) {
+            return Err("drive vanished".into());
+        }
+        if let Some(k) = mode.key() {
+            *self.board_dev_id.lock().unwrap() = Some(k.dev_id);
+        }
+        if !matches!(mode, WriteMode::KeyOnly(_)) {
+            *self.flavor.lock().unwrap() = Some(Flavor::Release);
+            *self.version.lock().unwrap() = (0, 2, 0);
+        }
+        progress(1.);
+        Ok(())
+    }
+    fn wait_running(&self, _: Duration) -> Result<FwInfo, String> {
+        self.log("wait-running");
+        Ok(self.info())
+    }
+}
+
+const OTHER: u64 = 0x5555_0000_0000_0001;
+
+fn local_rig(store: Arc<MemStore>, usb: Arc<FakeUsb>) -> Rig {
+    rig_full(Arc::new(Granted), vec![], |_| {}, store, usb)
+}
+
+fn job_done(r: &Rig) -> Result<String, String> {
+    let s = wait(&r.h, "job finished", |s| s.local_job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    s.local_job.unwrap().outcome.unwrap()
+}
+
+#[test]
+fn blocks_control_only_when_local_receiver_is_the_target() {
+    let usb = FakeUsb::new();
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    // A different receiver on this computer's USB does not block.
+    usb.plug_running(Some(OTHER), Some(Flavor::Release));
+    let s = wait(&r.h, "local seen", |s| s.local_device.is_some());
+    assert!(!s.local_device.as_ref().unwrap().is_target);
+    assert_eq!(s.local_device.as_ref().unwrap().kind, LocalKind::UnknownKey);
+    assert!(s.control_blocked.is_none());
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.h.send(UiCommand::Release);
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+
+    // The target itself plugged in here: button and hotkey refuse.
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let s = wait(&r.h, "blocked", |s| s.control_blocked.is_some());
+    assert!(s.local_device.as_ref().unwrap().is_target);
+    assert_eq!(usb_view::ui_mode(&s), usb_view::UiMode::LocalReceiver, "the window shows the receiver view");
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "warning", |s| s.last_error.is_some());
+    r.be.double_tap_ralt();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(r.h.state().phase, Phase::Released);
+    assert_eq!(r.be.grabs(), [true, false], "no new grab");
+
+    // Unplugged: control works again.
+    usb.unplug();
+    let s = wait(&r.h, "unblocked", |s| s.control_blocked.is_none() && s.local_device.is_none());
+    assert_eq!(usb_view::ui_mode(&s), usb_view::UiMode::Remote, "back to remote control");
+    r.be.double_tap_ralt();
+    wait(&r.h, "captured again", |s| s.phase == Phase::Captured);
+}
+
+#[test]
+fn target_appearing_locally_force_releases() {
+    let usb = FakeUsb::new();
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let s = wait(&r.h, "auto-released", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    let Phase::AutoReleased { reason, .. } = &s.phase else { unreachable!() };
+    assert!(reason.contains("plugged into this computer"), "{reason}");
+    assert_eq!(copy::auto_release_text(reason, KeyPlatform::Other), *reason);
+    assert_eq!(r.be.grabs(), [true, false]);
+}
+
+#[test]
+fn set_up_new_dongle_stores_key_first() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_bootloader();
+    let r = local_rig(store.clone(), usb.clone());
+    let s = wait(&r.h, "new dongle", |s| s.local_device.as_ref().is_some_and(|d| matches!(d.kind, LocalKind::New(_))));
+    assert_eq!(s.local_device.unwrap().default_name, "HIDCast");
+    r.h.send(UiCommand::SetUpLocal { name: "Line 4".into(), layout: Layout::EnGb });
+    let out = job_done(&r);
+    assert_eq!(out.as_deref(), Ok("Done. Unplug it and plug it into the computer you want to control."));
+    assert_eq!(usb.calls(), ["write-provision", "wait-running"], "already in the bootloader");
+    let new = store.get("Line 4").expect("key stored");
+    assert_eq!(new.layout, Layout::EnGb);
+    assert_eq!(*usb.board_dev_id.lock().unwrap(), Some(new.dev_id), "the stored key is the one written");
+    r.h.send(UiCommand::DismissLocalJob);
+    wait(&r.h, "dismissed", |s| s.local_job.is_none());
+}
+
+#[test]
+fn failed_setup_rolls_back_the_key() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_bootloader();
+    usb.fail_write.store(true, Ordering::SeqCst);
+    let r = local_rig(store.clone(), usb.clone());
+    wait(&r.h, "new dongle", |s| s.local_device.is_some());
+    r.h.send(UiCommand::SetUpLocal { name: "Line 4".into(), layout: Layout::EnUs });
+    let e = job_done(&r).unwrap_err();
+    assert!(e.contains("drive vanished"), "{e}");
+    assert_eq!(store.names(), ["bench-1"], "new key removed");
+}
+
+#[test]
+fn failed_replace_key_restores_the_old_key() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    usb.fail_write.store(true, Ordering::SeqCst);
+    let r = local_rig(store.clone(), usb.clone());
+    wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::SetUpLocal { name: "bench-1".into(), layout: Layout::EnGb });
+    job_done(&r).unwrap_err();
+    let old = store.get("bench-1").expect("old key back");
+    assert_eq!((old.dev_id, old.psk), (ID, PSK));
+
+    // Now it works: the old key is replaced by a new one, same name.
+    usb.fail_write.store(false, Ordering::SeqCst);
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    r.h.send(UiCommand::DismissLocalJob);
+    wait(&r.h, "known again", |s| s.local_job.is_none() && s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::SetUpLocal { name: "bench-1".into(), layout: Layout::EnGb });
+    job_done(&r).unwrap();
+    let new = store.get("bench-1").unwrap();
+    assert_ne!(new.dev_id, ID);
+    assert_eq!(store.names().len(), 1);
+}
+
+#[test]
+fn replace_key_on_current_firmware_writes_only_the_key() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    *usb.version.lock().unwrap() = (0, 2, 0);
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let r = local_rig(store.clone(), usb.clone());
+    let s = wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    assert!(!s.local_device.unwrap().update_recommended);
+    r.h.send(UiCommand::SetUpLocal { name: "bench-1".into(), layout: Layout::EnGb });
+    job_done(&r).unwrap();
+    assert_eq!(usb.calls(), ["wait-bootloader", "write-key-only", "wait-running"]);
+    let new = store.get("bench-1").unwrap();
+    assert_ne!(new.dev_id, ID);
+    assert_eq!(*usb.board_dev_id.lock().unwrap(), Some(new.dev_id));
+}
+
+#[test]
+fn replace_key_on_outdated_firmware_writes_the_whole_image() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::SetUpLocal { name: "bench-1".into(), layout: Layout::EnGb });
+    job_done(&r).unwrap();
+    assert_eq!(usb.calls(), ["wait-bootloader", "write-provision", "wait-running"], "0.1.0 runs, 0.2.0 bundled");
+}
+
+#[test]
+fn update_uses_usb_for_dev_firmware() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    let s = wait(&r.h, "known", |s| s.local_device.is_some());
+    assert_eq!(s.local_device.as_ref().unwrap().update_path, local::UpdatePath::Usb);
+    assert!(s.local_device.unwrap().update_recommended);
+    r.h.send(UiCommand::UpdateLocal);
+    assert_eq!(job_done(&r).as_deref(), Ok("Updated to 0.2.0 (release)."));
+    assert_eq!(usb.calls(), ["usb-bootloader", "wait-bootloader", "write-update", "wait-running"]);
+    assert_eq!(r.mock.bootloader_requests(), 0);
+}
+
+#[test]
+fn finished_job_stays_until_the_dongle_is_unplugged() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    wait(&r.h, "known", |s| s.local_device.is_some());
+    r.h.send(UiCommand::UpdateLocal);
+    job_done(&r).unwrap();
+    // Restarted and seen again: the result stays, on the receiver view.
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let s = wait(&r.h, "seen after", |s| s.local_job.as_ref().is_some_and(|j| j.seen_after));
+    assert_eq!(s.local_job.as_ref().unwrap().device.as_deref(), Some(bench1().name.as_str()));
+    assert_eq!(usb_view::ui_mode(&s), usb_view::UiMode::LocalReceiver);
+    // Unplugged: the result goes, and the window returns to remote control.
+    usb.unplug();
+    let s = wait(&r.h, "cleared", |s| s.local_job.is_none() && s.local_device.is_none());
+    assert_eq!(usb_view::ui_mode(&s), usb_view::UiMode::Remote);
+}
+
+#[test]
+fn update_uses_bluetooth_for_release_firmware() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    wait(&r.h, "known", |s| s.local_device.is_some());
+    r.h.send(UiCommand::UpdateLocal);
+    job_done(&r).unwrap();
+    assert_eq!(usb.calls(), ["wait-bootloader", "write-update", "wait-running"], "no USB request");
+    assert_eq!(r.mock.bootloader_requests(), 1, "sealed EnterBootloader over the link");
+    // Reconnects to the target afterwards.
+    wait(&r.h, "reconnected", |s| s.link_up);
+}
+
+#[test]
+fn update_falls_back_to_bluetooth_when_usb_refuses() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), None);
+    usb.usb_refuses.store(true, Ordering::SeqCst);
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    let s = wait(&r.h, "known", |s| s.local_device.is_some());
+    assert_eq!(s.local_device.unwrap().update_path, local::UpdatePath::UsbThenBle);
+    r.h.send(UiCommand::UpdateLocal);
+    job_done(&r).unwrap();
+    assert_eq!(usb.calls()[0], "usb-bootloader");
+    assert_eq!(r.mock.bootloader_requests(), 1);
+}
+
+#[test]
+fn update_without_a_way_in_asks_for_the_reset_pads() {
+    // Release firmware, key set up on another computer.
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(OTHER), Some(Flavor::Release));
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    let s = wait(&r.h, "unknown", |s| s.local_device.is_some());
+    assert_eq!(s.local_device.unwrap().update_path, local::UpdatePath::Manual);
+    r.h.send(UiCommand::SetUpLocal { name: "x".into(), layout: Layout::EnUs });
+    let e = job_done(&r).unwrap_err();
+    assert_eq!(e, local::MANUAL_BOOTLOADER);
+    assert!(usb.calls().is_empty());
+}
+
+#[test]
+fn rename_layout_forget_and_identify() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let r = local_rig(store.clone(), usb.clone());
+    wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::RenameLocal("Press 2".into()));
+    wait(&r.h, "renamed", |s| s.local_device.as_ref().is_some_and(|d| d.name.as_deref() == Some("Press 2")));
+    r.h.send(UiCommand::SetLocalLayout(Layout::EnGbMac));
+    wait(&r.h, "layout", |s| s.local_device.as_ref().is_some_and(|d| d.layout == Some(Layout::EnGbMac)));
+    r.h.send(UiCommand::IdentifyLocal);
+    let end = Instant::now() + Duration::from_secs(2);
+    while !usb.calls().contains(&"identify".to_string()) {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    r.h.send(UiCommand::ForgetLocal);
+    let s = wait(&r.h, "forgotten", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::UnknownKey));
+    assert!(store.names().is_empty());
+    assert_eq!(s.phase, Phase::NoReceivers);
+}
+
+#[test]
+fn key_store_switching() {
+    let store = MemStore::with(vec![bench1()]);
+    let r = local_rig(store.clone(), FakeUsb::new());
+    let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert_eq!(s.key_store.backend, Some(KeyBackend::File));
+    r.h.send(UiCommand::SetKeyStore(KeyBackend::Keychain));
+    wait(&r.h, "keychain", |s| s.key_store.backend == Some(KeyBackend::Keychain) && !s.key_store.busy);
+    store.fail_switch.store(true, Ordering::SeqCst);
+    r.h.send(UiCommand::SetKeyStore(KeyBackend::File));
+    let s = wait(&r.h, "error", |s| s.last_error.is_some() && !s.key_store.busy);
+    assert_eq!(s.key_store.backend, Some(KeyBackend::Keychain), "unchanged on failure");
+    assert!(s.last_error.unwrap().contains("keychain locked"));
+}
+
+#[test]
+fn searching_turns_into_not_found() {
+    let r = rig_with(Arc::new(Granted), vec![], |m| m.fail_next_connects(1000));
+    let s = wait(&r.h, "searching", |s| s.phase == Phase::Searching);
+    assert!(s.searching_since.is_some());
+    let s = wait(&r.h, "long", |s| s.search_long);
+    assert_eq!(copy::input_location(&s), "Receiver not found");
+}
+
+// ------------------------------------------------- target OS and the swap ---
+
+/// A Mac controlling a receiver whose target reports `os`.
+fn mac_rig(os: Option<TargetOs>, macros: Vec<MacroEntry>) -> (Rig, Arc<MemStore>) {
+    let store = MemStore::with(vec![bench1()]);
+    let r = rig_on(
+        KeyPlatform::Mac,
+        Arc::new(Granted),
+        macros,
+        move |m| m.set_target_os(os),
+        store.clone(),
+        Arc::new(local::NoLocalUsb),
+    );
+    (r, store)
+}
+
+/// Wait until the target has seen a keyboard report matching `pred`.
+fn until_kb(r: &Rig, what: &str, pred: impl Fn(&hidcast_proto::hid::KeyboardReport) -> bool) {
+    let end = Instant::now() + Duration::from_secs(3);
+    while !keyboards(&r.mock).iter().any(&pred) {
+        assert!(Instant::now() < end, "{what}: {:?}", keyboards(&r.mock));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+const KEY_C: u8 = 0x06;
+const KEY_D: u8 = 0x07;
+
+#[test]
+fn effective_os_and_swap_default_follow_detection_and_settings() {
+    let (r, store) = mac_rig(Some(TargetOs::Windows), vec![]);
+    let s = wait(&r.h, "Windows detected", |s| s.target_os == Some(TargetOs::Windows));
+    assert_eq!(s.effective_os, TargetOs::Windows);
+    assert!(s.swap_active, "Mac → Windows: on by default");
+    assert_eq!(s.swap_setting, SwapSetting::Auto);
+    // Override to Mac: the automatic swap goes off.
+    r.h.send(UiCommand::SetTargetOs { dev_id: ID, os: Some(TargetOs::MacOs) });
+    let s = wait(&r.h, "override", |s| s.effective_os == TargetOs::MacOs);
+    assert_eq!((s.os_override, s.target_os, s.swap_active), (Some(TargetOs::MacOs), Some(TargetOs::Windows), false));
+    assert_eq!(store.get("bench-1").unwrap().os_override, Some(TargetOs::MacOs));
+    // Forced on, then back to automatic.
+    r.h.send(UiCommand::SetSwap { dev_id: ID, swap: SwapSetting::On });
+    wait(&r.h, "forced on", |s| s.swap_active && s.swap_setting == SwapSetting::On);
+    r.h.send(UiCommand::SetTargetOs { dev_id: ID, os: None });
+    r.h.send(UiCommand::SetSwap { dev_id: ID, swap: SwapSetting::Auto });
+    wait(&r.h, "auto again", |s| s.effective_os == TargetOs::Windows && s.swap_active && s.swap_setting == SwapSetting::Auto);
+    // A disconnect forgets the detected OS (and with it the automatic swap).
+    r.mock.fail_next_connects(1000);
+    r.mock.drop_link();
+    let s = wait(&r.h, "disconnected", |s| !s.link_up);
+    assert_eq!((s.target_os, s.effective_os, s.swap_active), (None, TargetOs::Unknown, false));
+}
+
+#[test]
+fn old_firmware_or_unknown_os_means_no_swap_and_windows_keys() {
+    let (r, _) = mac_rig(None, vec![]);
+    let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert_eq!((s.target_os, s.effective_os, s.swap_active), (None, TargetOs::Unknown, false));
+    let pc = rig();
+    let s = wait(&pc.h, "released", |s| s.phase == Phase::Released);
+    assert!(!s.swap_active, "a PC host never swaps by default");
+}
+
+#[test]
+fn swap_applies_to_typed_keys_only() {
+    let (r, _) = mac_rig(Some(TargetOs::Windows), vec![MacroEntry::test("m", Some(1), false, &["Win+E"], 0)]);
+    wait(&r.h, "swap on", |s| s.link_up && s.swap_active);
+    // A soft key is already in the target's terms: Win+R stays Win+R.
+    r.mock.clear_log();
+    r.h.send(UiCommand::SendSoftKey(parse_chord("Win+R").unwrap()));
+    until_kb(&r, "Win+R", |k| k.modifiers == modifier::LEFT_GUI && k.keys[0] == 0x15);
+    assert!(keyboards(&r.mock).iter().all(|k| k.modifiers & modifier::LEFT_CTRL == 0));
+    // So is a macro.
+    r.mock.clear_log();
+    r.h.send(UiCommand::RunMacro("m".into()));
+    until_kb(&r, "macro Win+E", |k| k.modifiers == modifier::LEFT_GUI && k.keys[0] == 0x08);
+    wait(&r.h, "macro done", |s| s.macro_progress.is_none());
+
+    // Typed while in control: ⌘C arrives as Ctrl+C.
+    r.be.double_tap_ralt();
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.mock.clear_log();
+    r.be.key(usage::LEFT_GUI, true);
+    r.be.key(KEY_C, true);
+    until_kb(&r, "Ctrl+C", |k| k.modifiers == modifier::LEFT_CTRL && k.keys[0] == KEY_C);
+    assert!(keyboards(&r.mock).iter().all(|k| k.modifiers & modifier::LEFT_GUI == 0), "no ⌘ reached the target");
+    r.be.key(KEY_C, false);
+    r.be.key(usage::LEFT_GUI, false);
+    until_kb(&r, "released", |k| k.is_empty());
+
+    // The command layer's Del is Ctrl+Alt+Del on Windows, never swapped.
+    r.mock.clear_log();
+    r.be.double_tap_ralt();
+    wait(&r.h, "command layer", |s| s.phase == Phase::CommandLayer);
+    r.be.tap(usage::DELETE);
+    until_kb(&r, "Ctrl+Alt+Del", |k| {
+        k.modifiers == modifier::LEFT_CTRL | modifier::LEFT_ALT && k.keys[0] == usage::DELETE
+    });
+    assert!(keyboards(&r.mock).iter().all(|k| k.modifiers & modifier::LEFT_GUI == 0));
+}
+
+#[test]
+fn toggling_the_swap_mid_session_releases_first() {
+    let (r, _) = mac_rig(Some(TargetOs::Linux), vec![]);
+    wait(&r.h, "swap on", |s| s.link_up && s.swap_active);
+    r.be.double_tap_ralt();
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.mock.clear_log();
+    // Hold ⌘C (Ctrl+C on the target), then turn the swap off.
+    r.be.key(usage::LEFT_GUI, true);
+    r.be.key(KEY_C, true);
+    until_kb(&r, "Ctrl+C", |k| k.modifiers == modifier::LEFT_CTRL && k.keys[0] == KEY_C);
+    r.h.send(UiCommand::SetSwap { dev_id: ID, swap: SwapSetting::Off });
+    wait(&r.h, "swap off", |s| !s.swap_active);
+    until_kb(&r, "empty snapshot", |k| k.is_empty());
+    // Still captured; the next key uses the new mapping (⌘ is ⌘ again), and
+    // Ctrl was never left held.
+    assert_eq!(r.h.state().phase, Phase::Captured);
+    r.be.key(KEY_D, true);
+    until_kb(&r, "⌘CD", |k| k.modifiers == modifier::LEFT_GUI && k.keys[..2] == [KEY_C, KEY_D]);
+    let kb = keyboards(&r.mock);
+    let empty_at = kb.iter().position(|k| k.is_empty()).unwrap();
+    assert!(kb[..empty_at].iter().all(|k| k.modifiers & modifier::LEFT_GUI == 0), "old mapping before: {kb:?}");
+    assert!(kb[empty_at..].iter().all(|k| k.modifiers & modifier::LEFT_CTRL == 0), "new mapping after: {kb:?}");
+    r.be.key(KEY_D, false);
+    r.be.key(KEY_C, false);
+    r.be.key(usage::LEFT_GUI, false);
+    until_kb(&r, "all up", |k| k.is_empty() && kb.len() < keyboards(&r.mock).len());
+}
+
+#[test]
+fn mac_target_command_layer_and_os_scoped_macros() {
+    let macros = vec![
+        MacroEntry::test("win-only", Some(1), false, &["Win+R"], 0).only_on(&[TargetOs::Windows]),
+        MacroEntry::test("mac-only", Some(1), false, &["Cmd+Space"], 0).only_on(&[TargetOs::MacOs]),
+        MacroEntry::test("any", None, false, &["F5"], 0),
+    ];
+    let (r, _) = mac_rig(Some(TargetOs::MacOs), macros);
+    let s = wait(&r.h, "Mac detected", |s| s.effective_os == TargetOs::MacOs && s.link_up);
+    assert!(!s.swap_active, "Mac → Mac: no swap");
+    let names = |s: &UiState| s.macros.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&s), ["mac-only", "any"]);
+    // Not offered, so not runnable by name either.
+    r.h.send(UiCommand::RunMacro("win-only".into()));
+    wait(&r.h, "refused", |s| s.last_error.as_deref().is_some_and(|e| e.contains("win-only")));
+
+    // Del on a Mac target opens Force Quit (⌥⌘Esc); L locks with ⌃⌘Q.
+    r.be.double_tap_ralt();
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.mock.clear_log();
+    r.be.double_tap_ralt();
+    wait(&r.h, "command layer", |s| s.phase == Phase::CommandLayer);
+    r.be.tap(usage::DELETE);
+    until_kb(&r, "Force Quit", |k| k.modifiers == modifier::LEFT_ALT | modifier::LEFT_GUI && k.keys[0] == usage::ESCAPE);
+    assert!(keyboards(&r.mock).iter().all(|k| k.keys[0] != usage::DELETE));
+    r.be.double_tap_ralt();
+    wait(&r.h, "command layer", |s| s.phase == Phase::CommandLayer);
+    r.be.tap(0x0F);
+    until_kb(&r, "Lock", |k| k.modifiers == modifier::LEFT_CTRL | modifier::LEFT_GUI && k.keys[0] == 0x14);
+
+    // Override to Windows: the Windows macros come back.
+    r.h.send(UiCommand::SetTargetOs { dev_id: ID, os: Some(TargetOs::Windows) });
+    let s = wait(&r.h, "Windows macros", |s| s.effective_os == TargetOs::Windows);
+    assert_eq!(names(&s), ["win-only", "any"]);
+}
+
+// ------------------------------------------------------------- type text ---
+
+fn type_text(r: &Rig, text: &str, options: typing::TypeOptions, skip: bool) {
+    r.h.send(UiCommand::TypeText { text: text.into(), options, skip_unsupported: skip });
+}
+
+fn presses(m: &MockReceiver) -> Vec<hidcast_proto::hid::KeyboardReport> {
+    keyboards(m).into_iter().filter(|k| k.keys[0] != 0).collect()
+}
+
+/// Normal speed: the first progress report (after a chunk of 64) comes
+/// within a couple of seconds even with Windows' coarse sleeps.
+const STEADY: typing::TypeOptions = typing::TypeOptions { speed: typing::Speed::Normal, skip_blank_lines: false, line_wait_ms: 0 };
+
+#[test]
+fn typing_reports_progress_and_stops_mid_text() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    let text = "a".repeat(3000);
+    type_text(&r, &text, STEADY, false);
+    let s = wait(&r.h, "typing", |s| s.typing.as_ref().is_some_and(|t| t.done >= typing::CHUNK));
+    assert_eq!(s.typing.as_ref().unwrap().total, 3000);
+    assert!(s.macro_progress.is_none(), "typing has its own progress");
+    r.h.send(UiCommand::CancelMacro);
+    wait(&r.h, "stopped", |s| s.typing.is_none());
+    assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
+    let typed = presses(&r.mock).len();
+    assert!(typed < 3000, "stopped early ({typed})");
+    r.mock.clear_log();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(presses(&r.mock).is_empty(), "kept typing after Stop");
+}
+
+#[test]
+fn emergency_release_stops_typing() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    type_text(&r, &"b".repeat(3000), STEADY, false);
+    wait(&r.h, "typing", |s| s.typing.as_ref().is_some_and(|t| t.done > 0));
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.be.key(usage::LEFT_SHIFT, true);
+    r.be.key(usage::RIGHT_SHIFT, true);
+    wait(&r.h, "emergency release", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    r.be.key(usage::LEFT_SHIFT, false);
+    r.be.key(usage::RIGHT_SHIFT, false);
+    wait(&r.h, "typing stopped", |s| s.typing.is_none());
+    assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
+}
+
+#[test]
+fn typing_keeps_running_across_a_user_release() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    type_text(&r, &"c".repeat(400), STEADY, false);
+    wait(&r.h, "typing", |s| s.typing.is_some());
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.h.send(UiCommand::Release);
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert!(r.h.state().typing.is_some(), "started while released: keeps going");
+    r.h.send(UiCommand::CancelMacro);
+}
+
+#[test]
+fn typing_skips_or_refuses_unsupported_and_handles_lines() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    type_text(&r, "a€b", typing::TypeOptions::default(), false);
+    let s = wait(&r.h, "refused", |s| s.last_error.is_some());
+    assert!(s.last_error.unwrap().contains("€"));
+    assert!(presses(&r.mock).is_empty(), "nothing typed when refused");
+    r.h.send(UiCommand::ClearError);
+    // Skipped: a, b, Enter, c. Blank lines skipped too.
+    let o = typing::TypeOptions { skip_blank_lines: true, line_wait_ms: 20, ..Default::default() };
+    type_text(&r, "a€b\r\n\n\nc", o, true);
+    wait(&r.h, "typed", |s| s.typing.is_none() && presses(&r.mock).len() >= 4);
+    let keys: Vec<u8> = presses(&r.mock).iter().map(|k| k.keys[0]).collect();
+    assert_eq!(keys, vec![0x04, 0x05, 0x28, 0x06]);
+    // Too long: refused before anything is sent.
+    r.mock.clear_log();
+    type_text(&r, &"a".repeat(typing::MAX_CHARS + 1), typing::TypeOptions::default(), false);
+    let s = wait(&r.h, "too long", |s| s.last_error.is_some());
+    assert!(s.last_error.unwrap().contains("at most"));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(presses(&r.mock).is_empty());
+}
+
+// --------------------------------------------------- settings and history ---
+
+#[derive(Default)]
+struct MemApp {
+    prefs: Mutex<Prefs>,
+    usage: Mutex<super::usage::Usage>,
+}
+impl AppStore for MemApp {
+    fn load_prefs(&self) -> Prefs {
+        self.prefs.lock().unwrap().clone()
+    }
+    fn save_prefs(&self, p: &Prefs) -> Result<(), String> {
+        *self.prefs.lock().unwrap() = p.clone();
+        Ok(())
+    }
+    fn load_usage(&self) -> super::usage::Usage {
+        self.usage.lock().unwrap().clone()
+    }
+    fn save_usage(&self, u: &super::usage::Usage) -> Result<(), String> {
+        *self.usage.lock().unwrap() = u.clone();
+        Ok(())
+    }
+}
+
+fn rig_mem(app: Arc<MemApp>) -> Rig {
+    rig_app(KeyPlatform::Other, Arc::new(Granted), vec![], |_| {}, Arc::new(Fixed(vec![bench1()])), Arc::new(local::NoLocalUsb), app)
+}
+
+#[test]
+fn hotkey_changes_apply_live_and_are_saved() {
+    let app = Arc::new(MemApp::default());
+    let r = rig_mem(app.clone());
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert_eq!(r.h.state().prefs.hotkey, "double-tap RAlt");
+    r.h.send(UiCommand::SetHotkey("double-tap RCtrl".into()));
+    let s = wait(&r.h, "new hotkey", |s| s.prefs.hotkey == "double-tap RCtrl");
+    assert_eq!(s.hotkey_caps.keys, ["Right Ctrl", "Right Ctrl"]);
+    assert_eq!(app.prefs.lock().unwrap().hotkey.as_deref(), Some("double-tap RCtrl"));
+    // The old one does nothing now; the new one takes control.
+    r.be.double_tap_ralt();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(r.h.state().phase, Phase::Released);
+    r.be.tap(usage::RIGHT_CTRL);
+    std::thread::sleep(Duration::from_millis(20));
+    r.be.tap(usage::RIGHT_CTRL);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.h.send(UiCommand::Release);
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    // Unsafe: refused, nothing changes.
+    r.h.send(UiCommand::SetHotkey("A".into()));
+    let s = wait(&r.h, "refused", |s| s.last_error.is_some());
+    assert_eq!(s.prefs.hotkey, "double-tap RCtrl");
+    // While settings records a shortcut, the hotkey is off.
+    r.h.send(UiCommand::RecordingHotkey(true));
+    wait(&r.h, "recording", |s| s.prefs.recording_hotkey);
+    r.be.tap(usage::RIGHT_CTRL);
+    std::thread::sleep(Duration::from_millis(20));
+    r.be.tap(usage::RIGHT_CTRL);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(r.h.state().phase, Phase::Released);
+    r.h.send(UiCommand::RecordingHotkey(false));
+    r.h.send(UiCommand::SetSounds(false));
+    wait(&r.h, "muted", |s| !s.prefs.sounds);
+    assert!(!app.prefs.lock().unwrap().sounds);
+}
+
+#[test]
+fn saved_hotkey_is_used_at_start() {
+    let app = Arc::new(MemApp::default());
+    app.prefs.lock().unwrap().hotkey = Some("Ctrl+Alt+Space".into());
+    let r = rig_mem(app);
+    let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert_eq!(s.prefs.hotkey, "Ctrl+Alt+Space");
+    assert_eq!(s.hotkey_caps.keys, ["Ctrl", "Alt", "Space"]);
+}
+
+#[test]
+fn send_keys_row_follows_history_but_not_every_click() {
+    let app = Arc::new(MemApp::default());
+    {
+        let mut u = app.usage.lock().unwrap();
+        u.record(TargetOs::Windows, &parse_chord("Alt+F4").unwrap(), super::usage::now_secs());
+    }
+    let r = rig_mem(app.clone());
+    let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
+    let row: Vec<String> = s.send_row.iter().map(|k| k.label.clone()).collect();
+    assert_eq!(row[0], "Alt+F4", "{row:?}");
+    for _ in 0..3 {
+        r.h.send(UiCommand::SendSoftKey(parse_chord("F5").unwrap()));
+    }
+    let s = wait(&r.h, "recorded", |s| s.prefs.usage_entries == 2);
+    assert_eq!(s.send_row.iter().map(|k| k.label.clone()).collect::<Vec<_>>(), row, "no reflow while clicking");
+    assert_eq!(app.usage.lock().unwrap().entries.iter().find(|e| e.chord == "F5").unwrap().count, 3);
+    // Command-layer chords count too (in the target's terms).
+    r.be.double_tap_ralt();
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.be.double_tap_ralt();
+    wait(&r.h, "command", |s| s.phase == Phase::CommandLayer);
+    r.be.tap(0x0F); // L
+    wait(&r.h, "lock recorded", |s| s.prefs.usage_entries == 3);
+    assert!(app.usage.lock().unwrap().entries.iter().any(|e| e.chord == "Win+L"));
+    // Reset: back to the defaults.
+    r.h.send(UiCommand::Release);
+    r.h.send(UiCommand::ResetUsage);
+    let s = wait(&r.h, "reset", |s| s.prefs.usage_entries == 0 && s.send_row.first().is_some_and(|k| k.label == "Ctrl+Alt+Del"));
+    assert_eq!(s.send_row.len(), 5);
+    assert!(app.usage.lock().unwrap().entries.is_empty());
+}

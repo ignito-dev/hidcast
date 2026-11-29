@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  host:
+    name: host (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Linux system deps (BlueZ D-Bus, audio, GUI)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # GUI = GPUI: xkbcommon (+x11), Wayland, X11/xcb, fontconfig/freetype; Vulkan at runtime.
+          sudo apt-get install -y libdbus-1-dev pkg-config libasound2-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libfontconfig-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  firmware:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [nicenano, pca10059]
+        flavor: [dev, release]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+          components: llvm-tools
+      - name: libclang and ARM C headers for nrf-sdc / nrf-mpsl bindgen
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev gcc-arm-none-eabi libnewlib-arm-none-eabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware
+      - run: FLAVOR=${{ matrix.flavor }} ./firmware/build.sh ${{ matrix.board }}
+        env:
+          # nrf-sdc/nrf-mpsl bindgen doesn't pass a sysroot; older clang
+          # (Ubuntu's 18) then can't find newlib's stdint.h.
+          BINDGEN_EXTRA_CLANG_ARGS: --sysroot=/usr/lib/arm-none-eabi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.board }}-${{ matrix.flavor }}
+          path: firmware/dist/**/hidcast-${{ matrix.board }}.*

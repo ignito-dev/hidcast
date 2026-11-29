@@ -1,0 +1,65 @@
+[package]
+name = "hidcast-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HIDCast host application"
+
+[[bin]]
+name = "hidcast"
+path = "src/main.rs"
+
+[features]
+default = ["embed-firmware"]
+# Embed firmware/dist/hidcast-<board>.bin (and its .flavor / .version) into the
+# binary: the app's "bundled firmware" (files that exist at build time).
+embed-firmware = []
+# `--gui-shots DIR`: render every canned window state to PNG offscreen
+# (GPUI's headless renderer; no window is shown). Development only.
+gui-shots = ["gpui-kit/test-support"]
+
+[dependencies]
+hidcast-proto = { path = "../hidcast-proto" }
+hidcast-flash = { path = "../hidcast-flash" }
+hidcast-capture = { path = "../hidcast-capture" }
+hidcast-link = { path = "../hidcast-link" }
+hidcast-macros = { path = "../hidcast-macros" }
+crossbeam-channel = "0.5.15"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "signal", "macros", "sync"] }
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+keyring = "4.2.0"
+directories = "6.0.0"
+getrandom = "0.4.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+log = "0.4"
+# No regex: RUST_LOG module filters still work, "/regex" message filters don't.
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+# GUI: GPUI (Zed) through Longbridge's GPUI Kit (gpui-component + the
+# matching gpui-pre snapshot; our own few Lucide icons, see gui/assets.rs).
+# Pinned exactly: the stack is pre-1.0 and moves weekly.
+gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "x11"] }
+raw-window-handle = "0.6"
+rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
+tokio-util = "0.7.20"
+async-trait = "0.1.92"
+# Single instance: a second launch asks the first to show its window.
+interprocess = "2.4.10"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Overlay click-through, reduced-motion setting, Dock icon (gui/native.rs).
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSData", "NSString"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSResponder", "NSView", "NSWindow"] }
+# "Open HIDCast at login" (SMAppService, macOS 13+).
+objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-foundation", "SMAppService"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_System_Registry"] }
+
+[build-dependencies]
+hidcast-proto = { path = "../hidcast-proto" }
+# Windows: the app icon as resource 1 (GPUI loads it for every window).
+embed-resource = "3"

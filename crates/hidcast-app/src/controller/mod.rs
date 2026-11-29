@@ -1,0 +1,2121 @@
+//! The HIDCast controller: everything between the OS capture backend, the
+//! router, the BLE link and a front-end (GUI window or `hidcast connect`).
+//!
+//! No UI toolkit, audio, clipboard or OS-specific code lives here: the
+//! capture backend, permission checks, radio and receiver list are injected
+//! ([`Deps`]), so this module can later move into a shared core crate.
+//!
+//! Threads:
+//! - a tokio runtime (owned by [`ControllerHandle`]) runs the controller task
+//!   and the link actor;
+//! - a "pump" thread owns the [`CaptureBackend`], drains the router's
+//!   outputs and forwards input to the link without ever blocking (the same
+//!   hot path as the original CLI), ticks the router every 50 ms, and tells
+//!   the controller about grab/release/commands.
+//!
+//! Front-ends read one [`UiState`] snapshot (a `watch` channel, plus an
+//! optional repaint callback) and send [`UiCommand`]s.
+
+// The banner wording (and its colours) predate the GPUI window, which uses
+// `copy`; kept for the CLI front-end and as tested reference.
+#[allow(dead_code)]
+pub mod banner;
+pub mod capture_ext;
+pub mod copy;
+pub mod editing;
+pub mod local;
+pub mod macros;
+pub mod target;
+pub mod typing;
+pub mod usage;
+pub mod usb_view;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use hidcast_capture::{CaptureBackend, Command, EventSink, HidKey, HotkeyConfig, Mode, Output, ReleaseReason, Router, RouterConfig};
+use hidcast_link::{Connection, Connector, DisconnectReason, Layout, Link, LinkConfig, LinkEvent, LinkHandle, MouseSource};
+use hidcast_proto::crypto::Psk;
+use hidcast_proto::hid::KeyboardReport;
+use hidcast_proto::msg::DeviceStatus;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+pub use banner::KeyPlatform;
+use local::{Detected, LocalDevice, LocalJobKind, LocalJobView, LocalKind, LocalUsb};
+use macros::MacroEntry;
+pub use hidcast_macros::{Macro, MacroSet};
+use typing::{TypeOptions, TypingProgress};
+pub use target::{SwapSetting, TargetOs};
+
+// ------------------------------------------------------------------ inputs ---
+
+/// A receiver the controller can connect to.
+#[derive(Clone, Default)]
+pub struct ReceiverInfo {
+    pub dev_id: u64,
+    pub psk: Psk,
+    pub name: String,
+    /// Target keyboard layout (for typing text).
+    pub layout: Layout,
+    /// "Target computer" set by the user; `None` = use what the receiver detects.
+    pub os_override: Option<TargetOs>,
+    /// "Swap ⌘ and Ctrl".
+    pub swap: SwapSetting,
+    /// "Type text" options.
+    pub typing: TypeOptions,
+}
+
+impl std::fmt::Debug for ReceiverInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceiverInfo").field("dev_id", &self.dev_id).field("name", &self.name).finish()
+    }
+}
+
+/// One scan result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanHit {
+    /// Set when it is one of ours.
+    pub dev_id: Option<u64>,
+    pub rssi: Option<i16>,
+    /// Name / what it is, for receivers that aren't ours.
+    pub label: String,
+}
+
+/// Radio access (BLE on desktop, the mock receiver in tests).
+#[async_trait]
+pub trait Radio: Send + Sync + 'static {
+    async fn connector(&self, rx: &ReceiverInfo) -> Result<Box<dyn Connector>, String>;
+    async fn scan(&self, known: &[(u64, Psk)], dur: Duration) -> Result<Vec<ScanHit>, String>;
+}
+
+/// Where receiver keys are kept (desktop: `settings.toml` `key_store`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyBackend {
+    /// Owner-only key file: no password prompts.
+    File,
+    /// The OS keychain / credential manager.
+    Keychain,
+}
+
+/// The key store as the settings show it.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct KeyStoreView {
+    /// `None`: not known / not applicable.
+    pub backend: Option<KeyBackend>,
+    /// Switching is possible (not a fixed `--keystore-file`, a writable store).
+    pub switchable: bool,
+    /// Where exactly (shown small).
+    pub detail: String,
+    /// A switch is in progress.
+    pub busy: bool,
+}
+
+/// The known receivers (the key store on desktop). The write methods
+/// default to "read-only".
+pub trait ReceiverSource: Send + Sync + 'static {
+    fn list(&self) -> Result<Vec<ReceiverInfo>, String>;
+    /// Record a new receiver (key and metadata).
+    fn add(&self, _rx: &ReceiverInfo, _board: &str) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    fn forget(&self, _dev_id: u64) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    fn rename(&self, _dev_id: u64, _name: &str) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    fn set_layout(&self, _dev_id: u64, _layout: Layout) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    /// `None`: automatic (detected).
+    fn set_target_os(&self, _dev_id: u64, _os: Option<TargetOs>) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    fn set_swap(&self, _dev_id: u64, _swap: SwapSetting) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    fn set_typing(&self, _dev_id: u64, _opts: TypeOptions) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    /// Board recorded for a receiver ("nicenano"), if known.
+    fn board(&self, _dev_id: u64) -> Option<String> {
+        None
+    }
+    fn key_store(&self) -> KeyStoreView {
+        KeyStoreView::default()
+    }
+    /// Move every key to `to`. Returns how many moved.
+    fn set_key_store(&self, _to: KeyBackend) -> Result<usize, String> {
+        Err(READ_ONLY.into())
+    }
+}
+
+const READ_ONLY: &str = "the receiver list is read-only here";
+/// Providers without an editable library (canned states, tests). The
+/// desktop's macros.toml provider implements both methods.
+const MACROS_READ_ONLY: &str = "macros can't be edited here";
+
+/// Macros configured per target.
+pub trait MacroProvider: Send + Sync + 'static {
+    fn for_target(&self, rx: &ReceiverInfo) -> Result<Vec<MacroEntry>, String>;
+    /// Every macro, for the editor.
+    fn library(&self) -> Result<MacroSet, String> {
+        Err(MACROS_READ_ONLY.into())
+    }
+    /// Replace every macro (the editor's Save).
+    fn save_library(&self, _set: &MacroSet) -> Result<(), String> {
+        Err(MACROS_READ_ONLY.into())
+    }
+}
+
+/// App preferences the user changes in the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prefs {
+    /// The grab toggle (`HotkeyConfig` syntax); `None` = the default.
+    pub hotkey: Option<String>,
+    pub sounds: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { hotkey: None, sounds: true }
+    }
+}
+
+/// Where preferences and the usage history live, and the OS login item
+/// (desktop: `settings.toml`, `usage.toml`, a login item). The defaults
+/// keep everything in memory.
+pub trait AppStore: Send + Sync + 'static {
+    fn load_prefs(&self) -> Prefs {
+        Prefs::default()
+    }
+    fn save_prefs(&self, _p: &Prefs) -> Result<(), String> {
+        Ok(())
+    }
+    fn load_usage(&self) -> usage::Usage {
+        usage::Usage::default()
+    }
+    fn save_usage(&self, _u: &usage::Usage) -> Result<(), String> {
+        Ok(())
+    }
+    /// Opens at login? `None`: not available here.
+    fn launch_at_login(&self) -> Option<bool> {
+        None
+    }
+    fn set_launch_at_login(&self, _on: bool) -> Result<(), String> {
+        Err("opening at login isn't available here".into())
+    }
+}
+
+/// [`AppStore`] that keeps nothing (tests, the terminal front-end).
+pub struct NoAppStore;
+impl AppStore for NoAppStore {}
+
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PermissionProblem {
+    /// macOS: System Settings → Privacy & Security → Input Monitoring.
+    InputMonitoring,
+    /// macOS: System Settings → Privacy & Security → Accessibility.
+    Accessibility,
+    /// Anything else (e.g. Linux `/dev/input` access), as text.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Other(String),
+}
+
+/// OS permission checks for input capture.
+pub trait Permissions: Send + Sync + 'static {
+    /// Check without prompting.
+    fn check(&self) -> Vec<PermissionProblem>;
+    /// Ask the OS to show its prompts (if it does that), then check.
+    fn request(&self) -> Vec<PermissionProblem> {
+        self.check()
+    }
+    /// macOS Secure Event Input is on (keys won't be seen).
+    fn secure_input_active(&self) -> bool {
+        false
+    }
+}
+
+/// Everything platform-specific the controller needs.
+pub struct Deps {
+    /// `None` = no input capture at all (view-only / smoke test).
+    pub backend: Option<Box<dyn CaptureBackend>>,
+    pub permissions: Arc<dyn Permissions>,
+    pub radio: Arc<dyn Radio>,
+    pub receivers: Arc<dyn ReceiverSource>,
+    pub macros: Arc<dyn MacroProvider>,
+    /// This computer's USB, for receivers plugged into it.
+    pub local: Arc<dyn LocalUsb>,
+    pub app: Arc<dyn AppStore>,
+}
+
+pub type LinkTweak = Arc<dyn Fn(&mut LinkConfig) + Send + Sync>;
+
+pub struct ControllerConfig {
+    pub router: RouterConfig,
+    /// Receiver to select at start (dev_id). Default: the only known one.
+    pub initial: Option<u64>,
+    /// Connect to the selected receiver at start.
+    pub autoconnect: bool,
+    /// Pause after each key press/release when typing text.
+    pub key_delay: Duration,
+    /// How long the yellow "auto-released" state lasts.
+    pub auto_release_banner: Duration,
+    /// Router tick / UI refresh interval.
+    pub tick: Duration,
+    pub platform: KeyPlatform,
+    /// Called after every new [`UiState`] (e.g. `egui::Context::request_repaint`).
+    pub repaint: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Adjust each link's config (tests: faster timeouts).
+    pub link_tweak: Option<LinkTweak>,
+    /// How often to look at this computer's USB.
+    pub local_poll: Duration,
+    /// Searching longer than this: "Receiver not found".
+    pub search_long_after: Duration,
+    /// Local jobs: wait for the bootloader / for the receiver to restart.
+    pub bootloader_timeout: Duration,
+    pub restart_timeout: Duration,
+    /// Running as an installed app (macOS: from HIDCast.app), not from a
+    /// terminal: the permission screen names the app only.
+    pub packaged: bool,
+    /// The hotkey came from the command line: changing it in settings
+    /// still works, for this run.
+    pub hotkey_from_args: bool,
+}
+
+impl Default for ControllerConfig {
+    fn default() -> Self {
+        Self {
+            router: RouterConfig::default(),
+            initial: None,
+            autoconnect: true,
+            key_delay: Duration::from_millis(10),
+            auto_release_banner: Duration::from_secs(5),
+            tick: Duration::from_millis(50),
+            platform: KeyPlatform::current(),
+            repaint: None,
+            link_tweak: None,
+            local_poll: Duration::from_millis(1500),
+            search_long_after: Duration::from_secs(10),
+            bootloader_timeout: Duration::from_secs(15),
+            restart_timeout: Duration::from_secs(20),
+            packaged: false,
+            hotkey_from_args: false,
+        }
+    }
+}
+
+// ----------------------------------------------------------------- outputs ---
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum Phase {
+    /// No receiver selected (none known, or several and none chosen).
+    #[default]
+    NoReceivers,
+    /// Looking for the receiver (not found yet, or reconnecting).
+    Searching,
+    /// First connection attempt in progress.
+    Connecting,
+    /// Connected; input stays on this computer.
+    Released,
+    /// Input goes to the target.
+    Captured,
+    /// Captured, and the next key is a command.
+    CommandLayer,
+    /// The grab ended on its own (link loss, emergency, …); shown until `until`.
+    AutoReleased { reason: String, until: Instant },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiverView {
+    pub dev_id: u64,
+    pub name: String,
+    pub layout: Layout,
+    /// RSSI from the last scan; `Some` = in range then.
+    pub rssi: Option<i16>,
+    pub in_range: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CaptureView {
+    /// Backend name ("macOS CGEventTap", …), empty if none.
+    pub backend: String,
+    /// Hooks installed; the hotkey works.
+    pub running: bool,
+    /// Missing permissions; capture is disabled until they're granted.
+    pub permissions: Vec<PermissionProblem>,
+    pub secure_input: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroView {
+    pub name: String,
+    pub slot: Option<u8>,
+    /// Ask first (configured `confirm`, or first use on this target).
+    pub needs_confirm: bool,
+    pub description: Vec<String>,
+    /// Why it can't run on this target (e.g. untypeable text), if anything.
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroProgress {
+    pub name: String,
+    pub done: usize,
+    pub total: usize,
+}
+
+/// One line for a log / the CLI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub warn: bool,
+    pub text: String,
+}
+
+/// Everything a front-end shows. Cheap enough to clone per frame.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct UiState {
+    pub phase: Phase,
+    pub target: Option<String>,
+    pub target_dev_id: Option<u64>,
+    /// Session active (input can flow).
+    pub link_up: bool,
+    pub connect_attempt: u32,
+    /// Why the link last went down.
+    pub link_detail: Option<String>,
+    /// Live signal strength (dBm) the receiver measures on our packets,
+    /// reported over the session. `None` while not connected, and while
+    /// connected until the first report (older receiver firmware never
+    /// sends one). Scan RSSI is only in [`ReceiverView::rssi`].
+    pub rssi: Option<i8>,
+    /// `rssi` came from the receiver during the current session.
+    pub rssi_live: bool,
+    /// Target lock LEDs ([`hidcast_proto::hid::led`] bits), once reported.
+    pub leds: Option<u8>,
+    pub usb: Option<DeviceStatus>,
+    /// The receiver's guess at the target PC's OS, from the current session
+    /// (`None` until reported, and after a disconnect).
+    pub target_os: Option<TargetOs>,
+    /// The selected receiver's "Target computer" setting (`None` = automatic).
+    pub os_override: Option<TargetOs>,
+    /// What the app acts on: the override, else `target_os`, else Unknown
+    /// (soft keys, command layer, macros, the swap).
+    pub effective_os: TargetOs,
+    /// The selected receiver's "Swap ⌘ and Ctrl" setting.
+    pub swap_setting: SwapSetting,
+    /// The swap applies to forwarded keyboard input right now.
+    pub swap_active: bool,
+    pub layout: Layout,
+    pub receivers: Vec<ReceiverView>,
+    /// HIDCast receivers in range that aren't ours.
+    pub others_in_range: Vec<String>,
+    pub scanning: bool,
+    pub capture: CaptureView,
+    pub macros: Vec<MacroView>,
+    pub macro_progress: Option<MacroProgress>,
+    /// A command-layer macro that needs a confirmation click.
+    pub confirm_request: Option<String>,
+    pub last_error: Option<String>,
+    pub platform: KeyPlatform,
+    /// "double-tap Right ⌥ Option".
+    pub hotkey_text: String,
+    /// "double-tap Right ⌥".
+    pub hotkey_short: String,
+    /// "hold both Shift keys 3 s".
+    pub emergency_text: String,
+    /// The grab toggle as keycaps (see [`copy::hotkey_caps`]).
+    pub hotkey_caps: copy::HotkeyCaps,
+    /// The link actor gave up (fatal rejection); a new selection restarts it.
+    pub link_stopped: bool,
+    /// When the current search for the receiver began (Connecting or
+    /// Searching), `None` otherwise.
+    pub searching_since: Option<Instant>,
+    /// Searching for longer than [`ControllerConfig::search_long_after`].
+    pub search_long: bool,
+    /// A HIDCast dongle plugged into THIS computer.
+    pub local_device: Option<LocalDevice>,
+    /// A setup / update in progress, or its result until dismissed.
+    pub local_job: Option<LocalJobView>,
+    /// Why Take control (and the hotkey) is off, when it is.
+    pub control_blocked: Option<String>,
+    pub key_store: KeyStoreView,
+    /// Settings the user changes in the window.
+    pub prefs: PrefsView,
+    /// The "Send keys" row: the user's most-used keys for this target's
+    /// OS, or its defaults. Re-ranked only when the receiver or the target
+    /// OS changes (so it never reflows under the pointer).
+    pub send_row: Vec<macros::SoftKeyEntry>,
+    /// Every macro (the editor), and why they couldn't be read.
+    pub macro_library: Vec<Macro>,
+    pub macro_library_error: Option<String>,
+    /// Bumped after each successful save of the macros.
+    pub macros_saved: u32,
+    /// The selected receiver's "Type text" options.
+    pub type_options: TypeOptions,
+    /// "Type text" in progress.
+    pub typing: Option<TypingProgress>,
+    /// See [`ControllerConfig::packaged`].
+    pub packaged: bool,
+    /// The controller has shut down.
+    pub stopped: bool,
+}
+
+/// The settings sheet's model.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct PrefsView {
+    /// The active hotkey (`HotkeyConfig` syntax).
+    pub hotkey: String,
+    pub sounds: bool,
+    /// `None`: not available on this system / build.
+    pub launch_at_login: Option<bool>,
+    /// Soft-key uses remembered (for "Reset").
+    pub usage_entries: usize,
+    /// Capturing a new hotkey in settings (the hotkey is off meanwhile).
+    pub recording_hotkey: bool,
+}
+
+impl UiState {
+    /// Signal bars 0–4 for the live link, `None` = nothing to show.
+    pub fn signal_bars(&self) -> Option<u8> {
+        self.rssi.map(rssi_bars)
+    }
+
+    /// Tooltip for the signal bars.
+    pub fn signal_tip(&self) -> String {
+        match self.rssi {
+            Some(r) => format!("Signal {} dBm", dbm_text(r)),
+            None if self.link_up => "Signal strength not reported yet".into(),
+            None => "Signal strength shown once connected".into(),
+        }
+    }
+}
+
+/// RSSI (dBm) → signal bars 0–4.
+pub fn rssi_bars(rssi: i8) -> u8 {
+    match rssi {
+        r if r >= -60 => 4,
+        r if r >= -70 => 3,
+        r if r >= -80 => 2,
+        r if r >= -90 => 1,
+        _ => 0,
+    }
+}
+
+/// "−58" with a real minus sign.
+fn dbm_text(rssi: i8) -> String {
+    if rssi < 0 { format!("\u{2212}{}", rssi.unsigned_abs()) } else { rssi.to_string() }
+}
+
+impl Default for KeyPlatform {
+    fn default() -> Self {
+        KeyPlatform::current()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiCommand {
+    /// Start a grab (same as the hotkey).
+    Capture,
+    /// End the grab.
+    Release,
+    SelectReceiver(u64),
+    /// Press and release this chord on the target.
+    SendSoftKey(Vec<HidKey>),
+    /// Run a macro by name. The UI confirms first when `needs_confirm`.
+    RunMacro(String),
+    CancelMacro,
+    /// Type this text on the target (the clipboard, a file, a snippet).
+    /// Characters the layout can't type are left out when
+    /// `skip_unsupported`, else nothing is typed.
+    TypeText { text: String, options: TypeOptions, skip_unsupported: bool },
+    /// A receiver's "Type text" options.
+    SetTypeOptions { dev_id: u64, options: TypeOptions },
+    /// A receiver's keyboard layout.
+    SetLayout { dev_id: u64, layout: Layout },
+    /// New grab toggle (`HotkeyConfig` syntax); refused if unsafe.
+    SetHotkey(String),
+    /// The settings sheet is recording a shortcut: the hotkey is off.
+    RecordingHotkey(bool),
+    SetSounds(bool),
+    SetLaunchAtLogin(bool),
+    /// Forget which soft keys were used.
+    ResetUsage,
+    /// Re-read every macro (the editor opens).
+    ReloadMacros,
+    /// Replace every macro.
+    SaveMacros(MacroSet),
+    /// Run a macro that isn't saved yet (the editor's Test run).
+    TestMacro(Macro),
+    Identify,
+    /// Reload the receiver list and scan.
+    Rescan,
+    /// Check capture permissions again; start capture once granted.
+    RecheckPermissions,
+    /// Ask the OS for capture permission (macOS: shows the system dialog).
+    RequestPermissions,
+    DismissConfirm,
+    ClearError,
+    /// Local receiver: provision a new key with this name and layout (a new
+    /// dongle, "Set up again on this computer", "Replace key").
+    SetUpLocal { name: String, layout: Layout },
+    /// Local receiver: firmware update, key kept.
+    UpdateLocal,
+    IdentifyLocal,
+    RenameLocal(String),
+    SetLocalLayout(Layout),
+    /// Remove the local receiver's key from this computer.
+    ForgetLocal,
+    /// Hide a finished job's result.
+    DismissLocalJob,
+    /// Move the keys to the other backend.
+    SetKeyStore(KeyBackend),
+    /// A receiver's "Target computer" (`None` = automatic).
+    SetTargetOs { dev_id: u64, os: Option<TargetOs> },
+    /// A receiver's "Swap ⌘ and Ctrl".
+    SetSwap { dev_id: u64, swap: SwapSetting },
+    Quit,
+}
+
+// ------------------------------------------------------------------ handle ---
+
+pub struct ControllerHandle {
+    tx: mpsc::UnboundedSender<UiCommand>,
+    state: watch::Receiver<UiState>,
+    notices: Mutex<Option<mpsc::UnboundedReceiver<Notice>>>,
+    done: Option<oneshot::Receiver<()>>,
+    pump: Option<JoinHandle<()>>,
+    rt: Option<tokio::runtime::Runtime>,
+    router: Arc<Router>,
+}
+
+impl ControllerHandle {
+    pub fn send(&self, c: UiCommand) {
+        let _ = self.tx.send(c);
+    }
+    pub fn state(&self) -> UiState {
+        self.state.borrow().clone()
+    }
+    pub fn subscribe(&self) -> watch::Receiver<UiState> {
+        self.state.clone()
+    }
+    /// The notice stream (once).
+    pub fn take_notices(&self) -> Option<mpsc::UnboundedReceiver<Notice>> {
+        self.notices.lock().unwrap().take()
+    }
+    pub fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.rt.as_ref().expect("runtime")
+    }
+    /// Release everything, disconnect, stop capture and the runtime. Blocks
+    /// for at most a few seconds. Idempotent.
+    pub fn shutdown(&mut self) {
+        self.router.force_release();
+        self.send(UiCommand::Quit);
+        if let (Some(done), Some(rt)) = (self.done.take(), self.rt.as_ref()) {
+            let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(4), done).await });
+        }
+        if let Some(p) = self.pump.take() {
+            let _ = p.join();
+        }
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_timeout(Duration::from_secs(1));
+        }
+    }
+}
+
+impl Drop for ControllerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+// ------------------------------------------------------------------- spawn ---
+
+/// What the pump thread tells the controller.
+#[derive(Debug)]
+enum Ctl {
+    Engaged,
+    Released(ReleaseReason),
+    CommandLayer(bool),
+    Command(Command),
+    GrabFailed(String),
+}
+
+enum PumpCmd {
+    StartCapture(std::sync::mpsc::Sender<Result<String, String>>),
+    Quit,
+}
+
+type SharedLink = Arc<Mutex<Option<LinkHandle>>>;
+
+pub struct Controller;
+
+impl Controller {
+    pub fn spawn(mut cfg: ControllerConfig, deps: Deps) -> std::io::Result<ControllerHandle> {
+        // The saved hotkey, unless the command line chose one.
+        let prefs = deps.app.load_prefs();
+        if !cfg.hotkey_from_args
+            && let Some(saved) = prefs.hotkey.as_deref()
+        {
+            match editing::parse_hotkey(saved) {
+                Ok(h) => cfg.router.hotkey = h,
+                Err(e) => log::warn!("saved hotkey {saved:?} not used: {e}"),
+            }
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("hidcast-ctl").enable_all().build()?;
+        let (router, outputs) = Router::new(cfg.router.clone());
+        // Until a link is up, a grab auto-releases after the link-down timeout.
+        router.set_link_up(false);
+        let link: SharedLink = Arc::new(Mutex::new(None));
+        let swap = Arc::new(AtomicBool::new(false));
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let (pump_tx, pump_rx) = crossbeam_channel::unbounded();
+        let backend_name = deps.backend.as_ref().map(|b| b.name().to_string()).unwrap_or_default();
+        let has_backend = deps.backend.is_some();
+        let pump = {
+            let router = router.clone();
+            let link = link.clone();
+            let swap = swap.clone();
+            let tick = cfg.tick;
+            let backend = deps.backend;
+            std::thread::Builder::new()
+                .name("hidcast-pump".into())
+                .spawn(move || pump_loop(router, outputs, backend, link, swap, ctl_tx, pump_rx, tick))?
+        };
+        let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+        let (notice_tx, notice_rx) = mpsc::unbounded_channel();
+        let (job_tx, job_rx) = mpsc::unbounded_channel();
+        let (link_tx, link_rx) = mpsc::unbounded_channel();
+        let init = UiState {
+            platform: cfg.platform,
+            hotkey_text: banner::hotkey_text(&cfg.router.hotkey, cfg.platform),
+            hotkey_short: banner::hotkey_short(&cfg.router.hotkey, cfg.platform),
+            hotkey_caps: copy::hotkey_caps(&cfg.router.hotkey, cfg.platform),
+            emergency_text: capture_ext::emergency_help(),
+            capture: CaptureView { backend: backend_name, ..Default::default() },
+            packaged: cfg.packaged,
+            ..Default::default()
+        };
+        let (state_tx, state_rx) = watch::channel(init.clone());
+        let (done_tx, done_rx) = oneshot::channel();
+        let core = Core {
+            hotkey: cfg.router.hotkey.clone(),
+            cfg,
+            permissions: deps.permissions,
+            radio: deps.radio,
+            receivers_src: deps.receivers,
+            macro_src: deps.macros,
+            router: router.clone(),
+            link,
+            swap,
+            link_gen: 0,
+            link_tx,
+            job_tx,
+            notice_tx,
+            pump_tx,
+            has_backend,
+            receivers: Vec::new(),
+            selected: None,
+            scan: HashMap::new(),
+            macros: Vec::new(),
+            used: HashSet::new(),
+            job: None,
+            user_release: false,
+            auto_released: None,
+            ever_active: false,
+            local: deps.local,
+            detected: Vec::new(),
+            detecting: false,
+            bundled: HashMap::new(),
+            local_task: None,
+            release_reason: None,
+            app: deps.app,
+            prefs,
+            usage: usage::Usage::default(),
+            ranked_for: None,
+            recording_hotkey: false,
+            s: init,
+            state_tx,
+        };
+        rt.spawn(async move {
+            core.run(ui_rx, ctl_rx, link_rx, job_rx).await;
+            let _ = done_tx.send(());
+        });
+        Ok(ControllerHandle {
+            tx: ui_tx,
+            state: state_rx,
+            notices: Mutex::new(Some(notice_rx)),
+            done: Some(done_rx),
+            pump: Some(pump),
+            rt: Some(rt),
+            router,
+        })
+    }
+}
+
+// -------------------------------------------------------------------- pump ---
+
+/// The keyboard snapshot as forwarded to the link: Ctrl↔GUI swapped when
+/// the Cmd↔Ctrl swap is on. Only grabbed input goes through here; soft keys,
+/// macros, the command layer and the hotkey never do.
+pub(crate) fn forwarded(r: KeyboardReport, swap: bool) -> KeyboardReport {
+    if swap { r.swap_ctrl_gui() } else { r }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pump_loop(
+    router: Arc<Router>,
+    outputs: crossbeam_channel::Receiver<Output>,
+    mut backend: Option<Box<dyn CaptureBackend>>,
+    link: SharedLink,
+    swap: Arc<AtomicBool>,
+    ctl: mpsc::UnboundedSender<Ctl>,
+    cmds: crossbeam_channel::Receiver<PumpCmd>,
+    tick: Duration,
+) {
+    let mut started = false;
+    let handle = |o: Output, backend: &mut Option<Box<dyn CaptureBackend>>| {
+        let fwd = |f: &dyn Fn(&LinkHandle)| {
+            if let Some(l) = link.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                f(l)
+            }
+        };
+        match o {
+            // The flag is read under the link lock: the controller flips it
+            // under the same lock, after clearing the target (see
+            // `Core::sync_swap`), so no report straddles the change.
+            Output::Keyboard(r) => fwd(&|l| l.set_keyboard(forwarded(r, swap.load(Ordering::SeqCst)))),
+            Output::MouseDirty => fwd(&|l| l.mouse_dirty()),
+            Output::Consumer(u) => fwd(&|l| l.set_consumer(u)),
+            Output::System(u) => fwd(&|l| l.set_system(u)),
+            Output::ReleaseAll => fwd(&|l| l.release_all()),
+            Output::Engaged => {
+                if let Some(b) = backend.as_mut()
+                    && let Err(e) = b.set_grab(true)
+                {
+                    let _ = ctl.send(Ctl::GrabFailed(e.to_string()));
+                    router.force_release();
+                }
+                let _ = ctl.send(Ctl::Engaged);
+            }
+            Output::Released(r) => {
+                if let Some(b) = backend.as_mut() {
+                    let _ = b.set_grab(false);
+                }
+                let _ = ctl.send(Ctl::Released(r));
+            }
+            Output::Command(c) => {
+                let _ = ctl.send(Ctl::Command(c));
+            }
+            Output::CommandLayer(on) => {
+                let _ = ctl.send(Ctl::CommandLayer(on));
+            }
+        }
+    };
+    let mut last_tick = Instant::now();
+    loop {
+        crossbeam_channel::select! {
+            recv(outputs) -> o => match o {
+                Ok(o) => handle(o, &mut backend),
+                Err(_) => break,
+            },
+            recv(cmds) -> c => match c {
+                Ok(PumpCmd::StartCapture(reply)) => {
+                    let r = match backend.as_mut() {
+                        None => Err("no capture backend".to_string()),
+                        Some(b) if started => Ok(b.name().to_string()),
+                        Some(b) => match b.start(router.clone() as Arc<dyn EventSink>) {
+                            Ok(()) => {
+                                started = true;
+                                Ok(b.name().to_string())
+                            }
+                            Err(e) => Err(format!("capture backend {} failed to start: {e}", b.name())),
+                        },
+                    };
+                    let _ = reply.send(r);
+                }
+                Ok(PumpCmd::Quit) | Err(_) => break,
+            },
+            default(tick) => {}
+        }
+        if last_tick.elapsed() >= tick {
+            router.tick(Instant::now());
+            last_tick = Instant::now();
+        }
+    }
+    // Shutdown: release, flush what that produced, unhook.
+    router.force_release();
+    while let Ok(o) = outputs.try_recv() {
+        handle(o, &mut backend);
+    }
+    if let Some(mut b) = backend {
+        let _ = b.set_grab(false);
+        if started {
+            b.stop();
+        }
+    }
+    if let Some(l) = link.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        l.release_all();
+    }
+}
+
+// -------------------------------------------------------------- controller ---
+
+enum Job {
+    Connector(u64, Result<Box<dyn Connector>, String>),
+    ScanDone(Result<Vec<ScanHit>, String>),
+    Progress(u64, usize, usize),
+    /// Characters typed so far.
+    TypeProgress(u64, usize),
+    Done(u64, String, Result<(), String>),
+    Notice(Notice),
+    Error(String),
+    Detected(Vec<Detected>),
+    LocalStep(u64, local::JobStep),
+    LocalDone(u64, Result<String, String>),
+    KeyStoreSwitched(Result<usize, String>),
+}
+
+struct RunningJob {
+    id: u64,
+    name: String,
+    cancel: CancellationToken,
+    /// Started while input was captured (command layer). A normal release
+    /// then cancels it; a job started from the panel while released keeps
+    /// running across a user release. Any automatic release cancels both.
+    while_captured: bool,
+}
+
+/// Lets `Box<dyn Connector>` drive the generic link actor.
+pub(crate) struct DynConnector(Box<dyn Connector>);
+#[async_trait]
+impl Connector for DynConnector {
+    async fn connect(&mut self) -> hidcast_link::Result<Connection> {
+        self.0.connect().await
+    }
+    fn session_failed(&mut self) {
+        self.0.session_failed()
+    }
+}
+
+struct Core {
+    cfg: ControllerConfig,
+    hotkey: HotkeyConfig,
+    permissions: Arc<dyn Permissions>,
+    radio: Arc<dyn Radio>,
+    receivers_src: Arc<dyn ReceiverSource>,
+    macro_src: Arc<dyn MacroProvider>,
+    router: Arc<Router>,
+    link: SharedLink,
+    /// The Cmd↔Ctrl swap as the pump applies it.
+    swap: Arc<AtomicBool>,
+    link_gen: u64,
+    link_tx: mpsc::UnboundedSender<(u64, LinkEvent)>,
+    job_tx: mpsc::UnboundedSender<Job>,
+    notice_tx: mpsc::UnboundedSender<Notice>,
+    pump_tx: crossbeam_channel::Sender<PumpCmd>,
+    has_backend: bool,
+    receivers: Vec<ReceiverInfo>,
+    selected: Option<u64>,
+    /// dev_id → RSSI from the last scan.
+    scan: HashMap<u64, Option<i16>>,
+    macros: Vec<MacroEntry>,
+    /// (dev_id, macro) pairs already run (for the first-use confirmation).
+    used: HashSet<(u64, String)>,
+    job: Option<RunningJob>,
+    /// The next `Released` was asked for by the user (Release button).
+    user_release: bool,
+    auto_released: Option<(String, Instant)>,
+    ever_active: bool,
+    local: Arc<dyn LocalUsb>,
+    detected: Vec<Detected>,
+    detecting: bool,
+    /// Bundled firmware per board (looked up once).
+    bundled: HashMap<String, Option<local::BundledInfo>>,
+    /// The running local job: (id, dev_id it is about, its task).
+    local_task: Option<(u64, Option<u64>, tokio::task::JoinHandle<()>)>,
+    /// The reason for the next `Released`, when the controller forced it.
+    release_reason: Option<String>,
+    app: Arc<dyn AppStore>,
+    prefs: Prefs,
+    usage: usage::Usage,
+    /// What the "Send keys" row was ranked for: (receiver, soft-key set).
+    ranked_for: Option<(Option<u64>, &'static str)>,
+    /// Settings is recording a new hotkey: engaging is off.
+    recording_hotkey: bool,
+    s: UiState,
+    state_tx: watch::Sender<UiState>,
+}
+
+impl Core {
+    async fn run(
+        mut self,
+        mut ui: mpsc::UnboundedReceiver<UiCommand>,
+        mut ctl: mpsc::UnboundedReceiver<Ctl>,
+        mut link_rx: mpsc::UnboundedReceiver<(u64, LinkEvent)>,
+        mut jobs: mpsc::UnboundedReceiver<Job>,
+    ) {
+        self.startup();
+        self.publish();
+        let mut tick = tokio::time::interval(self.cfg.tick);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut poll = tokio::time::interval(self.cfg.local_poll);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                c = ui.recv() => match c {
+                    Some(UiCommand::Quit) | None => break,
+                    Some(c) => self.ui(c),
+                },
+                Some(e) = ctl.recv() => self.ctl(e),
+                Some((g, e)) = link_rx.recv() => if g == self.link_gen { self.link_event(e) },
+                Some(j) = jobs.recv() => self.job(j),
+                _ = poll.tick() => {
+                    self.poll_local();
+                    // Notice a permission grant without the user pressing anything.
+                    if !self.s.capture.permissions.is_empty() {
+                        let now = self.permissions.check();
+                        if now.is_empty() {
+                            self.s.capture.permissions = now;
+                            self.try_start_capture();
+                        }
+                    }
+                }
+                _ = tick.tick() => {}
+            }
+            self.publish();
+        }
+        self.quit().await;
+    }
+
+    fn notice(&self, text: impl Into<String>) {
+        let text = text.into();
+        log::info!("{text}");
+        let _ = self.notice_tx.send(Notice { warn: false, text });
+    }
+    fn warn(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        log::warn!("{text}");
+        let _ = self.notice_tx.send(Notice { warn: true, text: text.clone() });
+        self.s.last_error = Some(text);
+    }
+
+    fn selected_rx(&self) -> Option<&ReceiverInfo> {
+        self.selected.and_then(|id| self.receivers.iter().find(|r| r.dev_id == id))
+    }
+
+    fn current_link(&self) -> Option<LinkHandle> {
+        self.link.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn startup(&mut self) {
+        self.usage = self.app.load_usage();
+        self.s.prefs = PrefsView {
+            hotkey: self.hotkey.to_string(),
+            sounds: self.prefs.sounds,
+            launch_at_login: self.app.launch_at_login(),
+            usage_entries: self.usage.entries.len(),
+            recording_hotkey: false,
+        };
+        self.reload_library();
+        self.reload_receivers();
+        self.selected = match self.cfg.initial {
+            Some(id) => Some(id),
+            None if self.receivers.len() == 1 => Some(self.receivers[0].dev_id),
+            None => None,
+        };
+        if self.has_backend {
+            let p = self.permissions.check();
+            let p = if p.is_empty() { p } else { self.permissions.request() };
+            self.s.capture.permissions = p;
+            self.try_start_capture();
+        }
+        if self.cfg.autoconnect {
+            if let Some(id) = self.selected {
+                self.connect(id);
+            } else if self.receivers.len() > 1 {
+                self.start_scan();
+            }
+        }
+    }
+
+    fn reload_receivers(&mut self) {
+        match self.receivers_src.list() {
+            Ok(r) => self.receivers = r,
+            Err(e) => self.warn(format!("can't read the receiver list: {e}")),
+        }
+        self.s.key_store = KeyStoreView { busy: self.s.key_store.busy, ..self.receivers_src.key_store() };
+    }
+
+    fn try_start_capture(&mut self) {
+        if !self.s.capture.permissions.is_empty() || self.s.capture.running {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.pump_tx.send(PumpCmd::StartCapture(tx)).is_err() {
+            return;
+        }
+        match tokio::task::block_in_place(|| rx.recv_timeout(Duration::from_secs(5))) {
+            Ok(Ok(name)) => {
+                self.s.capture.running = true;
+                self.s.capture.error = None;
+                self.notice(format!("capture: {name}"));
+            }
+            Ok(Err(e)) => {
+                self.s.capture.error = Some(e.clone());
+                self.warn(e);
+            }
+            Err(_) => self.warn("capture backend did not start in time"),
+        }
+        self.s.capture.secure_input = self.permissions.secure_input_active();
+        if self.s.capture.secure_input {
+            self.notice("warning: Secure Event Input is on (a password field or terminal setting); keys won't be captured");
+        }
+    }
+
+    fn disconnect_current(&mut self) {
+        if self.router.is_grabbed() {
+            self.user_release = true;
+            self.router.force_release();
+        }
+        if let Some(j) = self.job.take() {
+            j.cancel.cancel();
+        }
+        self.link_gen += 1;
+        self.router.set_link_up(false);
+        let old = self.link.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(l) = old {
+            l.release_all();
+            tokio::spawn(async move { l.shutdown().await });
+        }
+        self.s.link_up = false;
+        self.s.leds = None;
+        self.s.usb = None;
+        self.clear_rssi();
+        self.s.connect_attempt = 0;
+        self.s.link_detail = None;
+        self.s.link_stopped = false;
+        self.ever_active = false;
+    }
+
+    /// Forget what the last session reported (signal, target OS).
+    fn clear_rssi(&mut self) {
+        self.s.rssi = None;
+        self.s.rssi_live = false;
+        self.s.target_os = None;
+    }
+
+    fn connect(&mut self, dev_id: u64) {
+        self.disconnect_current();
+        self.selected = Some(dev_id);
+        let Some(rx) = self.selected_rx().cloned() else {
+            self.warn(format!("unknown receiver {dev_id:016x}"));
+            return;
+        };
+        self.macros = match self.macro_src.for_target(&rx) {
+            Ok(m) => m,
+            Err(e) => {
+                self.warn(format!("macros: {e}"));
+                Vec::new()
+            }
+        };
+        let g = self.link_gen;
+        let radio = self.radio.clone();
+        let jobs = self.job_tx.clone();
+        tokio::spawn(async move {
+            let r = radio.connector(&rx).await;
+            let _ = jobs.send(Job::Connector(g, r));
+        });
+    }
+
+    fn start_link(&mut self, connector: Box<dyn Connector>) {
+        let Some(rx) = self.selected_rx().cloned() else { return };
+        let mut lc = LinkConfig::new(rx.dev_id, rx.psk);
+        lc.key_delay = self.cfg.key_delay;
+        if let Some(t) = &self.cfg.link_tweak {
+            t(&mut lc);
+        }
+        let mouse: Arc<dyn MouseSource> = Arc::new(self.router.mouse());
+        let (handle, mut events) = Link::spawn(DynConnector(connector), lc, Some(mouse));
+        *self.link.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        let g = self.link_gen;
+        let tx = self.link_tx.clone();
+        tokio::spawn(async move {
+            while let Some(e) = events.recv().await {
+                if tx.send((g, e)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn start_scan(&mut self) {
+        if self.s.scanning {
+            return;
+        }
+        self.s.scanning = true;
+        let known: Vec<_> = self.receivers.iter().map(|r| (r.dev_id, r.psk)).collect();
+        let radio = self.radio.clone();
+        let jobs = self.job_tx.clone();
+        tokio::spawn(async move {
+            let r = radio.scan(&known, Duration::from_secs(4)).await;
+            let _ = jobs.send(Job::ScanDone(r));
+        });
+    }
+
+    // ------------------------------------------------------------ events ---
+
+    fn link_event(&mut self, e: LinkEvent) {
+        let name = self.s.target.clone().unwrap_or_default();
+        match e {
+            LinkEvent::Connecting { attempt } => {
+                self.s.connect_attempt = attempt;
+                if attempt == 1 {
+                    self.notice(format!("[link] connecting to {name:?}..."));
+                } else {
+                    log::info!("[link] connect attempt {attempt}");
+                }
+            }
+            LinkEvent::Active => {
+                self.router.set_link_up(true);
+                self.s.link_up = true;
+                self.s.link_detail = None;
+                self.ever_active = true;
+                self.notice(format!("[link] connected to {name:?}"));
+            }
+            LinkEvent::Disconnected(why) => {
+                self.router.set_link_up(false);
+                let was_up = self.s.link_up;
+                self.s.link_up = false;
+                self.clear_rssi();
+                self.s.link_detail = Some(why.to_string());
+                if was_up || why.is_fatal() {
+                    self.notice(format!("[link] disconnected: {why}"));
+                } else {
+                    log::info!("[link] {why}");
+                }
+                if why.is_fatal() && why != DisconnectReason::Shutdown {
+                    self.warn(format!("{name}: {why}"));
+                }
+            }
+            LinkEvent::Leds(v) => {
+                if self.s.leds != Some(v) {
+                    self.notice(format!("[target] {}", leds_text(v)));
+                }
+                self.s.leds = Some(v);
+            }
+            LinkEvent::Status(st) => {
+                if self.s.usb != Some(st) {
+                    log::info!("[target] {st:?}");
+                }
+                self.s.usb = Some(st);
+            }
+            LinkEvent::LinkQuality(rssi) => {
+                // Only meaningful for the session it was measured on.
+                if self.s.link_up {
+                    self.s.rssi = Some(rssi);
+                    self.s.rssi_live = true;
+                }
+            }
+            LinkEvent::SyncAck(_) => {}
+            LinkEvent::TargetOs(os) => {
+                if self.s.target_os != Some(os) {
+                    log::info!("[target] OS: {os:?}");
+                }
+                self.s.target_os = Some(os);
+            }
+            LinkEvent::Error(e) => self.notice(format!("[link] error: {e}")),
+            LinkEvent::Stopped => {
+                self.router.set_link_up(false);
+                self.s.link_up = false;
+                self.clear_rssi();
+                self.s.link_stopped = true;
+                if self.s.link_detail.is_none() {
+                    self.s.link_detail = Some("link stopped".into());
+                }
+            }
+        }
+    }
+
+    fn ctl(&mut self, e: Ctl) {
+        let name = self.s.target.clone().unwrap_or_default();
+        match e {
+            Ctl::Engaged => {
+                self.auto_released = None;
+                self.notice(format!("== GRABBED: input goes to {name:?} =="));
+                if !self.s.link_up {
+                    self.notice("   (link is down: input is dropped; releasing in 2 s unless it reconnects)");
+                }
+            }
+            Ctl::Released(r) => {
+                let (why, auto) = capture_ext::release_reason(r);
+                let forced_why = self.release_reason.take().filter(|_| r == ReleaseReason::Forced);
+                let (why, auto) = if let Some(w) = forced_why {
+                    self.user_release = false;
+                    (w, true)
+                } else if std::mem::take(&mut self.user_release) && !auto_by_nature(r) {
+                    ("released from the app".to_string(), false)
+                } else {
+                    (why, auto)
+                };
+                if auto {
+                    self.auto_released = Some((why.clone(), Instant::now() + self.cfg.auto_release_banner));
+                }
+                self.notice(format!("== RELEASED ({why}): input stays on this computer =="));
+                if let Some(j) = &self.job
+                    && (auto || j.while_captured)
+                {
+                    self.notice(format!("[macro] {}: cancelled by the release", j.name));
+                    self.cancel_job();
+                }
+            }
+            Ctl::CommandLayer(true) => {
+                let os = self.s.effective_os;
+                let (del, lock) = (hidcast_macros::del_key(os), hidcast_macros::lock_key(os));
+                self.notice(format!(
+                    "[cmd] command layer: Esc/hotkey release, Del = {}, L = {} ({}), 1-9 macros",
+                    del.label,
+                    lock.label,
+                    hidcast_macros::chord_name(&lock.keys)
+                ))
+            }
+            Ctl::CommandLayer(false) => {}
+            // In the target's terms; never swapped.
+            Ctl::Command(Command::SendChord(keys)) => {
+                let keys = target::command_chord(self.s.effective_os, keys);
+                self.record_use(&keys);
+                self.send_chord(keys)
+            }
+            Ctl::Command(Command::RunMacro(n)) => {
+                let found = self.visible_macros().find(|m| m.slot == Some(n)).cloned();
+                match found {
+                    None => self.notice(format!("[cmd] macro {n}: none configured for this target")),
+                    Some(m) => {
+                        let name = m.name.clone();
+                        if self.needs_confirm(&m) {
+                            self.notice(format!("[cmd] macro {n} ({name}) needs confirmation in the HIDCast window"));
+                            self.s.confirm_request = Some(name);
+                        } else {
+                            self.run_macro(&name);
+                        }
+                    }
+                }
+            }
+            Ctl::Command(Command::Cancel) => {
+                if let Some(j) = &self.job {
+                    self.notice(format!("[cmd] cancelling {}", j.name));
+                    self.cancel_job();
+                }
+            }
+            Ctl::GrabFailed(e) => self.warn(format!("grab failed: {e}")),
+        }
+    }
+
+    fn job(&mut self, j: Job) {
+        match j {
+            Job::Connector(g, r) if g == self.link_gen => match r {
+                Ok(c) => self.start_link(c),
+                Err(e) => {
+                    self.s.link_detail = Some(e.clone());
+                    self.warn(e);
+                }
+            },
+            Job::Connector(..) => {}
+            Job::ScanDone(r) => {
+                self.s.scanning = false;
+                match r {
+                    Ok(hits) => {
+                        self.scan.clear();
+                        self.s.others_in_range.clear();
+                        for h in hits {
+                            match h.dev_id {
+                                Some(id) => {
+                                    self.scan.insert(id, h.rssi);
+                                }
+                                None => self.s.others_in_range.push(h.label),
+                            }
+                        }
+                        self.notice(format!("[scan] {} of your receivers in range", self.scan.len()));
+                    }
+                    Err(e) => self.warn(format!("scan failed: {e}")),
+                }
+            }
+            Job::Progress(id, done, total) => {
+                if let (Some(j), Some(p)) = (&self.job, self.s.macro_progress.as_mut())
+                    && j.id == id
+                {
+                    p.done = done;
+                    p.total = total;
+                }
+            }
+            Job::TypeProgress(id, done) => {
+                if let (Some(j), Some(p)) = (&self.job, self.s.typing.as_mut())
+                    && j.id == id
+                {
+                    p.done = done;
+                }
+            }
+            Job::Done(id, name, r) => {
+                if self.job.as_ref().is_some_and(|j| j.id == id) {
+                    self.job = None;
+                    self.s.macro_progress = None;
+                    self.s.typing = None;
+                }
+                match r {
+                    Ok(()) => self.notice(format!("[macro] {name}: done")),
+                    Err(e) if e == macros::CANCELLED => self.notice(format!("[macro] {name}: cancelled")),
+                    Err(e) => self.warn(format!("{name} failed: {e}")),
+                }
+            }
+            Job::Notice(n) => {
+                let _ = self.notice_tx.send(n);
+            }
+            Job::Error(e) => self.warn(e),
+            Job::Detected(d) => {
+                self.detecting = false;
+                // Ignore polls that finished after a job started.
+                if self.local_task.is_none() {
+                    if d != self.detected {
+                        log::info!("[usb] {d:?}");
+                    }
+                    self.detected = d;
+                }
+            }
+            Job::LocalStep(id, st) => {
+                if self.local_task.as_ref().is_some_and(|t| t.0 == id)
+                    && let Some(j) = self.s.local_job.as_mut()
+                {
+                    match st {
+                        local::JobStep::Step(t) => {
+                            log::info!("[receiver] {t}");
+                            j.step = t;
+                            j.percent = None;
+                        }
+                        local::JobStep::Fraction(f) => j.percent = Some((f.clamp(0., 1.) * 100.).round() as u8),
+                    }
+                }
+            }
+            Job::LocalDone(id, r) => {
+                if self.local_task.as_ref().is_some_and(|t| t.0 == id) {
+                    self.local_task = None;
+                    match &r {
+                        Ok(m) => self.notice(format!("[receiver] {m}")),
+                        Err(e) => log::warn!("[receiver] {e}"),
+                    }
+                    if let Some(j) = self.s.local_job.as_mut() {
+                        j.percent = None;
+                        j.outcome = Some(r);
+                    }
+                    // New key, new firmware: re-read, and reconnect the target.
+                    self.reload_receivers();
+                    self.detected.clear();
+                    self.poll_local();
+                    if let Some(id) = self.selected {
+                        if self.receivers.iter().any(|r| r.dev_id == id) {
+                            self.connect(id);
+                        } else {
+                            self.disconnect_current();
+                            self.selected = None;
+                        }
+                    } else if self.receivers.len() == 1 {
+                        self.connect(self.receivers[0].dev_id);
+                    }
+                }
+            }
+            Job::KeyStoreSwitched(r) => {
+                self.s.key_store.busy = false;
+                match r {
+                    Ok(n) => self.notice(format!("moved {n} key(s)")),
+                    Err(e) => self.warn(format!("Keys not moved: {e}")),
+                }
+                self.reload_receivers();
+            }
+        }
+    }
+
+    fn ui(&mut self, c: UiCommand) {
+        match c {
+            UiCommand::Capture => {
+                if let Some(why) = self.s.control_blocked.clone() {
+                    self.warn(why);
+                } else if !self.s.capture.running {
+                    self.warn("input capture isn't running (see permissions)");
+                } else if self.selected.is_none() {
+                    self.warn("choose a receiver first");
+                } else if !capture_ext::engage(&self.router, &self.hotkey) {
+                    self.warn("could not start capture");
+                }
+            }
+            UiCommand::Release => {
+                if self.router.mode() != Mode::Released {
+                    self.user_release = true;
+                    self.router.force_release();
+                }
+            }
+            UiCommand::SelectReceiver(id) => {
+                if self.selected != Some(id) || self.current_link().is_none() {
+                    self.connect(id);
+                }
+            }
+            UiCommand::SendSoftKey(keys) => {
+                self.record_use(&keys);
+                self.send_chord(keys)
+            }
+            UiCommand::RunMacro(name) => {
+                if self.s.confirm_request.as_deref() == Some(name.as_str()) {
+                    self.s.confirm_request = None;
+                }
+                self.run_macro(&name)
+            }
+            UiCommand::CancelMacro => self.cancel_job(),
+            UiCommand::TypeText { text, options, skip_unsupported } => self.type_text(text, options, skip_unsupported),
+            UiCommand::SetTypeOptions { dev_id, options } => match self.receivers_src.set_typing(dev_id, options) {
+                Ok(()) => self.reload_receivers(),
+                Err(e) => self.warn(format!("Could not save the typing options: {e}")),
+            },
+            UiCommand::SetLayout { dev_id, layout } => match self.receivers_src.set_layout(dev_id, layout) {
+                Ok(()) => self.reload_receivers(),
+                Err(e) => self.warn(format!("Could not set the layout: {e}")),
+            },
+            UiCommand::SetHotkey(text) => self.set_hotkey(&text),
+            UiCommand::RecordingHotkey(on) => {
+                self.recording_hotkey = on;
+                self.s.prefs.recording_hotkey = on;
+            }
+            UiCommand::SetSounds(on) => {
+                self.prefs.sounds = on;
+                self.s.prefs.sounds = on;
+                self.save_prefs();
+            }
+            UiCommand::SetLaunchAtLogin(on) => {
+                if let Err(e) = self.app.set_launch_at_login(on) {
+                    self.warn(format!("Could not change “Open at login”: {e}"));
+                }
+                self.s.prefs.launch_at_login = self.app.launch_at_login();
+            }
+            UiCommand::ResetUsage => {
+                self.usage = usage::Usage::default();
+                if let Err(e) = self.app.save_usage(&self.usage) {
+                    self.warn(format!("Could not reset the key history: {e}"));
+                }
+                self.s.prefs.usage_entries = 0;
+                self.ranked_for = None;
+            }
+            UiCommand::ReloadMacros => self.reload_library(),
+            UiCommand::SaveMacros(set) => match self.macro_src.save_library(&set) {
+                Ok(()) => {
+                    self.notice(format!("[macro] saved {} macro(s)", set.macros.len()));
+                    self.s.macros_saved = self.s.macros_saved.wrapping_add(1);
+                    self.reload_library();
+                    self.reload_target_macros();
+                }
+                Err(e) => self.warn(format!("Macros not saved: {e}")),
+            },
+            UiCommand::TestMacro(m) => {
+                let e = MacroEntry::new(m);
+                self.run_entry(e);
+            }
+            UiCommand::Identify => match self.current_link() {
+                Some(l) if l.is_active() => {
+                    l.identify();
+                    self.notice("Identify sent: the receiver's LED should blink.");
+                }
+                _ => self.warn("not connected"),
+            },
+            UiCommand::Rescan => {
+                self.reload_receivers();
+                self.start_scan();
+            }
+            UiCommand::RecheckPermissions => {
+                self.s.capture.permissions = self.permissions.check();
+                self.try_start_capture();
+            }
+            UiCommand::RequestPermissions => {
+                self.s.capture.permissions = self.permissions.request();
+                self.try_start_capture();
+            }
+            UiCommand::DismissConfirm => self.s.confirm_request = None,
+            UiCommand::ClearError => self.s.last_error = None,
+            UiCommand::SetUpLocal { name, layout } => self.start_local_job(LocalJobKind::SetUp, name, layout),
+            UiCommand::UpdateLocal => self.start_local_job(LocalJobKind::Update, String::new(), Layout::default()),
+            UiCommand::IdentifyLocal => {
+                if let Some(d) = self.s.local_device.as_ref().filter(|d| d.is_running()) {
+                    let (usb, serial, jobs) = (self.local.clone(), d.serial.clone(), self.job_tx.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let j = match usb.identify(serial.as_deref()) {
+                            Ok(()) => Job::Notice(Notice { warn: false, text: "Identify sent: the receiver's light should blink.".into() }),
+                            Err(e) => Job::Error(format!("Identify failed: {e}")),
+                        };
+                        let _ = jobs.send(j);
+                    });
+                }
+            }
+            UiCommand::RenameLocal(name) => {
+                if let Some(id) = self.local_known_id() {
+                    let name = name.trim().to_string();
+                    let r = if name.is_empty() {
+                        Err("the name must not be empty".to_string())
+                    } else if self.receivers.iter().any(|r| r.name == name && r.dev_id != id) {
+                        Err(format!("a receiver called {name:?} already exists"))
+                    } else {
+                        self.receivers_src.rename(id, &name)
+                    };
+                    match r {
+                        Ok(()) => self.reload_receivers(),
+                        Err(e) => self.warn(format!("Rename failed: {e}")),
+                    }
+                }
+            }
+            UiCommand::SetLocalLayout(l) => {
+                if let Some(id) = self.local_known_id() {
+                    match self.receivers_src.set_layout(id, l) {
+                        Ok(()) => self.reload_receivers(),
+                        Err(e) => self.warn(format!("Could not set the layout: {e}")),
+                    }
+                }
+            }
+            UiCommand::ForgetLocal => {
+                if let Some(id) = self.local_known_id() {
+                    match self.receivers_src.forget(id) {
+                        Ok(()) => {
+                            if self.selected == Some(id) {
+                                self.disconnect_current();
+                                self.selected = None;
+                            }
+                            self.reload_receivers();
+                        }
+                        Err(e) => self.warn(format!("Forget failed: {e}")),
+                    }
+                }
+            }
+            UiCommand::DismissLocalJob => {
+                if self.s.local_job.as_ref().is_some_and(|j| !j.running()) {
+                    self.s.local_job = None;
+                }
+            }
+            UiCommand::SetKeyStore(to) => {
+                if self.s.key_store.busy || self.s.key_store.backend == Some(to) {
+                    return;
+                }
+                if !self.s.key_store.switchable {
+                    self.warn("Where keys are kept can't be changed in this mode.");
+                    return;
+                }
+                self.s.key_store.busy = true;
+                let (src, jobs) = (self.receivers_src.clone(), self.job_tx.clone());
+                tokio::task::spawn_blocking(move || {
+                    let _ = jobs.send(Job::KeyStoreSwitched(src.set_key_store(to)));
+                });
+            }
+            UiCommand::SetTargetOs { dev_id, os } => match self.receivers_src.set_target_os(dev_id, os) {
+                Ok(()) => self.reload_receivers(),
+                Err(e) => self.warn(format!("Could not set the target computer: {e}")),
+            },
+            UiCommand::SetSwap { dev_id, swap } => match self.receivers_src.set_swap(dev_id, swap) {
+                Ok(()) => self.reload_receivers(),
+                Err(e) => self.warn(format!("Could not change the ⌘/Ctrl swap: {e}")),
+            },
+            UiCommand::Quit => {}
+        }
+    }
+
+    /// The macros offered for the target's effective OS.
+    fn visible_macros(&self) -> impl Iterator<Item = &MacroEntry> {
+        let os = self.s.effective_os;
+        self.macros.iter().filter(move |m| m.applies_to_os(os))
+    }
+
+    /// Recompute the effective OS and the swap. When the swap changes,
+    /// release every key first (an empty snapshot), so nothing pressed under
+    /// the old mapping stays held, then switch, both under the link lock
+    /// the pump forwards under.
+    fn sync_swap(&mut self) {
+        let (selected, os_override, setting) =
+            self.selected_rx().map(|r| (true, r.os_override, r.swap)).unwrap_or_default();
+        self.s.os_override = os_override;
+        self.s.swap_setting = setting;
+        self.s.effective_os = target::effective_os(os_override, self.s.target_os);
+        let on = selected && target::swap_active(setting, self.cfg.platform, self.s.effective_os);
+        self.s.swap_active = on;
+        let guard = self.link.lock().unwrap_or_else(|e| e.into_inner());
+        if self.swap.load(Ordering::SeqCst) != on {
+            if let Some(l) = guard.as_ref()
+                && self.router.is_grabbed()
+            {
+                l.set_keyboard(KeyboardReport::EMPTY);
+            }
+            self.swap.store(on, Ordering::SeqCst);
+            drop(guard);
+            self.notice(format!("[keys] ⌘/Ctrl swap {}", if on { "on" } else { "off" }));
+        }
+    }
+
+    /// Cancel the running macro/typing job (it stops at once) and release
+    /// everything on the target.
+    fn cancel_job(&mut self) {
+        if let Some(j) = &self.job {
+            j.cancel.cancel();
+            if let Some(l) = self.current_link() {
+                l.release_all();
+            }
+        }
+    }
+
+    fn needs_confirm(&self, m: &MacroEntry) -> bool {
+        m.confirm || self.selected.is_none_or(|id| !self.used.contains(&(id, m.name.clone())))
+    }
+
+    fn active_link(&mut self) -> Option<LinkHandle> {
+        match self.current_link() {
+            Some(l) if l.is_active() => Some(l),
+            _ => {
+                self.warn("not connected to the receiver");
+                None
+            }
+        }
+    }
+
+    fn send_chord(&mut self, keys: Vec<HidKey>) {
+        let Some(l) = self.active_link() else { return };
+        let jobs = self.job_tx.clone();
+        tokio::spawn(async move {
+            let j = match l.send_chord(&keys).await {
+                Ok(()) => Job::Notice(Notice { warn: false, text: format!("[cmd] sent {keys:?}") }),
+                Err(e) => Job::Error(format!("chord failed: {e}")),
+            };
+            let _ = jobs.send(j);
+        });
+    }
+
+    fn begin_job(&mut self, name: &str, typing: Option<TypingProgress>) -> Option<(u64, CancellationToken, LinkHandle)> {
+        if let Some(j) = &self.job {
+            let busy = j.name.clone();
+            self.warn(format!("{busy} is still running (cancel it first)"));
+            return None;
+        }
+        let l = self.active_link()?;
+        let id = rand_id();
+        let cancel = CancellationToken::new();
+        let while_captured = self.router.mode() != Mode::Released;
+        self.job = Some(RunningJob { id, name: name.to_string(), cancel: cancel.clone(), while_captured });
+        if typing.is_some() {
+            self.s.typing = typing;
+        } else {
+            self.s.macro_progress = Some(MacroProgress { name: name.to_string(), done: 0, total: 0 });
+        }
+        Some((id, cancel, l))
+    }
+
+    fn run_macro(&mut self, name: &str) {
+        let Some(m) = self.visible_macros().find(|m| m.name == name).cloned() else {
+            self.warn(format!("no macro called {name:?} for this target"));
+            return;
+        };
+        self.run_entry(m);
+    }
+
+    fn run_entry(&mut self, m: MacroEntry) {
+        let name = m.name.clone();
+        let name = name.as_str();
+        let Some(rx) = self.selected_rx().cloned() else { return };
+        let Some((id, cancel, l)) = self.begin_job(name, None) else { return };
+        self.used.insert((rx.dev_id, m.name.clone()));
+        let jobs = self.job_tx.clone();
+        let key_delay = self.cfg.key_delay;
+        self.notice(format!("[macro] running {name}"));
+        tokio::spawn(async move {
+            let pj = jobs.clone();
+            let r = macros::run(&l, &m, rx.layout, key_delay, &cancel, move |d, t| {
+                let _ = pj.send(Job::Progress(id, d, t));
+            })
+            .await;
+            let _ = jobs.send(Job::Done(id, m.name.clone(), r));
+        });
+    }
+
+    fn type_text(&mut self, text: String, options: TypeOptions, skip_unsupported: bool) {
+        let Some(rx) = self.selected_rx().cloned() else {
+            self.warn("choose a receiver first");
+            return;
+        };
+        let plan = match typing::plan(&text, rx.layout, &options, skip_unsupported) {
+            Ok(p) => p,
+            Err(e) => {
+                self.warn(e);
+                return;
+            }
+        };
+        let total = typing::plan_chars(&plan);
+        if total == 0 {
+            self.warn("There is nothing to type.");
+            return;
+        }
+        let name = "Type text";
+        let progress = TypingProgress { done: 0, total, started: Instant::now(), options };
+        let Some((id, cancel, l)) = self.begin_job(name, Some(progress)) else { return };
+        self.notice(format!("[type] {total} characters with the {} layout", rx.layout.name()));
+        let jobs = self.job_tx.clone();
+        tokio::spawn(async move {
+            let pj = jobs.clone();
+            let r = typing::run(&l, &plan, rx.layout, options.speed.key_delay(), &cancel, move |d| {
+                let _ = pj.send(Job::TypeProgress(id, d));
+            })
+            .await;
+            let _ = jobs.send(Job::Done(id, name.to_string(), r));
+        });
+    }
+
+    // ------------------------------------------------------- preferences ---
+
+    fn save_prefs(&mut self) {
+        if let Err(e) = self.app.save_prefs(&self.prefs) {
+            self.warn(format!("Could not save the settings: {e}"));
+        }
+    }
+
+    fn set_hotkey(&mut self, text: &str) {
+        let h = match editing::parse_hotkey(text) {
+            Ok(h) => h,
+            Err(e) => {
+                self.warn(e);
+                return;
+            }
+        };
+        self.router.set_hotkey(h.clone());
+        let p = self.cfg.platform;
+        self.s.hotkey_text = banner::hotkey_text(&h, p);
+        self.s.hotkey_short = banner::hotkey_short(&h, p);
+        self.s.hotkey_caps = copy::hotkey_caps(&h, p);
+        self.s.prefs.hotkey = h.to_string();
+        self.prefs.hotkey = Some(h.to_string());
+        self.notice(format!("hotkey: {h}"));
+        self.hotkey = h;
+        self.save_prefs();
+    }
+
+    /// One use of a soft key or a command-layer chord.
+    fn record_use(&mut self, keys: &[HidKey]) {
+        self.usage.record(self.s.effective_os, keys, usage::now_secs());
+        self.s.prefs.usage_entries = self.usage.entries.len();
+        if let Err(e) = self.app.save_usage(&self.usage) {
+            log::warn!("usage history not saved: {e}");
+        }
+    }
+
+    /// Rank the "Send keys" row when the receiver or the target's key set
+    /// changed since the last ranking (not on every use).
+    fn rerank(&mut self) {
+        let key = (self.selected, usage::set_id(self.s.effective_os));
+        if self.ranked_for == Some(key) {
+            return;
+        }
+        self.ranked_for = Some(key);
+        let keys = macros::soft_keys(self.s.effective_os);
+        self.s.send_row = usage::rank(&keys, &self.usage, self.s.effective_os, usage::now_secs());
+    }
+
+    fn reload_library(&mut self) {
+        match self.macro_src.library() {
+            Ok(set) => {
+                self.s.macro_library = set.macros;
+                self.s.macro_library_error = None;
+            }
+            Err(e) => {
+                self.s.macro_library = Vec::new();
+                self.s.macro_library_error = Some(e);
+            }
+        }
+    }
+
+    /// Re-read the selected receiver's macros (after a save).
+    fn reload_target_macros(&mut self) {
+        if let Some(rx) = self.selected_rx().cloned() {
+            match self.macro_src.for_target(&rx) {
+                Ok(m) => self.macros = m,
+                Err(e) => self.warn(format!("macros: {e}")),
+            }
+        }
+    }
+
+    // ----------------------------------------------------- local receiver ---
+
+    fn poll_local(&mut self) {
+        if self.detecting || self.local_task.is_some() {
+            return;
+        }
+        self.detecting = true;
+        let (usb, jobs) = (self.local.clone(), self.job_tx.clone());
+        tokio::task::spawn_blocking(move || {
+            let _ = jobs.send(Job::Detected(usb.detect()));
+        });
+    }
+
+    /// Recompute the panel model and the take-control block. Cheap; called
+    /// on every publish.
+    fn refresh_local(&mut self) {
+        for d in &self.detected {
+            let board = match d {
+                Detected::Running { info: Ok(i), .. } => Some(i.board.clone()),
+                Detected::Bootloader { board, .. } => board.clone(),
+                Detected::Running { .. } => None,
+            };
+            if let Some(b) = board
+                && !self.bundled.contains_key(&b)
+            {
+                let info = self.local.bundled(&b);
+                self.bundled.insert(b, info);
+            }
+        }
+        let bundled = &self.bundled;
+        let lookup = |b: &str| bundled.get(b).cloned().flatten();
+        self.s.local_device = local::resolve(&self.detected, &self.receivers, self.selected, &lookup, self.cfg.platform);
+        // A finished setup / update: keep its result while the dongle
+        // restarts, and drop it once the dongle is unplugged.
+        let present = self.s.local_device.is_some();
+        if let Some(j) = self.s.local_job.as_mut().filter(|j| !j.running()) {
+            if present {
+                j.seen_after = true;
+            } else if j.seen_after {
+                self.s.local_job = None;
+            }
+        }
+
+        let job_on_target = self.local_task.as_ref().is_some_and(|t| t.1.is_some() && t.1 == self.selected);
+        let blocked = if self.s.local_device.as_ref().is_some_and(|d| d.is_target) {
+            Some(local::loop_reason(self.cfg.platform))
+        } else if job_on_target {
+            Some("This receiver is being updated. Wait until it is done.".to_string())
+        } else {
+            None
+        };
+        let allow = blocked.is_none() && !self.recording_hotkey;
+        if allow != self.router.engage_allowed() {
+            self.router.set_engage_allowed(allow);
+        }
+        if let Some(why) = &blocked
+            && self.router.mode() != Mode::Released
+            && self.release_reason.is_none()
+        {
+            self.notice(format!("releasing: {why}"));
+            self.release_reason = Some(why.clone());
+            self.router.force_release();
+        }
+        self.s.control_blocked = blocked;
+    }
+
+    /// The local receiver's dev_id, when its key is ours.
+    fn local_known_id(&mut self) -> Option<u64> {
+        match self.s.local_device.as_ref() {
+            Some(d) if d.kind == LocalKind::Known => d.dev_id(),
+            _ => {
+                self.warn("No receiver of yours is plugged into this computer.");
+                None
+            }
+        }
+    }
+
+    fn start_local_job(&mut self, kind: LocalJobKind, name: String, layout: Layout) {
+        if self.local_task.is_some() {
+            self.warn("A receiver setup or update is already running.");
+            return;
+        }
+        let Some(dev) = self.s.local_device.clone() else {
+            self.warn("No receiver is plugged into this computer.");
+            return;
+        };
+        let start = local::pick(&self.detected, self.selected).cloned();
+        let (Some(start), Some(board)) = (start, dev.board.clone()) else {
+            self.warn("That receiver is gone. Plug it in again.");
+            return;
+        };
+        if dev.bundled.is_none() {
+            self.warn(format!("This build of HIDCast has no firmware for the {board} board."));
+            return;
+        }
+        let dev_id = dev.dev_id();
+        let old = dev_id.and_then(|id| self.receivers.iter().find(|r| r.dev_id == id).cloned());
+        let old_board = dev_id.and_then(|id| self.receivers_src.board(id)).unwrap_or_else(|| board.clone());
+        // One Bluetooth connection per receiver: drop ours to it first.
+        if dev_id.is_some() && dev_id == self.selected {
+            self.disconnect_current();
+        }
+        let id = rand_id();
+        let title = match (kind, &dev.kind) {
+            (LocalJobKind::Update, _) => "Updating the receiver's firmware",
+            (LocalJobKind::SetUp, LocalKind::Known) => "Replacing the receiver's key",
+            (LocalJobKind::SetUp, _) => "Setting up the receiver",
+        };
+        let device = match (&dev.name, kind) {
+            (Some(n), _) => Some(n.clone()),
+            (None, LocalJobKind::SetUp) if !name.trim().is_empty() => Some(name.trim().to_string()),
+            _ => None,
+        };
+        self.s.local_job = Some(LocalJobView {
+            kind,
+            title: title.into(),
+            step: "Starting…".into(),
+            percent: None,
+            outcome: None,
+            device,
+            seen_after: false,
+        });
+        let req = local::JobRequest {
+            kind,
+            start,
+            board,
+            old,
+            old_board,
+            name,
+            layout,
+            link_tweak: self.cfg.link_tweak.clone(),
+            bootloader_timeout: self.cfg.bootloader_timeout,
+            restart_timeout: self.cfg.restart_timeout,
+        };
+        let jobs = self.job_tx.clone();
+        let pj = jobs.clone();
+        let ctx = local::JobCtx {
+            usb: self.local.clone(),
+            store: self.receivers_src.clone(),
+            radio: self.radio.clone(),
+            progress: Arc::new(move |st| {
+                let _ = pj.send(Job::LocalStep(id, st));
+            }),
+        };
+        self.notice(format!("[receiver] {title}"));
+        let task = tokio::spawn(async move {
+            let r = local::run_job(ctx, req).await;
+            let _ = jobs.send(Job::LocalDone(id, r));
+        });
+        self.local_task = Some((id, dev_id, task));
+    }
+
+    // ----------------------------------------------------------- publish ---
+
+    fn phase(&mut self, now: Instant) -> Phase {
+        match self.router.mode() {
+            Mode::Grabbed | Mode::PendingGrab => return Phase::Captured,
+            Mode::Command => return Phase::CommandLayer,
+            Mode::Released => {}
+        }
+        if let Some((reason, until)) = &self.auto_released {
+            if now < *until {
+                return Phase::AutoReleased { reason: reason.clone(), until: *until };
+            }
+            self.auto_released = None;
+        }
+        if self.selected.is_none() {
+            return Phase::NoReceivers;
+        }
+        if self.s.link_up {
+            Phase::Released
+        } else if !self.ever_active && self.s.connect_attempt == 1 {
+            Phase::Connecting
+        } else {
+            Phase::Searching
+        }
+    }
+
+    fn publish(&mut self) {
+        let now = Instant::now();
+        self.refresh_local();
+        self.s.phase = self.phase(now);
+        if matches!(self.s.phase, Phase::Searching | Phase::Connecting) {
+            let since = *self.s.searching_since.get_or_insert(now);
+            self.s.search_long = now.duration_since(since) >= self.cfg.search_long_after;
+        } else {
+            self.s.searching_since = None;
+            self.s.search_long = false;
+        }
+        let sel = self.selected_rx().cloned();
+        self.s.target = sel.as_ref().map(|r| r.name.clone());
+        self.s.target_dev_id = sel.as_ref().map(|r| r.dev_id);
+        self.s.layout = sel.as_ref().map(|r| r.layout).unwrap_or_default();
+        self.s.type_options = sel.as_ref().map(|r| r.typing).unwrap_or_default();
+        self.s.receivers = self
+            .receivers
+            .iter()
+            .map(|r| ReceiverView {
+                dev_id: r.dev_id,
+                name: r.name.clone(),
+                layout: r.layout,
+                rssi: self.scan.get(&r.dev_id).copied().flatten(),
+                in_range: self.scan.contains_key(&r.dev_id),
+                selected: Some(r.dev_id) == self.selected,
+            })
+            .collect();
+        self.sync_swap();
+        self.rerank();
+        let macros: Vec<MacroView> = self
+            .visible_macros()
+            .map(|m| MacroView {
+                name: m.name.clone(),
+                slot: m.slot,
+                needs_confirm: self.needs_confirm(m),
+                description: m.describe(),
+                problem: m.problem(self.s.layout),
+            })
+            .collect();
+        self.s.macros = macros;
+        let changed = self.state_tx.send_if_modified(|cur| {
+            if *cur != self.s {
+                *cur = self.s.clone();
+                true
+            } else {
+                false
+            }
+        });
+        if changed && let Some(r) = &self.cfg.repaint {
+            r();
+        }
+    }
+
+    async fn quit(&mut self) {
+        // Release on the target, stop capture, then disconnect.
+        self.router.force_release();
+        // Let a firmware write finish (an interrupted one can leave the
+        // receiver in update mode, which is recoverable, but not half-keyed).
+        if let Some((_, _, task)) = self.local_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(20), task).await;
+        }
+        if let Some(j) = self.job.take() {
+            j.cancel.cancel();
+        }
+        let _ = self.pump_tx.send(PumpCmd::Quit);
+        let l = self.link.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(l) = l {
+            l.release_all();
+            l.shutdown().await;
+        }
+        self.s.stopped = true;
+        self.s.link_up = false;
+        self.clear_rssi();
+        self.publish();
+    }
+}
+
+/// Reasons that are automatic even when the user also pressed Release.
+fn auto_by_nature(r: ReleaseReason) -> bool {
+    !matches!(r, ReleaseReason::Forced)
+}
+
+fn rand_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(1);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+/// "Caps on, Num off, Scroll off".
+pub fn leds_text(v: u8) -> String {
+    use hidcast_proto::hid::led;
+    let on = |b: u8| if v & b != 0 { "on" } else { "off" };
+    format!("Caps {}, Num {}, Scroll {}", on(led::CAPS_LOCK), on(led::NUM_LOCK), on(led::SCROLL_LOCK))
+}

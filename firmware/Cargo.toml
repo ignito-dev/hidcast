@@ -1,0 +1,70 @@
+[package]
+name = "hidcast-fw"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "hidcast-fw"
+test = false
+bench = false
+
+[features]
+default = ["board-nicenano", "test-mode", "panic-bootloader", "bootloader-anytime"]
+board-nicenano = []
+board-pca10059 = []
+test-mode = []
+panic-bootloader = []
+# DEV ONLY: accept the USB vendor ENTER_BOOTLOADER request (any time the
+# device is configured). Without it (release builds) the bootloader is only
+# reachable over an authenticated BLE session (HostMsg::EnterBootloader) or by
+# double-tapping RST: whoever is on USB could otherwise read the key page.
+bootloader-anytime = []
+usb-log = ["dep:embassy-usb-logger", "dep:log"]
+# Use the 32.768 kHz crystal as the low-frequency clock instead of the
+# calibrated internal RC (only for boards known to fit the crystal).
+lfxo = []
+
+[dependencies]
+hidcast-proto = { path = "../crates/hidcast-proto" }
+embassy-nrf = { version = "0.11.0", features = ["nrf52840", "time-driver-rtc1", "gpiote", "rt", "unstable-pac"] }
+embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread"] }
+embassy-time = "0.5.1"
+embassy-sync = "0.8.0"
+embassy-futures = "0.1.2"
+embassy-usb = { version = "0.6.0", features = ["max-interface-count-6", "max-handler-count-6"] }
+embassy-usb-logger = { version = "0.6.0", optional = true }
+log = { version = "0.4.35", optional = true }
+# No `critical-section-single-core`: nrf-mpsl provides the critical-section
+# impl (it masks only non-MPSL IRQs so the radio timing is never blocked).
+cortex-m = { version = "0.7.7", features = ["inline-asm"] }
+cortex-m-rt = { version = "0.7.5", features = ["set-vtor"] }
+static_cell = "2.1.1"
+heapless = "0.9.4"
+postcard = { version = "1.2.0", default-features = false }
+# BLE: TrouBLE host on Nordic's SoftDevice Controller + MPSL (static libs,
+# see LICENSE-NORDIC).
+nrf-sdc = { version = "0.4.0", default-features = false, features = ["nrf52840", "peripheral"] }
+nrf-mpsl = { version = "0.4.0", default-features = false, features = ["nrf52840", "critical-section-impl"] }
+trouble-host = { version = "0.8.0", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool", "default-packet-pool-mtu-251"] }
+bt-hci = { version = "0.10", default-features = false }
+rand_core = { version = "0.9", default-features = false }
+critical-section = "1.2.0"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = 2
+panic = "abort"
+incremental = false
+
+[profile.dev]
+opt-level = "s"
+panic = "abort"
+
+[build-dependencies]
+hidcast-proto = { path = "../crates/hidcast-proto" }

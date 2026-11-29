@@ -1,0 +1,473 @@
+//! Words for the app window (and later the mobile apps): plain, active,
+//! from the user's side. No UI toolkit types. [`super::banner`] keeps the
+//! older banner wording that the CLI front-end uses.
+//!
+//! Vocabulary: "receiver" (the dongle), "this Mac" / "this computer" (the
+//! host), "control" (where the keyboard and mouse go). The same two verbs
+//! everywhere: "Take control" and "Return control".
+
+use hidcast_capture::HotkeyConfig;
+
+use super::target::{self, SwapSetting, TargetOs};
+use super::{KeyPlatform, Phase, UiState, banner};
+
+pub const TAKE_CONTROL: &str = "Take control";
+pub const RETURN_CONTROL: &str = "Return control";
+
+/// The grab toggle as keycaps: `["Right ⌥", "Right ⌥"]` for a double tap,
+/// `["Ctrl", "Alt", "Space"]` for a chord.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct HotkeyCaps {
+    pub keys: Vec<String>,
+    /// Press the (single) key twice; `keys` then holds it twice.
+    pub double_tap: bool,
+}
+
+impl HotkeyCaps {
+    /// One compact cap for tight spots (macro slots): "⌥⌥", "Alt Alt", "Ctrl+Alt+Space".
+    pub fn compact(&self) -> String {
+        if self.double_tap {
+            let k = self.keys.first().map(String::as_str).unwrap_or("");
+            let sym = k.strip_prefix("Right ").or_else(|| k.strip_prefix("Left ")).unwrap_or(k);
+            if sym.chars().count() == 1 { format!("{sym}{sym}") } else { format!("{sym} {sym}") }
+        } else {
+            self.keys.join("+")
+        }
+    }
+}
+
+/// One key name as printed on a keycap.
+pub fn cap_label(token: &str, p: KeyPlatform) -> String {
+    let long = banner::key_label(token, p);
+    if p == KeyPlatform::Mac {
+        for word in [" Option", " Control", " Command", " Shift"] {
+            if let Some(s) = long.strip_suffix(word) {
+                return s.to_string();
+            }
+        }
+    }
+    long
+}
+
+pub fn hotkey_caps(h: &HotkeyConfig, p: KeyPlatform) -> HotkeyCaps {
+    let raw = h.to_string();
+    match raw.strip_prefix("double-tap ") {
+        Some(key) => {
+            let k = cap_label(key, p);
+            HotkeyCaps { keys: vec![k.clone(), k], double_tap: true }
+        }
+        None => HotkeyCaps { keys: raw.split('+').map(|t| cap_label(t, p)).collect(), double_tap: false },
+    }
+}
+
+/// "this Mac" / "this computer" (lower case, for the middle of a sentence).
+pub fn host(p: KeyPlatform) -> &'static str {
+    if p == KeyPlatform::Mac { "this Mac" } else { "this computer" }
+}
+
+/// "This Mac" / "This computer" (route diagram node).
+pub fn host_title(p: KeyPlatform) -> &'static str {
+    if p == KeyPlatform::Mac { "This Mac" } else { "This computer" }
+}
+
+/// The Shift key cap ("⇧" / "Shift").
+pub fn shift_cap(p: KeyPlatform) -> &'static str {
+    if p == KeyPlatform::Mac { "⇧" } else { "Shift" }
+}
+
+/// Whether a receiver name could be mistaken for the app ("HIDCast",
+/// "HIDCast 2", the default names from `hidcast flash`).
+pub fn shares_app_name(name: &str) -> bool {
+    name.trim().to_lowercase().starts_with("hidcast")
+}
+
+/// The receiver as a label (headings, lists): its name, or "HIDCast
+/// receiver" when the bare name would read as the app.
+pub fn target_label(name: &str) -> String {
+    if shares_app_name(name) { format!("{name} receiver") } else { name.to_string() }
+}
+
+/// The receiver in the middle of a sentence: its name, or "the HIDCast
+/// receiver" ("Everything you type goes to the HIDCast receiver.").
+pub fn target_phrase(name: &str) -> String {
+    if shares_app_name(name) { format!("the {name} receiver") } else { name.to_string() }
+}
+
+fn target(s: &UiState) -> String {
+    match &s.target {
+        Some(t) => target_phrase(t),
+        None => "the receiver".into(),
+    }
+}
+
+/// The hero line: where the keyboard and mouse go right now, or, while
+/// searching, that the receiver isn't there.
+pub fn input_location(s: &UiState) -> String {
+    if s.phase == Phase::Searching {
+        return if s.search_long { "Receiver not found".into() } else { "Looking for the receiver…".into() };
+    }
+    let at = match (&s.target, banner::is_captured(&s.phase)) {
+        (Some(t), true) => target_label(t),
+        (None, true) => "the receiver".into(),
+        (_, false) => host(s.platform).to_string(),
+    };
+    format!("Keyboard and mouse: {at}")
+}
+
+/// The target computer as the route node names it.
+pub fn os_node_label(os: TargetOs) -> Option<&'static str> {
+    Some(match os {
+        TargetOs::Unknown => return None,
+        TargetOs::Windows => "Windows PC",
+        TargetOs::MacOs => "Mac",
+        TargetOs::Linux => "Linux PC",
+        TargetOs::Ios => "iPad/iPhone",
+        TargetOs::Bios => "In BIOS/UEFI",
+    })
+}
+
+/// The OS label the node shows, if any: the override, or (while connected)
+/// what the receiver detected. Unknown / old firmware: none.
+fn node_os(s: &UiState) -> Option<&'static str> {
+    if s.os_override.is_none() && !s.link_up {
+        return None;
+    }
+    os_node_label(s.effective_os)
+}
+
+/// The receiver node's small second line in the route diagram.
+pub fn target_node_label(s: &UiState) -> &'static str {
+    match s.phase {
+        Phase::Searching if s.search_long => "Not found",
+        Phase::Searching => "Searching…",
+        Phase::Connecting => "Receiver",
+        _ => node_os(s).unwrap_or("Receiver"),
+    }
+}
+
+/// Tooltip on the receiver node: why the last connection attempt failed,
+/// or where the OS label comes from.
+pub fn target_node_tip(s: &UiState) -> Option<String> {
+    if let Some(d) = s.link_detail.as_ref().filter(|_| !s.link_up) {
+        return Some(format!("Last try: {d}"));
+    }
+    if target_node_label(s) == "Receiver" || node_os(s).is_none() {
+        return None;
+    }
+    Some(if s.os_override.is_some() { "Set in settings.".into() } else { "Detected from USB. Change in settings.".into() })
+}
+
+/// "Swap ⌘ and Ctrl" (the setting's name on this computer).
+pub fn swap_title(p: KeyPlatform) -> &'static str {
+    if p == KeyPlatform::Mac { "Swap ⌘ and Ctrl" } else { "Swap Ctrl and ⌘/Win" }
+}
+
+/// The quiet hint while the swap is on: "⌘ acts as Ctrl".
+pub fn swap_hint(s: &UiState) -> Option<&'static str> {
+    if !s.swap_active {
+        return None;
+    }
+    Some(match (s.platform, s.effective_os.is_apple()) {
+        (KeyPlatform::Mac, false) => "⌘ acts as Ctrl",
+        (KeyPlatform::Mac, true) => "⌘ and Ctrl swapped",
+        (KeyPlatform::Other, true) => "Ctrl acts as ⌘",
+        (KeyPlatform::Other, false) => "Ctrl and Win swapped",
+    })
+}
+
+/// A "Target computer" choice: `None` = "Automatic".
+pub fn os_choice(o: Option<TargetOs>) -> &'static str {
+    match o {
+        None => "Automatic",
+        Some(TargetOs::MacOs) => "Mac",
+        Some(o) => target::os_name(o),
+    }
+}
+
+/// The line under the "Target computer" choices.
+pub fn os_choice_note(override_os: Option<TargetOs>, detected: Option<TargetOs>) -> String {
+    let det = match detected {
+        Some(TargetOs::Unknown) => "Detected: not sure, so HIDCast uses the Windows keys.".to_string(),
+        Some(o) => format!("Detected: {}.", target::os_name(o)),
+        None => "Detected from USB while connected.".to_string(),
+    };
+    match override_os {
+        None => det,
+        Some(o) => format!("Always {}. {det}", os_choice(Some(o))),
+    }
+}
+
+pub fn swap_choice(v: SwapSetting) -> &'static str {
+    match v {
+        SwapSetting::Auto => "Automatic",
+        SwapSetting::On => "On",
+        SwapSetting::Off => "Off",
+    }
+}
+
+/// The line under the swap choices.
+pub fn swap_note(s: &UiState) -> String {
+    let what = match s.platform {
+        KeyPlatform::Mac => "⌘C sends Ctrl+C",
+        KeyPlatform::Other => "Ctrl+C sends ⌘C",
+    };
+    let state = if s.swap_active { "On" } else { "Off" };
+    match s.swap_setting {
+        SwapSetting::Auto if s.platform == KeyPlatform::Mac => {
+            format!("{state} now. Automatic is on for a Windows or Linux PC: {what}.")
+        }
+        SwapSetting::Auto => format!("{state} now. Automatic is on only when a Mac controls a PC."),
+        _ => format!("{state}: {what}. Not for the shortcut, soft keys or macros."),
+    }
+}
+
+/// The quiet line under the hero, or `None`.
+pub fn link_line(s: &UiState) -> Option<String> {
+    let t = target(s);
+    Some(match &s.phase {
+        Phase::NoReceivers if s.receivers.is_empty() => return None,
+        Phase::NoReceivers => "Choose a receiver to control.".into(),
+        // The heading says it; the details are in the node's tooltip.
+        Phase::Searching if s.search_long => "Is it plugged in and nearby?".into(),
+        Phase::Searching => return None,
+        Phase::Connecting => format!("Connecting to {t}…"),
+        Phase::Released | Phase::AutoReleased { .. } => format!("Connected to {t}."),
+        Phase::Captured | Phase::CommandLayer if !s.link_up => {
+            format!("Bluetooth link lost. Control returns to {} in 2 s unless it reconnects.", host(s.platform))
+        }
+        Phase::Captured => format!("Everything you type goes to {t}."),
+        Phase::CommandLayer => "Command layer: press one key.".into(),
+    })
+}
+
+/// Why the grab ended on its own, as a full sentence.
+pub fn auto_release_text(reason: &str, p: KeyPlatform) -> String {
+    let what = match reason {
+        "the link to the receiver was lost" => "Bluetooth link lost".to_string(),
+        "maximum capture time reached" => "The time limit for control ran out".to_string(),
+        "the OS turned input capture off" => {
+            if p == KeyPlatform::Mac { "macOS turned input capture off".into() } else { "The system turned input capture off".into() }
+        }
+        r if r.starts_with("emergency release") => "Emergency release (both Shift keys held)".to_string(),
+        r if r.starts_with("released by HIDCast") => "HIDCast stopped control (screen locked, an error, or quitting)".into(),
+        // Already a full explanation (e.g. the receiver is plugged in here).
+        r if r.ends_with('.') => return r.to_string(),
+        r => {
+            let mut c = r.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+        }
+    };
+    format!("{what}, so control returned to {}.", host(p))
+}
+
+/// The auto-release banner's second line: how to take control again.
+pub fn auto_release_hint(s: &UiState) -> String {
+    if s.hotkey_short.is_empty() {
+        format!("Click {TAKE_CONTROL} to control {} again.", target(s))
+    } else {
+        format!("{} to take control again.", banner::cap_first(&s.hotkey_short))
+    }
+}
+
+/// Window title: "HIDCast", "HIDCast: controlling Line 4", or "HIDCast:
+/// receiver on USB".
+pub fn window_title(s: &UiState) -> String {
+    if banner::is_captured(&s.phase) {
+        format!("HIDCast: controlling {}", target(s))
+    } else if super::usb_view::ui_mode(s) == super::usb_view::UiMode::LocalReceiver {
+        super::usb_view::WINDOW_TITLE.into()
+    } else {
+        "HIDCast".into()
+    }
+}
+
+/// Command-layer keys: (cap, what it does), in the target's terms.
+pub fn command_keys(s: &UiState) -> Vec<(String, String)> {
+    let del = if s.platform == KeyPlatform::Mac { "⌫" } else { "Del" };
+    vec![
+        (del.to_string(), hidcast_macros::del_key(s.effective_os).label.to_string()),
+        ("L".to_string(), hidcast_macros::lock_key(s.effective_os).label.to_string()),
+        ("1–9".to_string(), "Run a macro".to_string()),
+        ("Esc".to_string(), RETURN_CONTROL.to_string()),
+    ]
+}
+
+/// Overlay pill: the words before the keycaps.
+pub fn overlay_lead(s: &UiState) -> Option<String> {
+    match s.phase {
+        Phase::Captured => Some(format!("Controlling {}. {RETURN_CONTROL}:", target(s))),
+        Phase::CommandLayer => {
+            Some(format!("{}: press one key", s.target.as_deref().map(target_label).unwrap_or_else(|| "Receiver".into())))
+        }
+        _ => None,
+    }
+}
+
+/// "Send keys" sub-line: which set is shown.
+pub fn soft_keys_note(s: &UiState) -> String {
+    let set = match hidcast_macros::KeySet::for_os(s.effective_os) {
+        hidcast_macros::KeySet::Windows => "Windows keys",
+        hidcast_macros::KeySet::Mac => "Mac keys",
+        hidcast_macros::KeySet::Linux => "Linux keys",
+        hidcast_macros::KeySet::Bios => "BIOS keys",
+    };
+    format!("Sends a key combination once, without taking control. {set}.")
+}
+
+/// Signal strength 0–4 from a scan RSSI (`None` = unknown).
+// The top bar now uses the live `UiState::signal_bars`; this one is left for
+// scan RSSI (e.g. the receiver picker).
+#[allow(dead_code)]
+pub fn signal_bars(rssi: Option<i16>) -> Option<u8> {
+    rssi.map(|r| match r {
+        r if r >= -60 => 4,
+        r if r >= -70 => 3,
+        r if r >= -80 => 2,
+        _ => 1,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn st(phase: Phase, p: KeyPlatform) -> UiState {
+        UiState { phase, target: Some("Line 4".into()), link_up: true, platform: p, ..UiState::default() }
+    }
+
+    #[test]
+    fn caps() {
+        let h = HotkeyConfig::default();
+        let m = hotkey_caps(&h, KeyPlatform::Mac);
+        assert_eq!(m.keys, ["Right ⌥", "Right ⌥"]);
+        assert!(m.double_tap);
+        assert_eq!(m.compact(), "⌥⌥");
+        let o = hotkey_caps(&h, KeyPlatform::Other);
+        assert_eq!(o.keys, ["Right Alt", "Right Alt"]);
+        assert_eq!(o.compact(), "Alt Alt");
+        let c = hotkey_caps(&HotkeyConfig::parse("Ctrl+Alt+Space").unwrap(), KeyPlatform::Mac);
+        assert_eq!(c.keys, ["⌃", "⌥", "Space"]);
+        assert_eq!(c.compact(), "⌃+⌥+Space");
+    }
+
+    #[test]
+    fn sentences() {
+        let r = st(Phase::Released, KeyPlatform::Mac);
+        assert_eq!(input_location(&r), "Keyboard and mouse: this Mac");
+        assert_eq!(window_title(&r), "HIDCast");
+        let c = st(Phase::Captured, KeyPlatform::Other);
+        assert_eq!(input_location(&c), "Keyboard and mouse: Line 4");
+        assert_eq!(window_title(&c), "HIDCast: controlling Line 4");
+        assert_eq!(overlay_lead(&c).unwrap(), "Controlling Line 4. Return control:");
+        assert!(overlay_lead(&r).is_none());
+        assert_eq!(
+            auto_release_text("the link to the receiver was lost", KeyPlatform::Mac),
+            "Bluetooth link lost, so control returned to this Mac."
+        );
+        assert!(auto_release_text("something new", KeyPlatform::Other).starts_with("Something new, so"));
+        let mut down = c.clone();
+        down.link_up = false;
+        assert!(link_line(&down).unwrap().contains("link lost"));
+    }
+
+    #[test]
+    fn searching_words() {
+        let mut s = st(Phase::Searching, KeyPlatform::Mac);
+        s.link_up = false;
+        s.link_detail = Some("not found".into());
+        assert_eq!(input_location(&s), "Looking for the receiver…");
+        assert_eq!(link_line(&s), None);
+        assert_eq!(target_node_label(&s), "Searching…");
+        assert_eq!(target_node_tip(&s).unwrap(), "Last try: not found");
+        s.search_long = true;
+        assert_eq!(input_location(&s), "Receiver not found");
+        assert_eq!(link_line(&s).unwrap(), "Is it plugged in and nearby?");
+        assert_eq!(target_node_label(&s), "Not found");
+        let r = st(Phase::Released, KeyPlatform::Mac);
+        assert_eq!(target_node_label(&r), "Receiver");
+        assert_eq!(target_node_tip(&r), None);
+    }
+
+    #[test]
+    fn blocked_release_text() {
+        // The controller's safety net still releases with this reason.
+        let r = "This receiver is plugged into this Mac. Plug it into the computer you want to control.";
+        assert_eq!(auto_release_text(r, KeyPlatform::Mac), r);
+    }
+
+    #[test]
+    fn app_named_receiver() {
+        let mut c = st(Phase::Captured, KeyPlatform::Mac);
+        c.target = Some("HIDCast".into());
+        assert_eq!(input_location(&c), "Keyboard and mouse: HIDCast receiver");
+        assert_eq!(link_line(&c).unwrap(), "Everything you type goes to the HIDCast receiver.");
+        assert_eq!(window_title(&c), "HIDCast: controlling the HIDCast receiver");
+        assert_eq!(overlay_lead(&c).unwrap(), "Controlling the HIDCast receiver. Return control:");
+        let mut r = c.clone();
+        r.phase = Phase::Released;
+        r.target = Some("HIDCast 2".into());
+        assert_eq!(link_line(&r).unwrap(), "Connected to the HIDCast 2 receiver.");
+        assert_eq!(target_label("Line 4"), "Line 4");
+        assert_eq!(target_phrase("Line 4"), "Line 4");
+    }
+
+    #[test]
+    fn os_labels_and_tips() {
+        let mut s = st(Phase::Released, KeyPlatform::Mac);
+        assert_eq!(target_node_label(&s), "Receiver", "unknown / old firmware");
+        assert_eq!(target_node_tip(&s), None);
+        for (os, l) in [
+            (TargetOs::Windows, "Windows PC"),
+            (TargetOs::MacOs, "Mac"),
+            (TargetOs::Linux, "Linux PC"),
+            (TargetOs::Ios, "iPad/iPhone"),
+            (TargetOs::Bios, "In BIOS/UEFI"),
+        ] {
+            s.target_os = Some(os);
+            s.effective_os = os;
+            assert_eq!(target_node_label(&s), l);
+            assert_eq!(target_node_tip(&s).unwrap(), "Detected from USB. Change in settings.");
+        }
+        s.target_os = Some(TargetOs::Unknown);
+        s.effective_os = TargetOs::Unknown;
+        assert_eq!(target_node_label(&s), "Receiver");
+        s.os_override = Some(TargetOs::Linux);
+        s.effective_os = TargetOs::Linux;
+        assert_eq!(target_node_label(&s), "Linux PC");
+        assert_eq!(target_node_tip(&s).unwrap(), "Set in settings.");
+        // Searching wins over the OS.
+        s.phase = Phase::Searching;
+        s.link_up = false;
+        assert_eq!(target_node_label(&s), "Searching…");
+        assert_eq!(os_choice_note(None, Some(TargetOs::Windows)), "Detected: Windows.");
+        assert_eq!(os_choice_note(Some(TargetOs::MacOs), None), "Always Mac. Detected from USB while connected.");
+    }
+
+    #[test]
+    fn swap_and_command_words() {
+        let mut s = st(Phase::Released, KeyPlatform::Mac);
+        assert_eq!(swap_hint(&s), None);
+        s.swap_active = true;
+        s.effective_os = TargetOs::Windows;
+        assert_eq!(swap_hint(&s), Some("⌘ acts as Ctrl"));
+        assert_eq!(swap_title(KeyPlatform::Mac), "Swap ⌘ and Ctrl");
+        assert!(swap_note(&s).starts_with("On now."));
+        let cmd = |os| {
+            let mut c = st(Phase::CommandLayer, KeyPlatform::Mac);
+            c.effective_os = os;
+            command_keys(&c)
+        };
+        assert_eq!(cmd(TargetOs::Windows)[0].1, "Ctrl+Alt+Del");
+        assert_eq!(cmd(TargetOs::Unknown)[0].1, "Ctrl+Alt+Del");
+        assert_eq!(cmd(TargetOs::MacOs)[0].1, "Force Quit");
+        assert_eq!(cmd(TargetOs::MacOs)[1].1, "Lock");
+    }
+
+    #[test]
+    fn bars() {
+        assert_eq!(signal_bars(Some(-58)), Some(4));
+        assert_eq!(signal_bars(Some(-75)), Some(2));
+        assert_eq!(signal_bars(Some(-95)), Some(1));
+        assert_eq!(signal_bars(None), None);
+    }
+}
