@@ -1,0 +1,8 @@
+[package]
+name = "hidcast-flash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hidcast-proto = { path = "../hidcast-proto" }

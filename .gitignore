@@ -1,0 +1,5 @@
+/target
+/firmware/target
+*.uf2
+!firmware/**/*.uf2.keep
+.DS_Store
