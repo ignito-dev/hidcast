@@ -90,13 +90,13 @@ pub const PHASES: &[&str] = &[
     "long-name",
     "long-name-auto",
     "searching-long",
-    "local-new",
-    "local-known",
-    "local-known-update",
-    "local-unknown",
-    "local-is-target",
-    "flashing",
-    "flash-done",
+    "usb-new",
+    "usb-known",
+    "usb-known-update",
+    "usb-unknown",
+    "usb-flashing",
+    "usb-done",
+    "usb-crash",
     "settings-keys",
     "released-windows",
     "released-mac",
@@ -121,13 +121,17 @@ pub const HERO_STATES: &[&str] = &[
     "swap-active",
 ];
 
-/// States with the receiver panel: also rendered tall (`<phase>-tall-<tag>.png`)
-/// so the whole panel shows.
+/// Receiver-view states whose body (below the intro's hairline) must sit
+/// at the same y.
+pub const USB_STATES: &[&str] = &["usb-known", "usb-known-update", "usb-flashing", "usb-done", "usb-crash", "usb-new", "usb-unknown"];
+
+/// Receiver-view states: also rendered tall (`<phase>-tall-<tag>.png`) so
+/// the whole body shows.
 fn also_tall(phase: &str) -> bool {
-    phase.starts_with("local-") || phase.starts_with("flash")
+    phase.starts_with("usb-")
 }
 
-/// One hero-state render: (name, "Send keys" top, header ink (y, x), scale).
+/// One render: (name, "Send keys" top or the receiver view's body line, header ink (y, x), scale).
 type Geometry = (String, Option<usize>, Option<(usize, usize)>, usize);
 
 /// RGBA image view for the geometry checks.
@@ -152,6 +156,12 @@ impl Shot<'_> {
         let line = (start..self.h).find(|&y| (x0..x1).all(|x| self.at(x, y) == hairline))?;
         let (l0, l1) = (self.w / 20, self.w / 3);
         (line + 2..self.h).find(|&y| (l0..l1).any(|x| self.at(x, y) != bg))
+    }
+    /// The first full-width hairline below the header (the receiver
+    /// view's line under its intro).
+    fn hairline_y(&self, hairline: [u8; 3]) -> Option<usize> {
+        let (x0, x1) = (self.w / 10, self.w * 9 / 10);
+        (self.h / 8..self.h).find(|&y| (x0..x1).all(|x| self.at(x, y) == hairline))
     }
     /// First inked (row, column) of the header text, skipping the frame.
     fn header_ink(&self, bg: [u8; 3], frame: usize) -> Option<(usize, usize)> {
@@ -211,6 +221,8 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
         let (bg, hairline) = (rgb(pal.surface), rgb(pal.hairline));
         // (phase, size) -> "Send keys" top / header ink, physical px.
         let mut tops: Vec<Geometry> = Vec::new();
+        // (phase, size) -> the receiver view's intro hairline, physical px.
+        let mut usb_lines: Vec<Geometry> = Vec::new();
         for phase in PHASES {
             let state = super::demo_state(phase, hotkey);
             let dialog = match *phase {
@@ -246,6 +258,12 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
                     let frame = (super::app::FRAME as usize) * scale;
                     tops.push((format!("{phase}{suffix}"), im.send_keys_top(bg, hairline), im.header_ink(bg, frame), scale));
                 }
+                if USB_STATES.contains(phase) {
+                    let im = Shot { w: img.0, h: img.1, px: &img.2 };
+                    let scale = im.w / w as usize;
+                    let frame = (super::app::FRAME as usize) * scale;
+                    usb_lines.push((format!("{phase}{suffix}"), im.hairline_y(hairline), im.header_ink(bg, frame), scale));
+                }
             }
             if crate::controller::banner::is_captured(&state.phase) {
                 let st = state.clone();
@@ -272,11 +290,33 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
                 }
             }
         }
+        // The receiver view: the body starts at the same y in every state.
+        for suffix in ["", "-tall"] {
+            let group: Vec<_> = usb_lines.iter().filter(|(n, ..)| n.ends_with("-tall") == (suffix == "-tall")).collect();
+            for (name, y, ink, scale) in &group {
+                let logical = y.map(|t| format!("{:.1}", t as f32 / *scale as f32)).unwrap_or_else(|| "not found".into());
+                eprintln!("geometry {tag}: {name:<20} receiver body line y = {logical} pt, header ink at {ink:?} px");
+            }
+            if let Some((first, y0, ink0, _)) = group.first() {
+                for (name, y, ink, _) in &group[1..] {
+                    if y != y0 || y.is_none() {
+                        problems.push(format!("{tag}: receiver body line in {name} at {y:?}, in {first} at {y0:?}"));
+                    }
+                    if ink != ink0 {
+                        problems.push(format!("{tag}: header text in {name} at {ink:?}, in {first} at {ink0:?}"));
+                    }
+                }
+            }
+        }
     }
     if !problems.is_empty() {
         anyhow::bail!("the layout moves between states:\n  {}", problems.join("\n  "));
     }
-    eprintln!("geometry: OK (hero height {} pt in every state)", super::app::hero::H);
+    eprintln!(
+        "geometry: OK (hero height {} pt, receiver intro {} pt in every state)",
+        super::app::hero::H,
+        super::panel::intro::H
+    );
     Ok(())
 }
 

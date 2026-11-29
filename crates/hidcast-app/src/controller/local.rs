@@ -405,6 +405,12 @@ pub struct LocalJobView {
     pub percent: Option<u8>,
     /// `Some` once finished: Ok(message) or Err(error).
     pub outcome: Option<Result<String, String>>,
+    /// The receiver's name for the USB view while it re-enumerates (its
+    /// stored name, or the name it is being set up with).
+    pub device: Option<String>,
+    /// The dongle was seen on USB again after the job finished; when it
+    /// then goes away, the result is cleared (it was unplugged).
+    pub seen_after: bool,
 }
 
 impl LocalJobView {

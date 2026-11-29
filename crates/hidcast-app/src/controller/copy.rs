@@ -114,12 +114,6 @@ pub fn input_location(s: &UiState) -> String {
     format!("Keyboard and mouse: {at}")
 }
 
-/// The selected receiver is plugged into this computer (so the route
-/// diagram shows it here, not across a link).
-pub fn local_is_target(s: &UiState) -> bool {
-    s.local_device.as_ref().is_some_and(|d| d.is_target)
-}
-
 /// The target computer as the route node names it.
 pub fn os_node_label(os: TargetOs) -> Option<&'static str> {
     Some(match os {
@@ -144,7 +138,6 @@ fn node_os(s: &UiState) -> Option<&'static str> {
 /// The receiver node's small second line in the route diagram.
 pub fn target_node_label(s: &UiState) -> &'static str {
     match s.phase {
-        _ if local_is_target(s) => "Plugged in here",
         Phase::Searching if s.search_long => "Not found",
         Phase::Searching => "Searching…",
         Phase::Connecting => "Receiver",
@@ -155,9 +148,6 @@ pub fn target_node_label(s: &UiState) -> &'static str {
 /// Tooltip on the receiver node: why the last connection attempt failed,
 /// or where the OS label comes from.
 pub fn target_node_tip(s: &UiState) -> Option<String> {
-    if local_is_target(s) {
-        return None;
-    }
     if let Some(d) = s.link_detail.as_ref().filter(|_| !s.link_up) {
         return Some(format!("Last try: {d}"));
     }
@@ -234,11 +224,6 @@ pub fn swap_note(s: &UiState) -> String {
 /// The quiet line under the hero, or `None`.
 pub fn link_line(s: &UiState) -> Option<String> {
     let t = target(s);
-    if let Some(why) = &s.control_blocked
-        && !banner::is_captured(&s.phase)
-    {
-        return Some(why.clone());
-    }
     Some(match &s.phase {
         Phase::NoReceivers if s.receivers.is_empty() => return None,
         Phase::NoReceivers => "Choose a receiver to control.".into(),
@@ -284,9 +269,16 @@ pub fn auto_release_hint(s: &UiState) -> String {
     }
 }
 
-/// Window title: "HIDCast" or "HIDCast: controlling Line 4".
+/// Window title: "HIDCast", "HIDCast: controlling Line 4", or "HIDCast:
+/// receiver on USB".
 pub fn window_title(s: &UiState) -> String {
-    if banner::is_captured(&s.phase) { format!("HIDCast: controlling {}", target(s)) } else { "HIDCast".into() }
+    if banner::is_captured(&s.phase) {
+        format!("HIDCast: controlling {}", target(s))
+    } else if super::usb_view::ui_mode(s) == super::usb_view::UiMode::LocalReceiver {
+        super::usb_view::WINDOW_TITLE.into()
+    } else {
+        "HIDCast".into()
+    }
 }
 
 /// Command-layer keys: (cap, what it does), in the target's terms.
@@ -397,10 +389,8 @@ mod tests {
     }
 
     #[test]
-    fn blocked_line() {
-        let mut s = st(Phase::Released, KeyPlatform::Mac);
-        s.control_blocked = Some(super::super::local::loop_reason(KeyPlatform::Mac));
-        assert_eq!(link_line(&s).unwrap(), "This receiver is plugged into this Mac. Plug it into the computer you want to control.");
+    fn blocked_release_text() {
+        // The controller's safety net still releases with this reason.
         let r = "This receiver is plugged into this Mac. Plug it into the computer you want to control.";
         assert_eq!(auto_release_text(r, KeyPlatform::Mac), r);
     }
