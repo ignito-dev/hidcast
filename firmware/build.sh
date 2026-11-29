@@ -8,8 +8,9 @@
 #                                        # bootloader-anytime, panic -> reset
 #
 # Output: dist/hidcast-<board>.bin (raw image, starts at the board's app base
-# address printed below), the ELF, and dist/hidcast-<board>.flavor ("dev" or
-# "release", read by `hidcast flash` to warn about dev images). The host
+# address printed below), the ELF, dist/hidcast-<board>.flavor ("dev" or
+# "release", read by `hidcast flash` to warn about dev images) and
+# dist/hidcast-<board>.version (e.g. "0.1.0", embedded by the app). The host
 # flasher wraps the .bin into UF2 / DFU packages and appends the key page.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -52,6 +53,9 @@ bin="${outdir}/hidcast-${board}.bin"
 "${objcopy}" -O binary "${elf}" "${bin}"
 cp "${elf}" "${outdir}/hidcast-${board}.elf"
 printf '%s\n' "${flavor}" > "${outdir}/hidcast-${board}.flavor"
+# Firmware version (Cargo.toml), embedded by the host app next to the image.
+version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+printf '%s\n' "${version}" > "${outdir}/hidcast-${board}.version"
 
 base="$("${objcopy%objcopy}readobj" --sections "${elf}" 2>/dev/null \
   | awk '/Name: .vector_table/{f=1} f&&/Address:/{print $2; exit}')" || true

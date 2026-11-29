@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use hidcast_capture::HidKey;
 use hidcast_link::mock::MockReceiver;
-use hidcast_link::{DisconnectReason, Layout, Link, LinkConfig, LinkError, LinkEvent, LinkHandle, MouseSource};
+use hidcast_link::{DisconnectReason, Layout, Link, LinkConfig, LinkError, LinkEvent, LinkHandle, MouseSource, TargetOs};
 use hidcast_proto::hid::{KeyboardReport, MouseAccumulator, modifier, usage};
 use hidcast_proto::msg::{DeviceMsg, DeviceStatus, HostMsg, RejectReason};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -323,6 +323,38 @@ async fn device_messages_become_events() {
     until(&mut ev, |e| *e == LinkEvent::Status(st)).await;
     assert!(rx.notify(&DeviceMsg::LinkQuality { rssi: -58 }));
     until(&mut ev, |e| *e == LinkEvent::LinkQuality(-58)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn target_os_reported_on_activation_and_change() {
+    let rx = MockReceiver::new(ID, PSK);
+    rx.set_target_os(Some(TargetOs::MacOs));
+    let (_link, mut ev) = start(&rx, cfg(), None);
+    // Right after Active, before anything else the receiver sends.
+    let seen = until(&mut ev, |e| *e == LinkEvent::TargetOs(TargetOs::MacOs)).await;
+    let i = seen.iter().position(|e| *e == LinkEvent::Active).expect("active first");
+    assert_eq!(i + 2, seen.len(), "{seen:?}");
+    // Re-enumeration (e.g. reboot into the BIOS) while connected.
+    rx.set_target_os(Some(TargetOs::Bios));
+    until(&mut ev, |e| *e == LinkEvent::TargetOs(TargetOs::Bios)).await;
+    // A new session gets the current value again.
+    rx.drop_link();
+    let seen = until(&mut ev, |e| matches!(e, LinkEvent::TargetOs(_))).await;
+    assert!(seen.contains(&LinkEvent::Active));
+    assert_eq!(seen.last(), Some(&LinkEvent::TargetOs(TargetOs::Bios)));
+    // Over the raw message too.
+    assert!(rx.notify(&DeviceMsg::TargetOs(TargetOs::Unknown)));
+    until(&mut ev, |e| *e == LinkEvent::TargetOs(TargetOs::Unknown)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn older_firmware_sends_no_target_os() {
+    let rx = MockReceiver::new(ID, PSK);
+    let (_link, mut ev) = start(&rx, cfg(), None);
+    active(&mut ev).await;
+    assert!(rx.notify(&DeviceMsg::Leds(1)));
+    let seen = until(&mut ev, |e| *e == LinkEvent::Leds(1)).await;
+    assert!(!seen.iter().any(|e| matches!(e, LinkEvent::TargetOs(_))), "{seen:?}");
 }
 
 #[tokio::test(start_paused = true)]

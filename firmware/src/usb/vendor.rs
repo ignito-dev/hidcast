@@ -59,6 +59,7 @@ pub fn device_info() -> DeviceInfo {
         dev_id: keypage::dev_id(),
         last_reset: crate::board::reset_info(),
         flavor: Some(FLAVOR),
+        target_os: Some(super::os::target_os()),
     }
 }
 
@@ -114,6 +115,13 @@ impl Handler for VendorHandler {
         }
         Some(match req.request {
             request::GET_INFO => match postcard::to_slice(&device_info(), buf) {
+                Ok(s) => InResponse::Accepted(s),
+                Err(_) => InResponse::Rejected,
+            },
+            // Dev builds: the raw enumeration fingerprint, for tuning the
+            // OS classifier (it reveals nothing the target PC doesn't know).
+            #[cfg(feature = "test-mode")]
+            request::GET_OS_FINGERPRINT => match postcard::to_slice(&super::os::fingerprint(), buf) {
                 Ok(s) => InResponse::Accepted(s),
                 Err(_) => InResponse::Rejected,
             },

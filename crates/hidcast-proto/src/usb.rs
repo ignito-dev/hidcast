@@ -6,12 +6,20 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::os_detect::TargetOs;
+
 /// pid.codes VID with a *test* PID. Replace with an allocated PID before release.
 pub const VID: u16 = 0x1209;
 pub const PID: u16 = 0x0001;
 
 pub const MANUFACTURER: &str = "HIDCast";
 pub const PRODUCT: &str = "HIDCast Receiver";
+
+/// `bRequest` Windows uses to fetch the MS OS 2.0 descriptor set (vendor,
+/// device recipient, wIndex 7), advertised in the BOS descriptor. Distinct
+/// from the interface-recipient requests in [`request`]. Also the Windows
+/// signal in [`crate::os_detect`].
+pub const MSOS_VENDOR_CODE: u8 = 0x20;
 
 /// Device interface GUID registered through the MS OS 2.0 descriptor.
 pub const WINUSB_GUID: &str = "{A9C3D7E2-4B5F-4E8A-9C61-2D7B3F0E5A14}";
@@ -32,6 +40,11 @@ pub mod request {
     /// OUT, wValue = 0..=1: test mode that types a fixed string on the HID
     /// keyboard (bring-up only; compiled out of release firmware).
     pub const TEST_TYPE: u8 = 0x10;
+    /// IN: postcard-encoded [`crate::os_detect::OsFingerprint`] of the
+    /// current enumeration (at most
+    /// [`crate::os_detect::FINGERPRINT_MAX_LEN`] bytes), for collecting
+    /// signatures to tune the OS classifier. **Dev firmware only**.
+    pub const GET_OS_FINGERPRINT: u8 = 0x11;
 }
 
 /// No longer used by the firmware (the 30 s plug-in window reopened on
@@ -95,11 +108,16 @@ pub struct DeviceInfo {
     /// bytes) still decode this; `None` when read from older firmware that
     /// doesn't send it (see [`DeviceInfo::decode`]).
     pub flavor: Option<Flavor>,
+    /// The receiver's guess at the OS of the PC it is plugged into (see
+    /// [`crate::os_detect`]); when read over USB by the host app, that is
+    /// the host app's own machine. Appended after `flavor`; `None` from
+    /// firmware that predates OS detection.
+    pub target_os: Option<TargetOs>,
 }
 
 impl DeviceInfo {
-    /// Decode a `GET_INFO` reply, accepting firmware from before `flavor`
-    /// existed (the field is then `None`).
+    /// Decode a `GET_INFO` reply, accepting older firmware: without
+    /// `target_os` (then `None`), and without `flavor` either (both `None`).
     pub fn decode(data: &[u8]) -> Result<Self, postcard::Error> {
         #[derive(Deserialize)]
         struct Legacy {
@@ -109,18 +127,30 @@ impl DeviceInfo {
             dev_id: Option<u64>,
             last_reset: ResetInfo,
         }
+        #[derive(Deserialize)]
+        struct WithFlavor {
+            legacy: Legacy,
+            flavor: Option<Flavor>,
+        }
+        fn from_legacy(l: Legacy, flavor: Option<Flavor>) -> DeviceInfo {
+            DeviceInfo {
+                proto: l.proto,
+                fw_version: l.fw_version,
+                board: l.board,
+                dev_id: l.dev_id,
+                last_reset: l.last_reset,
+                flavor,
+                target_os: None,
+            }
+        }
         match postcard::from_bytes::<DeviceInfo>(data) {
             Ok(i) => Ok(i),
-            Err(e) => match postcard::from_bytes::<Legacy>(data) {
-                Ok(l) => Ok(DeviceInfo {
-                    proto: l.proto,
-                    fw_version: l.fw_version,
-                    board: l.board,
-                    dev_id: l.dev_id,
-                    last_reset: l.last_reset,
-                    flavor: None,
-                }),
-                Err(_) => Err(e),
+            Err(e) => match postcard::from_bytes::<WithFlavor>(data) {
+                Ok(w) => Ok(from_legacy(w.legacy, w.flavor)),
+                Err(_) => match postcard::from_bytes::<Legacy>(data) {
+                    Ok(l) => Ok(from_legacy(l, None)),
+                    Err(_) => Err(e),
+                },
             },
         }
     }
@@ -172,6 +202,10 @@ mod tests {
     use super::*;
 
     fn info(flavor: Option<Flavor>) -> DeviceInfo {
+        DeviceInfo { target_os: None, ..info_os(flavor, None) }
+    }
+
+    fn info_os(flavor: Option<Flavor>, target_os: Option<TargetOs>) -> DeviceInfo {
         DeviceInfo {
             proto: 1,
             fw_version: (0, 1, 0),
@@ -179,25 +213,48 @@ mod tests {
             dev_id: Some(u64::MAX),
             last_reset: ResetInfo { resetreas: u32::MAX, panic: true },
             flavor,
+            target_os,
         }
     }
 
     #[test]
     fn device_info_fits_and_roundtrips() {
         let mut buf = [0u8; DEVICE_INFO_MAX_LEN];
-        let i = info(Some(Flavor::Release));
+        let i = info_os(Some(Flavor::Release), Some(TargetOs::Bios));
         let enc = postcard::to_slice(&i, &mut buf).unwrap();
         assert_eq!(DeviceInfo::decode(enc).unwrap(), i);
     }
 
     #[test]
     fn decodes_legacy_device_info() {
-        // Old firmware: everything up to last_reset, no flavor.
         let mut buf = [0u8; DEVICE_INFO_MAX_LEN];
-        let full = postcard::to_slice(&info(Some(Flavor::Dev)), &mut buf).unwrap().len();
-        // `Some(Dev)` encodes as [1, 0]: strip those two bytes.
-        let old = &buf[..full - 2];
-        assert_eq!(DeviceInfo::decode(old).unwrap(), info(None));
+        let full = postcard::to_slice(&info_os(Some(Flavor::Dev), Some(TargetOs::Windows)), &mut buf).unwrap().len();
+        // Firmware before OS detection: `Some(Windows)` ([1, 1]) missing.
+        assert_eq!(DeviceInfo::decode(&buf[..full - 2]).unwrap(), info_os(Some(Flavor::Dev), None));
+        // ...and before flavor: `Some(Dev)` ([1, 0]) missing as well.
+        assert_eq!(DeviceInfo::decode(&buf[..full - 4]).unwrap(), info(None));
+        // `target_os: None` is a single 0 byte.
+        let n = postcard::to_slice(&info(Some(Flavor::Dev)), &mut buf).unwrap().len();
+        assert_eq!(n, full - 1);
+        assert_eq!(DeviceInfo::decode(&buf[..n]).unwrap(), info(Some(Flavor::Dev)));
+    }
+
+    /// Older hosts decode newer replies: postcard ignores trailing bytes.
+    #[test]
+    fn old_hosts_ignore_target_os() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct OldInfo {
+            proto: u8,
+            fw_version: (u8, u8, u8),
+            board: heapless::String<24>,
+            dev_id: Option<u64>,
+            last_reset: ResetInfo,
+            flavor: Option<Flavor>,
+        }
+        let mut buf = [0u8; DEVICE_INFO_MAX_LEN];
+        let enc = postcard::to_slice(&info_os(Some(Flavor::Release), Some(TargetOs::MacOs)), &mut buf).unwrap();
+        let old: OldInfo = postcard::from_bytes(enc).unwrap();
+        assert_eq!(old.flavor, Some(Flavor::Release));
     }
 
     #[test]
