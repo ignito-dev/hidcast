@@ -7,7 +7,7 @@
 
 use embassy_usb::control::{InResponse, OutResponse, Recipient, Request, RequestType};
 use embassy_usb::Handler;
-use hidcast_proto::usb::{DeviceInfo, request};
+use hidcast_proto::usb::{DeviceInfo, Flavor, request};
 
 use crate::board::PROFILE;
 use crate::{keypage, led};
@@ -58,8 +58,26 @@ pub fn device_info() -> DeviceInfo {
         board,
         dev_id: keypage::dev_id(),
         last_reset: crate::board::reset_info(),
+        flavor: Some(FLAVOR),
     }
 }
+
+/// Dev = any of the conveniences that weaken security (test typing over
+/// USB, bootloader over USB, panic → bootloader); see firmware/build.sh.
+pub const FLAVOR: Flavor =
+    if cfg!(any(feature = "bootloader-anytime", feature = "test-mode", feature = "panic-bootloader")) {
+        Flavor::Dev
+    } else {
+        Flavor::Release
+    };
+
+/// Lets the host tell dev from release images before flashing them
+/// (`hidcast_proto::usb::FLAVOR_MARKER` + name + NUL).
+#[used]
+static FLAVOR_MARK: &[u8] = match FLAVOR {
+    Flavor::Dev => b"HIDCAST-FLAVOR:dev\0",
+    Flavor::Release => b"HIDCAST-FLAVOR:release\0",
+};
 
 impl Handler for VendorHandler {
     fn control_out(&mut self, req: Request, _data: &[u8]) -> Option<OutResponse> {
@@ -67,14 +85,15 @@ impl Handler for VendorHandler {
             return None;
         }
         Some(match req.request {
-            request::ENTER_BOOTLOADER => {
-                if super::bootloader_window_open() {
-                    // Reset from a task after the status stage has gone out.
-                    super::BOOTLOADER_REQUEST.signal(());
-                    OutResponse::Accepted
-                } else {
-                    OutResponse::Rejected
-                }
+            // Dev builds only. In release builds whoever is on USB (normally
+            // the target PC) must not reach the bootloader: it serves the
+            // key page in CURRENT.UF2. Release firmware enters it only on
+            // the sealed HostMsg::EnterBootloader (see ble.rs).
+            #[cfg(feature = "bootloader-anytime")]
+            request::ENTER_BOOTLOADER if super::configured() => {
+                // Reset from a task after the status stage has gone out.
+                super::BOOTLOADER_REQUEST.signal(());
+                OutResponse::Accepted
             }
             request::IDENTIFY => {
                 led::identify(IDENTIFY_MS);

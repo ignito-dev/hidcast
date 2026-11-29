@@ -218,10 +218,15 @@ async fn fatal_reject_stops() {
     let rx = MockReceiver::new(ID + 1, PSK); // holds a different dev_id
     let (_link, mut ev) = start(&rx, cfg(), None);
     let seen = until(&mut ev, |e| *e == LinkEvent::Stopped).await;
-    assert!(seen.contains(&LinkEvent::Disconnected(DisconnectReason::Rejected(RejectReason::UnknownDevice))));
-    assert!(seen.iter().any(|e| matches!(e, LinkEvent::Error(_))));
+    let rejects = seen
+        .iter()
+        .filter(|e| **e == LinkEvent::Disconnected(DisconnectReason::Rejected(RejectReason::UnknownDevice)))
+        .count();
+    assert_eq!(rejects, 3, "gives up after 3 consecutive rejections: {seen:?}");
+    assert_eq!(seen.iter().filter(|e| matches!(e, LinkEvent::Error(_))).count(), 3, "each one surfaced");
+    assert_eq!(rx.session_failures(), 3, "cached peripheral dropped after each");
     sleep(Duration::from_secs(10)).await;
-    assert_eq!(rx.hellos(), 1, "no retries after a fatal rejection");
+    assert_eq!(rx.hellos(), 3, "no retries after giving up");
 
     let rx = MockReceiver::unprovisioned();
     let (_link, mut ev) = start(&rx, cfg(), None);
@@ -360,4 +365,56 @@ async fn mouse_motion_while_down_is_discarded() {
     active(&mut ev).await;
     sleep(Duration::from_millis(20)).await;
     assert!(!rx.received().iter().any(|m| matches!(m, HostMsg::Mouse(_))), "stale motion replayed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_forged_fatal_reject_is_retried() {
+    // An impostor (or a forged plaintext frame) says "unknown device" once:
+    // the link must not give up on the real receiver.
+    let rx = MockReceiver::new(ID, PSK);
+    rx.reject_next_hellos(2, RejectReason::UnknownDevice);
+    let t0 = Instant::now();
+    let (_link, mut ev) = start(&rx, cfg(), None);
+    let seen = until(&mut ev, |e| *e == LinkEvent::Active).await;
+    assert_eq!(
+        seen.iter()
+            .filter(|e| **e == LinkEvent::Disconnected(DisconnectReason::Rejected(RejectReason::UnknownDevice)))
+            .count(),
+        2
+    );
+    assert!(!seen.contains(&LinkEvent::Stopped));
+    assert_eq!(rx.session_failures(), 2);
+    assert!(t0.elapsed() >= Duration::from_secs(4), "backs off between rejects: {:?}", t0.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn forged_reject_in_active_session_is_ignored() {
+    use hidcast_proto::frame::encode_handshake;
+    use hidcast_proto::msg::HandshakeD2H;
+    let rx = MockReceiver::new(ID, PSK);
+    let (link, mut ev) = start(&rx, cfg(), None);
+    active(&mut ev).await;
+    let mut buf = [0u8; 64];
+    let f = encode_handshake(&HandshakeD2H::Reject(RejectReason::UnknownDevice), &mut buf).unwrap().to_vec();
+    assert!(rx.inject_raw(&f));
+    sleep(Duration::from_millis(200)).await;
+    assert!(link.is_active());
+    link.sync().await.expect("session still works");
+    assert_eq!(rx.sessions(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn enter_bootloader_is_acked() {
+    let rx = MockReceiver::new(ID, PSK);
+    let mut c = cfg();
+    c.reconnect = false;
+    let (link, mut ev) = start(&rx, c, None);
+    assert!(matches!(link.enter_bootloader().await, Err(LinkError::NotActive)));
+    active(&mut ev).await;
+    link.enter_bootloader().await.expect("acknowledged");
+    assert_eq!(rx.bootloader_requests(), 1);
+    assert!(rx.received().contains(&HostMsg::EnterBootloader));
+    // The receiver resets: the link drops.
+    until(&mut ev, |e| matches!(e, LinkEvent::Disconnected(_))).await;
+    link.shutdown().await;
 }

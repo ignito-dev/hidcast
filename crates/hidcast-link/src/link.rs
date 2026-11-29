@@ -22,7 +22,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use hidcast_capture::{HidKey, MouseHandle};
 use hidcast_proto::crypto::Psk;
-use hidcast_proto::frame::MAX_FRAME_LEN;
+use hidcast_proto::frame::{KIND_HANDSHAKE, MAX_FRAME_LEN};
 use hidcast_proto::hid::{KeyboardReport, KeyboardState, MouseAccumulator, MouseReport};
 use hidcast_proto::msg::{DeviceMsg, DeviceStatus, HEARTBEAT_INTERVAL_MS, HostMsg, NONCE_LEN, RejectReason};
 use hidcast_proto::session::{HostEndpoint, SessionError};
@@ -86,6 +86,12 @@ pub struct LinkConfig {
     pub key_delay: Duration,
     /// `send_chord`: how long the full chord is held (default 30 ms).
     pub chord_hold: Duration,
+    /// Give up after this many consecutive `Reject(UnknownDevice |
+    /// NotProvisioned | Version)` (default 3). Rejects are plaintext, so a
+    /// single one may be forged by an impostor; each is still reported.
+    pub fatal_rejects: u32,
+    /// How long [`LinkHandle::enter_bootloader`] waits for the ack (default 3 s).
+    pub bootloader_timeout: Duration,
 }
 
 impl LinkConfig {
@@ -104,6 +110,8 @@ impl LinkConfig {
             sync_timeout: Duration::from_secs(1),
             key_delay: Duration::from_millis(10),
             chord_hold: Duration::from_millis(30),
+            fatal_rejects: 3,
+            bootloader_timeout: Duration::from_secs(3),
         }
     }
 }
@@ -153,7 +161,10 @@ pub enum DisconnectReason {
 }
 
 impl DisconnectReason {
-    /// Retrying can't help (wrong receiver, unprovisioned, version mismatch).
+    /// Retrying is unlikely to help (wrong receiver, unprovisioned, version
+    /// mismatch). The actor still retries a rejection up to
+    /// [`LinkConfig::fatal_rejects`] times in a row, since a plaintext
+    /// Reject can be forged; [`LinkEvent::Stopped`] marks when it gave up.
     pub fn is_fatal(&self) -> bool {
         matches!(
             self,
@@ -211,6 +222,7 @@ enum Cmd {
     ReleaseAll,
     Identify,
     Sync(oneshot::Sender<Result<u32>>),
+    EnterBootloader(oneshot::Sender<Result<()>>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -243,6 +255,8 @@ impl Link {
             sync_next: 1,
             sync_unsent: Vec::new(),
             sync_awaiting: Vec::new(),
+            boot_unsent: None,
+            boot_awaiting: None,
             shutdown: None,
             commands_closed: false,
         };
@@ -413,6 +427,29 @@ impl LinkHandle {
         Ok(())
     }
 
+    /// Ask the receiver to reboot into its bootloader (UF2 drive / Nordic
+    /// DFU) for a firmware update: the sealed `EnterBootloader`, the only
+    /// way in on release firmware. Resolves once the receiver acknowledges
+    /// (it resets right after, so the link then drops; call
+    /// [`shutdown`](Self::shutdown) rather than letting it reconnect).
+    ///
+    /// The bootloader mounts on whatever computer the dongle is plugged
+    /// into and exposes its flash, key page included. Only call this when
+    /// the dongle is plugged into *this* computer.
+    pub async fn enter_bootloader(&self) -> Result<()> {
+        let _g = self.op_lock.lock().await;
+        if !self.is_active() {
+            return Err(LinkError::NotActive);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(Cmd::EnterBootloader(tx)).map_err(|_| LinkError::Stopped)?;
+        match timeout(self.cfg.bootloader_timeout, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err(LinkError::Stopped),
+            Err(_) => Err(LinkError::Timeout("receiver did not acknowledge EnterBootloader")),
+        }
+    }
+
     /// Send `ReleaseAll`, disconnect and stop the actor. Waits up to 2 s.
     pub async fn shutdown(&self) {
         let (tx, rx) = oneshot::channel();
@@ -452,6 +489,8 @@ struct Core {
     sync_next: u32,
     sync_unsent: Vec<oneshot::Sender<Result<u32>>>,
     sync_awaiting: Vec<(u32, oneshot::Sender<Result<u32>>)>,
+    boot_unsent: Option<oneshot::Sender<Result<()>>>,
+    boot_awaiting: Option<oneshot::Sender<Result<()>>>,
     shutdown: Option<oneshot::Sender<()>>,
     commands_closed: bool,
 }
@@ -471,6 +510,8 @@ impl<C: Connector> Actor<C> {
     async fn run(mut self) {
         let mut attempt = 0u32;
         let mut backoff = self.core.cfg.backoff_min;
+        // Consecutive "fatal" rejections since the last active session.
+        let mut rejects = 0u32;
         loop {
             if self.core.stopping() {
                 break;
@@ -478,16 +519,34 @@ impl<C: Connector> Actor<C> {
             attempt += 1;
             self.core.emit(LinkEvent::Connecting { attempt });
             let (reason, was_active) = self.session().await;
+            if !was_active && !matches!(reason, DisconnectReason::ConnectFailed(_) | DisconnectReason::Shutdown) {
+                // Maybe we talked to the wrong peripheral: rescan next time.
+                self.connector.session_failed();
+            }
             let c = &mut self.core;
             let _ = c.active.send(false);
             c.fail_syncs();
             log::info!("link session ended: {reason}");
             c.emit(LinkEvent::Disconnected(reason.clone()));
-            if reason.is_fatal() {
-                if reason != DisconnectReason::Shutdown {
-                    c.emit(LinkEvent::Error(reason.to_string()));
-                }
+            if was_active {
+                rejects = 0;
+            }
+            if reason == DisconnectReason::Shutdown {
                 break;
+            }
+            let fatal = reason.is_fatal();
+            if fatal {
+                rejects += 1;
+                let give_up = rejects >= c.cfg.fatal_rejects.max(1);
+                let tail = if give_up {
+                    String::new()
+                } else {
+                    format!(" (attempt {rejects} of {}; retrying in case it was forged)", c.cfg.fatal_rejects)
+                };
+                c.emit(LinkEvent::Error(format!("{reason}{tail}")));
+                if give_up {
+                    break;
+                }
             }
             if !c.cfg.reconnect || c.stopping() {
                 break;
@@ -497,7 +556,7 @@ impl<C: Connector> Actor<C> {
                 backoff = c.cfg.backoff_min;
             }
             let mut wait = backoff;
-            if reason == DisconnectReason::Rejected(RejectReason::RateLimited) {
+            if fatal || reason == DisconnectReason::Rejected(RejectReason::RateLimited) {
                 wait = wait.max(c.cfg.rate_limited_backoff);
             }
             c.idle_for(wait).await;
@@ -573,6 +632,9 @@ impl Core {
             Some(Cmd::Sync(tx)) => {
                 let _ = tx.send(Err(LinkError::NotActive));
             }
+            Some(Cmd::EnterBootloader(tx)) => {
+                let _ = tx.send(Err(LinkError::NotActive));
+            }
             Some(Cmd::MouseDirty) => self.discard_mouse(),
             Some(c) => self.apply(c),
         }
@@ -616,6 +678,11 @@ impl Core {
             Cmd::Identify => w.identify = true,
             Cmd::MouseDirty => {} // pulled in pump()
             Cmd::Sync(tx) => self.sync_unsent.push(tx),
+            Cmd::EnterBootloader(tx) => {
+                if let Some(old) = self.boot_unsent.replace(tx) {
+                    let _ = old.send(Err(LinkError::Stopped));
+                }
+            }
             Cmd::Shutdown(tx) => self.shutdown = Some(tx),
         }
     }
@@ -625,6 +692,9 @@ impl Core {
             let _ = tx.send(Err(LinkError::NotActive));
         }
         for (_, tx) in self.sync_awaiting.drain(..) {
+            let _ = tx.send(Err(LinkError::NotActive));
+        }
+        for tx in [self.boot_unsent.take(), self.boot_awaiting.take()].into_iter().flatten() {
             let _ = tx.send(Err(LinkError::NotActive));
         }
     }
@@ -747,6 +817,11 @@ impl Core {
             let msg = if w.release_all {
                 w.release_all = false;
                 HostMsg::ReleaseAll
+            } else if let Some(b) = self.boot_unsent.take() {
+                if let Some(old) = self.boot_awaiting.replace(b) {
+                    let _ = old.send(Err(LinkError::Stopped));
+                }
+                HostMsg::EnterBootloader
             } else if w.kb_dirty {
                 w.kb_dirty = false;
                 self.stats.keyboard.fetch_add(1, Ordering::Relaxed);
@@ -793,6 +868,14 @@ impl Core {
     }
 
     fn on_device_frame(&mut self, host: &mut HostEndpoint, f: &mut [u8]) -> Result<(), DisconnectReason> {
+        // The receiver sends plaintext handshake frames (Challenge / Reject)
+        // only in answer to a Hello, never in an active session, so one
+        // arriving now is forged or stale. Drop it before the endpoint sees
+        // it (it would reset the session).
+        if f.first() == Some(&KIND_HANDSHAKE) {
+            log::warn!("ignoring unauthenticated handshake frame during an active session");
+            return Ok(());
+        }
         let mut out = [0u8; MAX_FRAME_LEN];
         match host.on_frame(f, &mut out) {
             Ok(p) => {
@@ -810,6 +893,12 @@ impl Core {
                             let _ = tx.send(Ok(n));
                         }
                         self.emit(LinkEvent::SyncAck(n));
+                    }
+                    Some(DeviceMsg::EnteringBootloader) => {
+                        log::info!("receiver is rebooting into its bootloader");
+                        if let Some(tx) = self.boot_awaiting.take() {
+                            let _ = tx.send(Ok(()));
+                        }
                     }
                     Some(DeviceMsg::Confirm) | None => {}
                 }

@@ -5,19 +5,30 @@
 //! protocol logic lives in `hidcast_proto::session::DeviceEndpoint`; this
 //! module is transport glue plus the receiver-side policy:
 //!
-//! - decoded HID messages go to `cmd::HID_CMDS`; every valid frame of an
+//! - decoded HID messages go to `cmd::submit`, tagged with the release epoch
+//!   current when their frame was authenticated; every valid frame of an
 //!   active session feeds the link failsafe; disconnect / session error /
-//!   abandoned handshake → `link_lost()` (release all) and a session reset;
-//! - handshake rate limiting (5 failures in 60 s → Hellos are answered with
-//!   `Reject(RateLimited)` for 30 s) and disconnecting centrals that keep
-//!   sending garbage;
+//!   abandoned handshake → `link_lost()` (synchronous release all, which also
+//!   voids anything still queued) and a session reset;
+//! - connection hygiene (only one central can be connected, so a squatter
+//!   must not keep it): a central must complete the handshake within
+//!   `HANDSHAKE_TIMEOUT` of connecting (or of a re-Hello), may try at most
+//!   `HELLOS_PER_CONN` handshakes per connection, and is dropped after
+//!   `GARBAGE_DISCONNECT` bad frames. Advertising resumes right after;
+//! - a short global backoff (`AUTH_BACKOFF`) only after real authentication
+//!   failures (bad Confirm / bad MAC), never for wrong-dev_id Hellos, so an
+//!   attacker can't lock the owner out for long;
+//! - the sealed `EnterBootloader` (the only way into the bootloader in
+//!   release builds);
 //! - keyboard LED and USB status changes are pushed to the host.
 //!
 //! Advertising: flags + 128-bit service UUID in the advertisement; the
-//! manufacturer data (salted PSK tag, re-randomised at boot and every 15 min)
-//! and the generic name "HIDCast" in the scan response (both together don't
-//! fit in 31 bytes next to the UUID). The random static address is also
-//! fresh every boot.
+//! manufacturer data (salted PSK tag) and the generic name "HIDCast" in the
+//! scan response (both together don't fit in 31 bytes next to the UUID).
+//! The salt is fresh for every advertising run and both it and the random
+//! static address are re-randomised at boot and every `SALT_ROTATE` while
+//! advertising (never during a connection), so the receiver can't be tracked
+//! across rotations.
 
 use core::cell::{Cell, RefCell};
 
@@ -32,7 +43,8 @@ use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use hidcast_proto::adv;
-use hidcast_proto::frame::{KIND_HANDSHAKE, MAX_FRAME_LEN, MIN_ATT_MTU, decode_handshake, encode_handshake};
+use hidcast_proto::crypto::CryptoError;
+use hidcast_proto::frame::{FrameError, KIND_HANDSHAKE, MAX_FRAME_LEN, MIN_ATT_MTU, encode_handshake};
 use hidcast_proto::msg::{DeviceMsg, HandshakeD2H, HostMsg, NONCE_LEN, RejectReason};
 use hidcast_proto::session::{DeviceEndpoint, SessionError};
 use nrf_sdc::mpsl::{self, MultiprotocolServiceLayer};
@@ -40,10 +52,10 @@ use nrf_sdc::{self as sdc, SoftdeviceController};
 use static_cell::StaticCell;
 use trouble_host::prelude::*;
 
-use crate::cmd::{self, HID_CMDS, HidCommand};
+use crate::cmd::{self, HidCommand};
 use crate::led::{self, Link};
 use crate::rng::{self, HwRng};
-use crate::{keypage, usb};
+use crate::{board, keypage, usb};
 
 type Ctrl = SoftdeviceController<'static>;
 type Pool = DefaultPacketPool;
@@ -53,18 +65,27 @@ type BleStack = Stack<'static, Ctrl, Pool>;
 /// GAP device name. Deliberately generic: nothing that identifies the site.
 const DEVICE_NAME: &str = "HIDCast";
 
-/// Re-randomise the advertising salt this often while advertising.
+/// Re-randomise the advertising salt and address this often while advertising.
 const SALT_ROTATE: Duration = Duration::from_secs(15 * 60);
 const ADV_INTERVAL_MIN: Duration = Duration::from_millis(100);
 const ADV_INTERVAL_MAX: Duration = Duration::from_millis(150);
 
-/// Hello → Confirm must complete within this time.
+/// Connect (or re-Hello) → active session must complete within this time,
+/// or the central is disconnected.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
-const FAIL_WINDOW: Duration = Duration::from_secs(60);
-const FAIL_LIMIT: usize = 5;
-const LOCKOUT: Duration = Duration::from_secs(30);
+/// Handshake attempts (Hellos) allowed per connection.
+const HELLOS_PER_CONN: u8 = 3;
+/// After a real authentication failure, Hellos are answered with
+/// `Reject(RateLimited)` for this long (all connections).
+const AUTH_BACKOFF: Duration = Duration::from_secs(1);
 /// Bad frames on one connection before we drop the central.
 const GARBAGE_DISCONNECT: u8 = 4;
+/// After asking the controller to disconnect, give up waiting for the
+/// Disconnected event after this long and go back to advertising.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
+/// EnterBootloader: time for the ack notification (and the all-up report)
+/// to go out before the reset.
+const BOOTLOADER_ACK_DELAY: Duration = Duration::from_millis(300);
 /// SyncAck waits at most this long for the HID queues to drain.
 const SYNC_DRAIN_MAX: Duration = Duration::from_millis(100);
 const IDENTIFY_MS: u32 = 2000;
@@ -236,10 +257,8 @@ async fn ble_task(sdc: Ctrl) -> ! {
     static SERVER: StaticCell<Server<'static>> = StaticCell::new();
     static LINK: StaticCell<RefCell<LinkState>> = StaticCell::new();
 
-    // Fresh random static address every boot (two MSBs set).
-    let mut addr = [0u8; 6];
-    rng::fill(&mut addr).await;
-    addr[5] |= 0xC0;
+    // Fresh random static address every boot.
+    let addr = random_static_addr().await;
 
     let stack: &'static BleStack = STACK.init(
         trouble_host::new(sdc, RESOURCES.init(HostResources::new())).set_random_address(Address::random(addr)).build(),
@@ -269,11 +288,19 @@ async fn ble_task(sdc: Ctrl) -> ! {
         }
     };
     let app = async {
+        let mut rotate_addr = false;
         loop {
+            if core::mem::take(&mut rotate_addr) {
+                rotate_address(stack).await;
+            }
             led::set_link(Link::Advertising);
             let conn = match advertise(&mut peripheral, server).await {
                 Ok(Some(conn)) => conn,
-                Ok(None) => continue, // salt rotation
+                Ok(None) => {
+                    // Rotation due: new address now, new salt in advertise().
+                    rotate_addr = true;
+                    continue;
+                }
                 Err(()) => {
                     led::set_link(Link::Idle);
                     Timer::after_secs(1).await;
@@ -285,10 +312,37 @@ async fn ble_task(sdc: Ctrl) -> ! {
             led::set_link(Link::Connected);
             serve(stack, server, &conn, link).await;
             crate::dlog!("ble: disconnected");
-            link.borrow_mut().end_session(Instant::now());
+            link.borrow_mut().end_session();
         }
     };
     match join(run, app).await {}
+}
+
+/// Random static address: 48 random bits with the two MSBs set (Core 5.4
+/// Vol 6 Part B §1.3.2.1).
+async fn random_static_addr() -> [u8; 6] {
+    let mut addr = [0u8; 6];
+    rng::fill(&mut addr).await;
+    addr[5] |= 0xC0;
+    addr
+}
+
+/// Switch to a fresh random static address. Only while not advertising and
+/// not connected: the controller refuses (Command Disallowed) while the
+/// previous advertising set is still being stopped, so retry briefly; on
+/// failure the old address stays.
+async fn rotate_address(stack: &'static BleStack) {
+    use bt_hci::cmd::le::LeSetRandomAddr;
+    use bt_hci::param::BdAddr;
+    let addr = random_static_addr().await;
+    for _ in 0..20 {
+        if stack.command(LeSetRandomAddr::new(BdAddr::new(addr))).await.is_ok() {
+            crate::dlog!("ble: address rotated");
+            return;
+        }
+        Timer::after_millis(25).await;
+    }
+    crate::dlog!("ble: address rotation failed; keeping the old one");
 }
 
 /// Advertise until a central connects (`Some`) or the salt is due for
@@ -352,65 +406,42 @@ async fn advertise(
 
 // ------------------------------------------------------------ link policy
 
-/// Sliding-window handshake failure counter.
-struct RateLimiter {
-    fails: [Option<Instant>; FAIL_LIMIT],
-    next: usize,
-    locked_until: Option<Instant>,
-}
-
-impl RateLimiter {
-    const fn new() -> Self {
-        Self { fails: [None; FAIL_LIMIT], next: 0, locked_until: None }
-    }
-
-    fn record_failure(&mut self, now: Instant) {
-        self.fails[self.next] = Some(now);
-        self.next = (self.next + 1) % FAIL_LIMIT;
-        let all_recent = self.fails.iter().all(|f| matches!(f, Some(t) if now.duration_since(*t) <= FAIL_WINDOW));
-        if all_recent {
-            crate::dlog!("ble: rate limited");
-            self.locked_until = Some(now + LOCKOUT);
-            self.fails = [None; FAIL_LIMIT];
-        }
-    }
-
-    fn locked(&mut self, now: Instant) -> bool {
-        match self.locked_until {
-            Some(t) if now < t => true,
-            Some(_) => {
-                self.locked_until = None;
-                false
-            }
-            None => false,
-        }
-    }
-}
-
-/// Session state that outlives connections (the rate limiter must survive a
-/// reconnecting attacker).
+/// Session state that outlives connections.
 struct LinkState {
     ep: DeviceEndpoint,
     provisioned: bool,
-    /// When we sent a Challenge that hasn't been confirmed yet.
-    challenge_at: Option<Instant>,
-    limiter: RateLimiter,
+    /// Hellos are refused until then (set by real authentication failures).
+    backoff_until: Option<Instant>,
 }
 
 impl LinkState {
     fn new() -> Self {
         let key = keypage::get().as_ref().ok().cloned();
-        Self { provisioned: key.is_some(), ep: DeviceEndpoint::new(key), challenge_at: None, limiter: RateLimiter::new() }
+        Self { provisioned: key.is_some(), ep: DeviceEndpoint::new(key), backoff_until: None }
     }
 
-    /// Tear down the session: release everything on the target, forget keys,
-    /// and count an unfinished handshake as a failure.
-    fn end_session(&mut self, now: Instant) {
+    /// Tear down the session: release everything on the target (right now,
+    /// voiding anything still queued) and forget the session keys.
+    fn end_session(&mut self) {
         cmd::link_lost();
         self.ep.reset();
-        if self.challenge_at.take().is_some() {
-            self.limiter.record_failure(now);
+    }
+
+    fn backing_off(&mut self, now: Instant) -> bool {
+        match self.backoff_until {
+            Some(t) if now < t => true,
+            Some(_) => {
+                self.backoff_until = None;
+                false
+            }
+            None => false,
         }
+    }
+
+    /// A Confirm or in-session frame failed authentication.
+    fn auth_failed(&mut self, now: Instant) {
+        crate::dlog!("ble: authentication failure; backing off");
+        self.backoff_until = Some(now + AUTH_BACKOFF);
     }
 }
 
@@ -425,6 +456,12 @@ struct Ctx<'a> {
     sync_q: Channel<NoopRawMutex, u32, 8>,
     activated: Signal<NoopRawMutex, ()>,
     garbage: Cell<u8>,
+    /// Handshake attempts on this connection.
+    hellos: Cell<u8>,
+    /// The session must be active by then (None while it is).
+    deadline: Cell<Option<Instant>>,
+    /// When we asked the controller to disconnect.
+    closing: Cell<Option<Instant>>,
 }
 
 impl Ctx<'_> {
@@ -442,12 +479,30 @@ impl Ctx<'_> {
         self.notify(&out[..n]).await;
     }
 
+    async fn send_handshake(&self, msg: &HandshakeD2H) {
+        let _g = self.tx_lock.lock().await;
+        let mut out = [0u8; MAX_FRAME_LEN];
+        if let Ok(f) = encode_handshake(msg, &mut out) {
+            let n = f.len();
+            self.notify(&out[..n]).await;
+        }
+    }
+
+    /// Drop the central (idempotent). `serve` returns once the controller
+    /// reports the disconnect, or after `CLOSE_GRACE` at the latest.
+    fn close(&self) {
+        if self.closing.get().is_none() {
+            self.closing.set(Some(Instant::now()));
+            self.conn.raw().disconnect();
+        }
+    }
+
     fn garbage(&self) {
         let n = self.garbage.get().saturating_add(1);
         self.garbage.set(n);
         if n >= GARBAGE_DISCONNECT {
             crate::dlog!("ble: too much garbage, disconnecting");
-            self.conn.raw().disconnect();
+            self.close();
         }
     }
 }
@@ -461,6 +516,11 @@ async fn serve(stack: &'static BleStack, server: &'static Server<'static>, conn:
         sync_q: Channel::new(),
         activated: Signal::new(),
         garbage: Cell::new(0),
+        hellos: Cell::new(0),
+        // Counted from the connection, so a central that never writes is
+        // dropped too.
+        deadline: Cell::new(Some(Instant::now() + HANDSHAKE_TIMEOUT)),
+        closing: Cell::new(None),
     };
     select(inbound(&ctx), join(outbound(&ctx), tune_link(stack, conn))).await;
 }
@@ -517,27 +577,30 @@ async fn inbound(ctx: &Ctx<'_>) {
 }
 
 async fn on_frame(ctx: &Ctx<'_>, frame: &mut [u8]) {
-    let now = Instant::now();
     let is_hello = frame[0] == KIND_HANDSHAKE;
     let mut nonce = [0u8; NONCE_LEN];
     let mut out = [0u8; MAX_FRAME_LEN];
 
     if is_hello {
         // A Hello always restarts the handshake: end any current session.
-        let (locked, provisioned) = {
+        let (backoff, provisioned) = {
             let mut l = ctx.link.borrow_mut();
-            l.end_session(now);
-            (l.limiter.locked(now), l.provisioned)
+            l.end_session();
+            (l.backing_off(Instant::now()), l.provisioned)
         };
         led::set_link(Link::Connected);
-        if locked {
-            let _g = ctx.tx_lock.lock().await;
-            if let Ok(f) = encode_handshake(&HandshakeD2H::Reject(RejectReason::RateLimited), &mut out) {
-                let n = f.len();
-                ctx.notify(&out[..n]).await;
-            }
-            ctx.garbage();
+        let n = ctx.hellos.get().saturating_add(1);
+        ctx.hellos.set(n);
+        if backoff || n > HELLOS_PER_CONN {
+            crate::dlog!("ble: refusing Hello (backoff {}, attempt {})", backoff, n);
+            ctx.send_handshake(&HandshakeD2H::Reject(RejectReason::RateLimited)).await;
+            ctx.close();
             return;
+        }
+        // A re-Hello after an active session gets a fresh deadline; the
+        // attempt limit above bounds how often that can happen.
+        if ctx.deadline.get().is_none() {
+            ctx.deadline.set(Some(Instant::now() + HANDSHAKE_TIMEOUT));
         }
         // Only a provisioned receiver can answer with a Challenge, which is
         // the only path that consumes the nonce (rejections never do).
@@ -552,17 +615,11 @@ async fn on_frame(ctx: &Ctx<'_>, frame: &mut [u8]) {
     let res = ctx.link.borrow_mut().ep.on_frame(frame, &nonce, &mut out);
     match res {
         Ok(p) => {
-            if is_hello {
-                let mut l = ctx.link.borrow_mut();
-                match decode_handshake::<HandshakeD2H>(&out[..p.reply_len]) {
-                    Ok(HandshakeD2H::Challenge { .. }) => l.challenge_at = Some(now),
-                    // Wrong dev_id: someone probing with a different key.
-                    Ok(HandshakeD2H::Reject(RejectReason::UnknownDevice)) => l.limiter.record_failure(now),
-                    _ => {}
-                }
-            }
+            // The epoch this frame was accepted in: if the link is lost or
+            // the watchdog fires before its command is queued, it's dropped.
+            let epoch = cmd::epoch();
             if p.became_active {
-                ctx.link.borrow_mut().challenge_at = None;
+                ctx.deadline.set(None);
                 ctx.garbage.set(0);
                 led::set_link(Link::SessionActive);
                 crate::dlog!("ble: session active");
@@ -578,21 +635,26 @@ async fn on_frame(ctx: &Ctx<'_>, frame: &mut [u8]) {
                 ctx.activated.signal(());
             }
             if let Some(msg) = p.msg {
-                handle_msg(ctx, msg).await;
+                handle_msg(ctx, msg, epoch).await;
             }
         }
-        Err(_e) => {
+        Err(e) => {
             drop(_g);
-            crate::dlog!("ble: session error {:?}", _e);
+            crate::dlog!("ble: session error {:?}", e);
             {
                 let mut l = ctx.link.borrow_mut();
-                let was_active = l.ep.is_active();
-                // Counts a failed Confirm (wrong PSK) as a handshake failure.
-                l.end_session(now);
-                // Forged / replayed / undecodable frames inside a session.
-                if was_active && !matches!(_e, SessionError::UnexpectedMessage) {
-                    l.limiter.record_failure(now);
+                l.end_session();
+                // Only real authentication failures (a Confirm or in-session
+                // frame with a bad MAC) back off; replays, garbage and
+                // out-of-state frames just count as garbage.
+                if matches!(e, SessionError::Frame(FrameError::Crypto(CryptoError::Auth))) {
+                    l.auth_failed(Instant::now());
                 }
+            }
+            // The session is gone; the central must start over within the
+            // usual time.
+            if ctx.deadline.get().is_none() {
+                ctx.deadline.set(Some(Instant::now() + HANDSHAKE_TIMEOUT));
             }
             led::set_link(Link::Connected);
             led::auth_failure();
@@ -601,22 +663,44 @@ async fn on_frame(ctx: &Ctx<'_>, frame: &mut [u8]) {
     }
 }
 
-async fn handle_msg(ctx: &Ctx<'_>, msg: HostMsg) {
+async fn handle_msg(ctx: &Ctx<'_>, msg: HostMsg, epoch: u32) {
     match msg {
         HostMsg::Heartbeat | HostMsg::Confirm => {}
         // Never dropped: the host's send() fails without the SyncAck. Back-
         // pressures inbound only if 8 Syncs are already pending.
         HostMsg::Sync(n) => ctx.sync_q.send(n).await,
         HostMsg::Identify => led::identify(IDENTIFY_MS),
+        HostMsg::EnterBootloader => enter_bootloader(ctx).await,
         m => {
             if let Some(c) = HidCommand::from_host_msg(&m) {
-                HID_CMDS.send(c).await;
+                cmd::submit(epoch, c).await;
             }
         }
     }
 }
 
-/// Device → host: LED state, USB status, SyncAck; plus the handshake timeout.
+/// Sealed `EnterBootloader` from an authenticated host: ack, release
+/// everything, drop the link, reset into the bootloader. Never returns.
+async fn enter_bootloader(ctx: &Ctx<'_>) -> ! {
+    crate::dlog!("ble: EnterBootloader");
+    ctx.send(DeviceMsg::EnteringBootloader).await;
+    ctx.link.borrow_mut().end_session();
+    // Let the all-up reports reach USB and the ack go out over the air.
+    let _ = with_timeout(SYNC_DRAIN_MAX, async {
+        while !cmd::hid_drained() {
+            Timer::after_millis(1).await;
+        }
+    })
+    .await;
+    Timer::after(BOOTLOADER_ACK_DELAY).await;
+    ctx.conn.raw().disconnect();
+    Timer::after_millis(100).await;
+    board::reset_to_bootloader()
+}
+
+/// Device → host: LED state, USB status, SyncAck; plus the handshake
+/// deadline and the disconnect grace period. Returns when the connection
+/// should be abandoned.
 async fn outbound(ctx: &Ctx<'_>) {
     loop {
         let tick = Timer::after_millis(250);
@@ -641,13 +725,18 @@ async fn outbound(ctx: &Ctx<'_>) {
                 ctx.send(DeviceMsg::Leds(usb::hid::KB_LEDS.load(core::sync::atomic::Ordering::Relaxed))).await;
             }
             Either4::Fourth(Either::Second(())) => {
+                // `now` is taken here, after the await: never older than the
+                // stored instants (saturating math anyway).
                 let now = Instant::now();
-                let mut l = ctx.link.borrow_mut();
-                if matches!(l.challenge_at, Some(t) if now.duration_since(t) > HANDSHAKE_TIMEOUT) {
-                    crate::dlog!("ble: handshake timed out");
-                    l.end_session(now);
-                    drop(l);
-                    ctx.garbage();
+                if let Some(t) = ctx.closing.get() {
+                    if now.saturating_duration_since(t) > CLOSE_GRACE {
+                        crate::dlog!("ble: no disconnect event; abandoning the connection");
+                        return;
+                    }
+                } else if matches!(ctx.deadline.get(), Some(t) if now >= t) {
+                    crate::dlog!("ble: no session within the handshake timeout; disconnecting");
+                    ctx.link.borrow_mut().end_session();
+                    ctx.close();
                 }
             }
         }

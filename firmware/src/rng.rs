@@ -4,16 +4,22 @@
 //! is enabled so every byte is usable as key material. The peripheral runs
 //! continuously and each consumer takes whole bytes off `VALUE`.
 //!
-//! Two consumers share it without a lock:
-//! - the SDC calls its rand callback only from `mpsl_low_priority_process`,
-//!   i.e. from the MPSL task in thread mode, and never yields inside it;
-//! - the BLE session task draws handshake nonces / advertising salts, also in
-//!   thread mode, yielding only *between* bytes.
+//! Two consumers share it:
+//! - the SDC's `rand_poll` callback. Per `sdc_soc.h` it "will be executed in
+//!   the same context as `mpsl_low_priority_process`", and nrf-mpsl 0.4 calls
+//!   that only from `MultiprotocolServiceLayer::run()` (our MPSL task, thread
+//!   mode); the EGU0_SWI0 handler just wakes that task. nrf-sdc 0.4 registers
+//!   only `rand_poll` (the old ISR-context `rand_prio_*_get` callbacks were
+//!   removed from the SDC), and HCI commands run in the calling task. So
+//!   today it never runs in interrupt context;
+//! - the BLE session task drawing handshake nonces, salts and addresses, also
+//!   in thread mode, yielding only *between* bytes.
 //!
-//! Nothing touches the RNG from an interrupt, so "read VALUE, then clear
-//! VALRDY" is atomic with respect to the other consumer and no byte is ever
-//! handed out twice (a byte that lands between the read and the clear is
-//! dropped, never duplicated).
+//! Defence in depth anyway: each byte is taken inside a critical section
+//! (nrf-mpsl's, which masks everything but the MPSL's own high-priority
+//! IRQs), so "read VALUE, clear VALRDY" stays atomic even if a future SDC
+//! version called `rand_poll` from an interrupt. No byte is ever handed out
+//! twice: one that lands between the read and the clear is dropped.
 
 use embassy_nrf::Peri;
 use embassy_nrf::pac;
@@ -25,13 +31,15 @@ pub struct HwRng {
 }
 
 fn try_byte() -> Option<u8> {
-    let r = pac::RNG;
-    if r.events_valrdy().read() == 0 {
-        return None;
-    }
-    let v = r.value().read().value();
-    r.events_valrdy().write_value(0);
-    Some(v)
+    critical_section::with(|_| {
+        let r = pac::RNG;
+        if r.events_valrdy().read() == 0 {
+            return None;
+        }
+        let v = r.value().read().value();
+        r.events_valrdy().write_value(0);
+        Some(v)
+    })
 }
 
 impl HwRng {

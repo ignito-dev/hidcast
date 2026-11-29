@@ -31,4 +31,13 @@ pub struct Connection {
 #[async_trait]
 pub trait Connector: Send + 'static {
     async fn connect(&mut self) -> Result<Connection>;
+
+    /// The last connection never reached an active session (handshake
+    /// rejected, failed or timed out). A connector that caches which
+    /// peripheral to use should forget it, so the next [`connect`] rescans
+    /// and can pick a different one (e.g. the real receiver rather than an
+    /// impostor replaying its advertisement). Wrappers must forward this.
+    ///
+    /// [`connect`]: Connector::connect
+    fn session_failed(&mut self) {}
 }

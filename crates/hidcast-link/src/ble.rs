@@ -4,7 +4,7 @@
 //! salt with the PSK, see [`hidcast_proto::adv`]), never by MAC address:
 //! macOS hides addresses and the firmware may use a random one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -79,8 +79,16 @@ pub async fn scan(known: &[(u64, Psk)], timeout: Duration) -> Result<Vec<Found>>
     scan_with(&a, known, timeout, None).await
 }
 
-/// Like [`scan`] on a given adapter; with `stop_on`, returns as soon as that
-/// receiver is seen.
+/// With `stop_on`: keep listening this long after the first match, so every
+/// peripheral claiming to be that receiver is seen and the strongest one can
+/// be picked (advertising interval is 100–150 ms).
+const STOP_SETTLE: Duration = Duration::from_millis(600);
+
+/// Like [`scan`] on a given adapter; with `stop_on`, returns shortly
+/// ([`STOP_SETTLE`]) after that receiver is first seen.
+///
+/// Sorted best first: peripherals heard during this scan before ones only
+/// known from the OS cache, then by RSSI (strongest first).
 pub async fn scan_with(
     adapter: &Adapter,
     known: &[(u64, Psk)],
@@ -91,6 +99,8 @@ pub async fn scan_with(
     adapter.start_scan(ScanFilter { services: vec![SERVICE] }).await?;
     let deadline = Instant::now() + timeout;
     let mut found: HashMap<PeripheralId, Found> = HashMap::new();
+    // Heard from during this scan (not just remembered by the OS).
+    let mut live: HashSet<PeripheralId> = HashSet::new();
 
     // Peripherals the OS already knows about from earlier scans.
     if let Ok(ps) = adapter.peripherals().await {
@@ -98,10 +108,14 @@ pub async fn scan_with(
             consider(&p, known, &mut found).await;
         }
     }
-    let done = |found: &HashMap<PeripheralId, Found>| {
+    let seen_target = |found: &HashMap<PeripheralId, Found>| {
         stop_on.is_some_and(|want| found.values().any(|f| f.kind == FoundKind::Known { dev_id: want }))
     };
-    while !done(&found) {
+    let mut stop_at = deadline;
+    if seen_target(&found) {
+        stop_at = stop_at.min(Instant::now() + STOP_SETTLE);
+    }
+    loop {
         tokio::select! {
             ev = events.next() => {
                 let Some(ev) = ev else { break };
@@ -114,17 +128,21 @@ pub async fn scan_with(
                     _ => continue,
                 };
                 if let Ok(p) = adapter.peripheral(&id).await {
+                    live.insert(id);
                     consider(&p, known, &mut found).await;
+                    if stop_at == deadline && seen_target(&found) {
+                        stop_at = deadline.min(Instant::now() + STOP_SETTLE);
+                    }
                 }
             }
-            _ = sleep_until(deadline) => break,
+            _ = sleep_until(stop_at) => break,
         }
     }
     if let Err(e) = adapter.stop_scan().await {
         log::debug!("stop_scan: {e}");
     }
     let mut v: Vec<Found> = found.into_values().collect();
-    v.sort_by_key(|f| std::cmp::Reverse(f.rssi.unwrap_or(i16::MIN)));
+    v.sort_by_key(|f| std::cmp::Reverse((live.contains(&f.id), f.rssi.unwrap_or(i16::MIN))));
     Ok(v)
 }
 
@@ -157,11 +175,21 @@ async fn consider(p: &Peripheral, known: &[(u64, Psk)], found: &mut HashMap<Peri
 // --------------------------------------------------------------- connector ---
 
 /// Connects to one known receiver, rescanning for it whenever needed.
+///
+/// Anyone can replay a receiver's advertisement (the tag proves nothing
+/// until the handshake), so the cached peripheral is dropped after any
+/// connection that didn't reach an active session
+/// ([`Connector::session_failed`]), and the next scan prefers the strongest
+/// match other than the one that just failed.
 pub struct BleConnector {
     adapter: Adapter,
     dev_id: u64,
     psk: Psk,
     peripheral: Option<PeripheralId>,
+    /// The peripheral handed out by the last `connect`.
+    last: Option<PeripheralId>,
+    /// The last peripheral whose session failed: tried last.
+    avoid: Option<PeripheralId>,
     /// How long each connect attempt scans for the receiver (default 10 s).
     pub scan_timeout: Duration,
 }
@@ -172,7 +200,7 @@ impl BleConnector {
     }
 
     pub fn with_adapter(adapter: Adapter, dev_id: u64, psk: Psk) -> Self {
-        Self { adapter, dev_id, psk, peripheral: None, scan_timeout: Duration::from_secs(10) }
+        Self { adapter, dev_id, psk, peripheral: None, last: None, avoid: None, scan_timeout: Duration::from_secs(10) }
     }
 
     /// Skip the first scan: use a peripheral already found by [`scan`].
@@ -188,10 +216,17 @@ impl BleConnector {
             return Ok(p);
         }
         let found = scan_with(&self.adapter, &[(self.dev_id, self.psk)], self.scan_timeout, Some(self.dev_id)).await?;
-        let f = found
-            .into_iter()
-            .find(|f| f.kind == FoundKind::Known { dev_id: self.dev_id })
-            .ok_or(LinkError::NotFound)?;
+        let mut matches: Vec<Found> =
+            found.into_iter().filter(|f| f.kind == FoundKind::Known { dev_id: self.dev_id }).collect();
+        if matches.len() > 1 {
+            log::warn!(
+                "{} peripherals advertise this receiver's tag (one may be replaying it); trying the strongest",
+                matches.len()
+            );
+        }
+        // Already sorted best first; the one that just failed goes last.
+        matches.sort_by_key(|f| Some(&f.id) == self.avoid.as_ref());
+        let f = matches.into_iter().next().ok_or(LinkError::NotFound)?;
         self.peripheral = Some(f.id.clone());
         Ok(self.adapter.peripheral(&f.id).await?)
     }
@@ -257,6 +292,7 @@ impl BleConnector {
 impl Connector for BleConnector {
     async fn connect(&mut self) -> Result<Connection> {
         let p = self.find().await?;
+        self.last = Some(p.id());
         match self.open(&p).await {
             Ok(c) => Ok(c),
             Err(e) => {
@@ -266,6 +302,11 @@ impl Connector for BleConnector {
                 Err(e)
             }
         }
+    }
+
+    fn session_failed(&mut self) {
+        self.peripheral = None;
+        self.avoid = self.last.take();
     }
 }
 

@@ -21,8 +21,11 @@ pub mod request {
     /// IN: postcard-encoded [`super::DeviceInfo`].
     pub const GET_INFO: u8 = 0x01;
     /// OUT, no data: reboot into the board's bootloader (UF2 / DFU).
-    /// Firmware only honours this within [`super::ENTER_BOOTLOADER_WINDOW_MS`]
-    /// of enumeration.
+    /// **Dev firmware only** ([`super::Flavor::Dev`]); release firmware
+    /// stalls it, because whoever is on USB (normally the target PC) could
+    /// otherwise read the key page from the bootloader's `CURRENT.UF2`.
+    /// Release firmware enters the bootloader only on the sealed
+    /// [`crate::msg::HostMsg::EnterBootloader`] over an authenticated link.
     pub const ENTER_BOOTLOADER: u8 = 0x02;
     /// OUT, no data: blink the LED.
     pub const IDENTIFY: u8 = 0x03;
@@ -31,7 +34,52 @@ pub mod request {
     pub const TEST_TYPE: u8 = 0x10;
 }
 
+/// No longer used by the firmware (the 30 s plug-in window reopened on
+/// every power cycle, which the target PC controls). Kept for older code.
 pub const ENTER_BOOTLOADER_WINDOW_MS: u32 = 30_000;
+
+/// Firmware build flavor, see `firmware/build.sh`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Flavor {
+    /// Test helpers on, USB `ENTER_BOOTLOADER` accepted at any time, panic
+    /// reboots into the bootloader. **Not for deployment**: the target PC can
+    /// reach the bootloader (and with it the key page).
+    Dev,
+    /// For deployment: the bootloader is reachable only over an
+    /// authenticated BLE session (or by double-tapping RST).
+    Release,
+}
+
+/// The firmware embeds `FLAVOR_MARKER` followed by `dev` or `release` and a
+/// NUL in its image, so the host can tell a dev image apart before flashing
+/// it (see `FlashImage::flavor`).
+pub const FLAVOR_MARKER: &[u8] = b"HIDCAST-FLAVOR:";
+
+impl Flavor {
+    /// Find the flavor marker in a firmware image.
+    pub fn from_image_bytes(data: &[u8]) -> Option<Self> {
+        let i = data.windows(FLAVOR_MARKER.len()).position(|w| w == FLAVOR_MARKER)?;
+        let rest = &data[i + FLAVOR_MARKER.len()..];
+        let end = rest.iter().take(16).position(|&b| b == 0)?;
+        core::str::from_utf8(&rest[..end]).ok().and_then(Self::parse)
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Flavor::Dev => "dev",
+            Flavor::Release => "release",
+        }
+    }
+
+    /// Parse "dev" / "release" (e.g. the `hidcast-<board>.flavor` file).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "dev" => Some(Flavor::Dev),
+            "release" => Some(Flavor::Release),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
@@ -43,6 +91,39 @@ pub struct DeviceInfo {
     pub dev_id: Option<u64>,
     /// Why the receiver last (re)started.
     pub last_reset: ResetInfo,
+    /// Build flavor. Appended last so older hosts (which ignore trailing
+    /// bytes) still decode this; `None` when read from older firmware that
+    /// doesn't send it (see [`DeviceInfo::decode`]).
+    pub flavor: Option<Flavor>,
+}
+
+impl DeviceInfo {
+    /// Decode a `GET_INFO` reply, accepting firmware from before `flavor`
+    /// existed (the field is then `None`).
+    pub fn decode(data: &[u8]) -> Result<Self, postcard::Error> {
+        #[derive(Deserialize)]
+        struct Legacy {
+            proto: u8,
+            fw_version: (u8, u8, u8),
+            board: heapless::String<24>,
+            dev_id: Option<u64>,
+            last_reset: ResetInfo,
+        }
+        match postcard::from_bytes::<DeviceInfo>(data) {
+            Ok(i) => Ok(i),
+            Err(e) => match postcard::from_bytes::<Legacy>(data) {
+                Ok(l) => Ok(DeviceInfo {
+                    proto: l.proto,
+                    fw_version: l.fw_version,
+                    board: l.board,
+                    dev_id: l.dev_id,
+                    last_reset: l.last_reset,
+                    flavor: None,
+                }),
+                Err(_) => Err(e),
+            },
+        }
+    }
 }
 
 /// Cause of the last reset, captured by the firmware at boot.
@@ -85,3 +166,57 @@ impl ResetInfo {
 }
 
 pub const DEVICE_INFO_MAX_LEN: usize = 64;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(flavor: Option<Flavor>) -> DeviceInfo {
+        DeviceInfo {
+            proto: 1,
+            fw_version: (0, 1, 0),
+            board: heapless::String::try_from("nicenano").unwrap(),
+            dev_id: Some(u64::MAX),
+            last_reset: ResetInfo { resetreas: u32::MAX, panic: true },
+            flavor,
+        }
+    }
+
+    #[test]
+    fn device_info_fits_and_roundtrips() {
+        let mut buf = [0u8; DEVICE_INFO_MAX_LEN];
+        let i = info(Some(Flavor::Release));
+        let enc = postcard::to_slice(&i, &mut buf).unwrap();
+        assert_eq!(DeviceInfo::decode(enc).unwrap(), i);
+    }
+
+    #[test]
+    fn decodes_legacy_device_info() {
+        // Old firmware: everything up to last_reset, no flavor.
+        let mut buf = [0u8; DEVICE_INFO_MAX_LEN];
+        let full = postcard::to_slice(&info(Some(Flavor::Dev)), &mut buf).unwrap().len();
+        // `Some(Dev)` encodes as [1, 0]: strip those two bytes.
+        let old = &buf[..full - 2];
+        assert_eq!(DeviceInfo::decode(old).unwrap(), info(None));
+    }
+
+    #[test]
+    fn flavor_names() {
+        for f in [Flavor::Dev, Flavor::Release] {
+            assert_eq!(Flavor::parse(f.name()), Some(f));
+        }
+        assert_eq!(Flavor::parse("release\n"), Some(Flavor::Release));
+        assert_eq!(Flavor::parse("x"), None);
+    }
+
+    #[test]
+    fn flavor_marker_in_image() {
+        let mut img = [0xFFu8; 64];
+        img[10..10 + 23].copy_from_slice(b"HIDCAST-FLAVOR:release\0");
+        assert_eq!(Flavor::from_image_bytes(&img), Some(Flavor::Release));
+        img[10..10 + 19].copy_from_slice(b"HIDCAST-FLAVOR:dev\0");
+        assert_eq!(Flavor::from_image_bytes(&img), Some(Flavor::Dev));
+        assert_eq!(Flavor::from_image_bytes(&[0u8; 32]), None);
+        assert_eq!(Flavor::from_image_bytes(b"HIDCAST-FLAVOR:dev"), None, "unterminated");
+    }
+}

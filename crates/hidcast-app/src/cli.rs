@@ -13,6 +13,7 @@ use hidcast_flash::mgmt::Receiver;
 use hidcast_flash::{Flasher, Mode, Progress};
 use hidcast_proto::board::{self, BoardProfile, Bootloader};
 use hidcast_proto::keypage::KeyPage;
+use hidcast_proto::usb::Flavor;
 
 use crate::firmware;
 use crate::store::{dev_id_hex, effective_layout, KeyStore, ReceiverMeta};
@@ -45,8 +46,15 @@ pub enum Cmd {
     Flash(FlashArgs),
     /// Show a connected receiver's DeviceInfo.
     Info(SelectArgs),
-    /// Reboot a connected receiver into its bootloader.
-    Bootloader(SelectArgs),
+    /// Reboot the receiver plugged into this computer into its bootloader
+    /// (over USB on dev firmware, else over an authenticated Bluetooth session).
+    Bootloader {
+        #[command(flatten)]
+        sel: SelectArgs,
+        /// Skip the USB request and use the Bluetooth path directly.
+        #[arg(long)]
+        ble: bool,
+    },
     /// Blink a connected receiver's LED.
     Identify(SelectArgs),
     /// Bring-up test: make the receiver type a test string (or move the mouse).
@@ -221,11 +229,16 @@ pub fn run(cli: Cli) -> Result<()> {
         Cmd::Devices => devices(),
         Cmd::Flash(ref a) => flash_cmd(a, &open_store()?),
         Cmd::Info(ref s) => info(s, &open_store()?),
-        Cmd::Bootloader(ref s) => {
-            let r = Receiver::open(s.serial.as_deref())?;
-            r.enter_bootloader()?;
-            println!("Bootloader requested. The board should now appear as a UF2 drive / DFU port.");
-            println!("(The firmware only honours this within 30 s of being plugged in; otherwise double-tap RST.)");
+        Cmd::Bootloader { ref sel, ble } => {
+            let (_, t) = enter_bootloader(sel.serial.as_deref(), &open_store()?, None, ble)?;
+            match t {
+                Target::Uf2(d) => println!("Bootloader running: UF2 drive at {}.", d.root.display()),
+                Target::Dfu(p) => println!("Bootloader running: Nordic DFU on {}.", p.port_name),
+            }
+            println!(
+                "Note: while in the bootloader, the board's flash (including its key) is readable over USB.\n\
+                 Flash it (`hidcast flash --update`) or unplug it before moving it back to the target PC."
+            );
             Ok(())
         }
         Cmd::Identify(ref s) => {
@@ -378,19 +391,8 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
             None if a.dry_run.is_some() => bail!("no board detected; pass --board NAME for a dry run"),
             None => {
                 // A running HIDCast receiver: ask it to enter its bootloader.
-                let r = Receiver::open(a.serial.as_deref()).map_err(|e| {
-                    anyhow!(
-                        "no board in bootloader mode found ({e}).\n\
-                         Double-tap RST to GND (UF2 boards) or press the side RESET button (PCA10059), then retry."
-                    )
-                })?;
-                if let Ok(i) = r.get_info() {
-                    came_from_dev_id = i.dev_id;
-                    eprintln!("Found running receiver (board {}); asking it to enter the bootloader...", i.board);
-                }
-                r.enter_bootloader()?;
-                drop(r);
-                let t = wait_for_bootloader(want, Duration::from_secs(15))?;
+                let (id, t) = enter_bootloader(a.serial.as_deref(), store, want, false)?;
+                came_from_dev_id = id;
                 Some(t)
             }
         }
@@ -409,6 +411,25 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
     let (lo, hi) = fw.range().ok_or_else(|| anyhow!("firmware image is empty"))?;
     eprintln!("Firmware {source}: {} bytes at {}..{} for board {}", fw.data_len(), hex(lo), hex(hi), profile.name);
     fw.validate(profile)?;
+    match firmware::flavor(&fw, &source, profile.name) {
+        Some(Flavor::Release) => eprintln!("Firmware flavor: release"),
+        Some(Flavor::Dev) => eprintln!(
+            "\n\
+             ********************************************************************************\n\
+             *  WARNING: this is a DEV firmware image.                                      *\n\
+             *  Whatever it is plugged into can reboot it into the bootloader over USB and  *\n\
+             *  read its key from there, and it has test helpers enabled.                   *\n\
+             *  Never leave a dev build on a target PC. For deployment build a release one: *\n\
+             *      FLAVOR=release ./firmware/build.sh {:<37}*\n\
+             *  and flash it with --firmware firmware/dist/release/hidcast-<board>.bin      *\n\
+             ********************************************************************************\n",
+            profile.name
+        ),
+        None => eprintln!(
+            "WARNING: can't tell whether this firmware is a dev or release build (no flavor marker or \
+             .flavor file); treat it as dev and don't deploy it unless you built it with FLAVOR=release."
+        ),
+    }
 
     // Key handling.
     let is_dfu = matches!(profile.bootloader, Bootloader::NordicOpenDfu { .. });
@@ -441,8 +462,20 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
         } else {
             (flash::build_uf2(&fw, profile, &mode, Some(family))?, "UF2")
         };
-        std::fs::write(out, &bytes).with_context(|| format!("writing {}", out.display()))?;
+        if matches!(mode, Mode::Provision(_)) {
+            write_secret_file(out, &bytes).with_context(|| format!("writing {}", out.display()))?;
+        } else {
+            std::fs::write(out, &bytes).with_context(|| format!("writing {}", out.display()))?;
+        }
         println!("Dry run: wrote {what} ({} bytes) to {}", bytes.len(), out.display());
+        if matches!(mode, Mode::Provision(_)) {
+            eprintln!(
+                "WARNING: {} contains the receiver's key in plain text. Anyone who can read it can control \
+                 the target PC. It was created readable by you only{}; delete it once flashed.",
+                out.display(),
+                if cfg!(unix) { " (mode 0600)" } else { "" }
+            );
+        }
         if !is_dfu {
             println!("  blocks: {}, familyID: {}", bytes.len() / hidcast_flash::uf2::BLOCK_SIZE, hex(family));
         }
@@ -537,13 +570,132 @@ fn wait_for_bootloader(want: Option<&'static BoardProfile>, timeout: Duration) -
         }
         if t0.elapsed() > timeout {
             bail!(
-                "receiver did not reappear in bootloader mode within {}s (it only accepts the request \
-                 within 30 s of plug-in); double-tap RST to GND instead",
+                "receiver did not reappear in bootloader mode within {}s; double-tap RST to GND instead",
                 timeout.as_secs()
             );
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// Write `bytes` to `path` readable by the owner only (Unix: mode 0600,
+/// also when the file already existed). For files that hold a key.
+fn write_secret_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
+}
+
+fn flavor_name(f: Option<Flavor>) -> &'static str {
+    f.map(|f| f.name()).unwrap_or("unknown-flavor")
+}
+
+/// Put the receiver plugged into *this* computer's USB into its bootloader
+/// and wait for it there. Returns its dev_id (if known) and the bootloader.
+///
+/// Dev firmware accepts the USB vendor request. Release firmware refuses it
+/// (otherwise the target PC could use it to read the key page), so then we
+/// open an authenticated BLE session to the same receiver (its dev_id read
+/// over USB, its key from the key store) and send the sealed
+/// `EnterBootloader`. The receiver being on our USB is what makes that safe:
+/// the bootloader mounts here, not on a target PC.
+fn enter_bootloader(
+    serial: Option<&str>,
+    store: &KeyStore,
+    want: Option<&'static BoardProfile>,
+    ble_only: bool,
+) -> Result<(Option<u64>, Target)> {
+    let r = Receiver::open(serial).map_err(|e| {
+        anyhow!(
+            "no board in bootloader mode found ({e}).\n\
+             Plug the receiver into this computer, or double-tap RST to GND (UF2 boards) / press the side \
+             RESET button (PCA10059), then retry."
+        )
+    })?;
+    let info = r.get_info().ok();
+    let dev_id = info.as_ref().and_then(|i| i.dev_id);
+    match &info {
+        Some(i) => eprintln!(
+            "Found running receiver (board {}, {} firmware); asking it to enter the bootloader...",
+            i.board,
+            flavor_name(i.flavor)
+        ),
+        None => eprintln!("Found running receiver; asking it to enter the bootloader..."),
+    }
+    let usb = if ble_only { Err(hidcast_flash::Error::Refused("ENTER_BOOTLOADER")) } else { r.enter_bootloader() };
+    match usb {
+        Ok(()) => {
+            eprintln!("  accepted over USB (dev firmware).");
+            drop(r);
+            return Ok((dev_id, wait_for_bootloader(want, Duration::from_secs(15))?));
+        }
+        Err(hidcast_flash::Error::Refused(_)) if ble_only => eprintln!("  --ble: skipping the USB request."),
+        Err(hidcast_flash::Error::Refused(_)) => {
+            eprintln!("  refused over USB, as release firmware should (the target PC must not reach the bootloader).")
+        }
+        Err(e) => eprintln!("  USB request failed: {e}"),
+    }
+    drop(r);
+    let id = dev_id.ok_or_else(|| {
+        anyhow!("the receiver has no key (or its dev_id couldn't be read), so it can't be asked over Bluetooth; double-tap RST to GND instead")
+    })?;
+    let psk = store.psk(id)?.ok_or_else(|| {
+        anyhow!(
+            "receiver {} is not in the key store ({}), so it can't be asked over Bluetooth; double-tap RST to GND instead",
+            dev_id_hex(id),
+            store.describe()
+        )
+    })?;
+    eprintln!(
+        "  asking over Bluetooth instead: authenticated session to receiver {} (plugged into this computer)...",
+        dev_id_hex(id)
+    );
+    match ble_enter_bootloader(id, psk) {
+        Ok(()) => eprintln!("  receiver acknowledged; waiting for its bootloader..."),
+        // The ack may be lost if the receiver reset first: look anyway.
+        Err(e) => eprintln!("  {e:#}; checking whether it reached the bootloader anyway..."),
+    }
+    let t = wait_for_bootloader(want, Duration::from_secs(15))?;
+    Ok((Some(id), t))
+}
+
+/// Connect over BLE, send the sealed EnterBootloader, wait for the ack.
+fn ble_enter_bootloader(dev_id: u64, psk: hidcast_proto::crypto::Psk) -> Result<()> {
+    use hidcast_link::{ble::BleConnector, Link, LinkConfig, LinkEvent};
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().context("starting tokio")?;
+    rt.block_on(async {
+        let connector = BleConnector::new(dev_id, psk).await.map_err(|e| anyhow!("Bluetooth: {e}"))?;
+        let (link, mut events) = Link::spawn(connector, LinkConfig::new(dev_id, psk), None);
+        let logger = tokio::spawn(async move {
+            while let Some(e) = events.recv().await {
+                match e {
+                    LinkEvent::Connecting { attempt } if attempt > 1 => eprintln!("  retrying (attempt {attempt})..."),
+                    LinkEvent::Disconnected(r) => log::info!("link: {r}"),
+                    LinkEvent::Error(m) => eprintln!("  link: {m}"),
+                    _ => {}
+                }
+            }
+        });
+        let r = async {
+            link.wait_active(Duration::from_secs(30))
+                .await
+                .map_err(|e| anyhow!("could not open a Bluetooth session to the receiver: {e}"))?;
+            link.enter_bootloader().await.map_err(|e| anyhow!("EnterBootloader over Bluetooth: {e}"))
+        }
+        .await;
+        link.shutdown().await;
+        logger.abort();
+        r
+    })
 }
 
 fn info(s: &SelectArgs, store: &KeyStore) -> Result<()> {
@@ -553,6 +705,13 @@ fn info(s: &SelectArgs, store: &KeyStore) -> Result<()> {
     println!("proto:    {}", i.proto);
     println!("firmware: {}.{}.{}", i.fw_version.0, i.fw_version.1, i.fw_version.2);
     println!("board:    {}", i.board);
+    match i.flavor {
+        Some(Flavor::Release) => println!("flavor:   release"),
+        Some(Flavor::Dev) => println!(
+            "flavor:   dev  (WARNING: the bootloader and key are reachable over USB; don't deploy this build)"
+        ),
+        None => println!("flavor:   unknown (firmware too old to report it)"),
+    }
     println!(
         "reset:    {} (RESETREAS 0x{:08x}{})",
         i.last_reset.describe(),

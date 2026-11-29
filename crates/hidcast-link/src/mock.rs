@@ -33,6 +33,8 @@ struct State {
     hellos: u32,
     bad_frames: u32,
     sessions: u32,
+    bootloader_requests: u32,
+    session_failures: u32,
 }
 
 /// A fake receiver. Clones share state.
@@ -64,6 +66,8 @@ impl MockReceiver {
             hellos: 0,
             bad_frames: 0,
             sessions: 0,
+            bootloader_requests: 0,
+            session_failures: 0,
         })))
     }
 
@@ -103,6 +107,12 @@ impl MockReceiver {
         let mut s = self.st();
         s.conn = None;
         s.device.reset();
+    }
+
+    /// Push a raw frame to the host as if the receiver (or an impostor in
+    /// the connection) sent it, e.g. a forged plaintext Reject.
+    pub fn inject_raw(&self, frame: &[u8]) -> bool {
+        self.st().conn.as_ref().is_some_and(|(_, tx)| tx.send(frame.to_vec()).is_ok())
     }
 
     /// Send a device-originated message (Leds, Status) to the host.
@@ -147,6 +157,16 @@ impl MockReceiver {
     pub fn sessions(&self) -> u32 {
         self.st().sessions
     }
+    /// `EnterBootloader` messages received (each is acknowledged with
+    /// `EnteringBootloader`, then the link drops, like the real receiver).
+    pub fn bootloader_requests(&self) -> u32 {
+        self.st().bootloader_requests
+    }
+    /// Times the link told the connector a session failed before becoming
+    /// active ([`Connector::session_failed`]).
+    pub fn session_failures(&self) -> u32 {
+        self.st().session_failures
+    }
 }
 
 pub struct MockConnector(MockReceiver);
@@ -171,6 +191,10 @@ impl Connector for MockConnector {
         let mut rx = rx;
         let notifications = Box::pin(futures::stream::poll_fn(move |cx| rx.poll_recv(cx)));
         Ok(Connection { transport: Arc::new(MockTransport { rx: self.0.clone(), gen_ }), notifications })
+    }
+
+    fn session_failed(&mut self) {
+        self.0.st().session_failures += 1;
     }
 }
 
@@ -220,12 +244,28 @@ impl Transport for MockTransport {
                     if p.became_active {
                         s.sessions += 1;
                     }
+                    let mut reset = false;
                     if let Some(m) = p.msg {
                         if let (HostMsg::Sync(n), true) = (&m, s.auto_sync_ack) {
                             let ack = s.device.seal(&DeviceMsg::SyncAck(*n), &mut out).expect("active").to_vec();
                             replies.push(ack);
                         }
+                        if m == HostMsg::EnterBootloader {
+                            s.bootloader_requests += 1;
+                            let ack = s.device.seal(&DeviceMsg::EnteringBootloader, &mut out).expect("active").to_vec();
+                            replies.push(ack);
+                            reset = true;
+                        }
                         s.log.push((Instant::now(), m));
+                    }
+                    if reset {
+                        // Deliver the ack, then "reset": the link drops.
+                        if let Some((_, tx)) = s.conn.take() {
+                            for r in replies.drain(..) {
+                                let _ = tx.send(r);
+                            }
+                        }
+                        s.device.reset();
                     }
                 }
                 Err(_) => s.bad_frames += 1,

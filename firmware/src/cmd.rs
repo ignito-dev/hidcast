@@ -6,8 +6,13 @@
 //! host that never polls one interface (e.g. a BIOS that ignores the mouse)
 //! can't block the others.
 //!
-//! Failsafes: [`release_all`] is called on USB reset/suspend and by the link
-//! watchdog when the active link stops feeding within `LINK_TIMEOUT_MS`.
+//! Failsafes: [`release_all`] is called on USB reset/suspend, on link loss
+//! ([`link_lost`]) and by the link watchdog when the active link stops
+//! feeding within `LINK_TIMEOUT_MS`. It is synchronous and bumps the release
+//! [`Epoch`]: every command is tagged with the epoch at submission and the
+//! dispatcher drops stale ones, so a command accepted before a release can
+//! never be applied after it (embassy may run the dispatcher after the
+//! releasing task, e.g. with a key-down still sitting in [`HID_CMDS`]).
 
 use core::cell::RefCell;
 
@@ -19,7 +24,7 @@ use embassy_time::{Duration, with_timeout};
 use hidcast_proto::hid::{KeyboardReport, MouseReport};
 use hidcast_proto::msg::{HostMsg, LINK_TIMEOUT_MS};
 
-use crate::report::{CtlQueue, CtlReport, KbQueue, MouseQueue};
+use crate::report::{CtlQueue, CtlReport, Epoch, KbQueue, MouseQueue};
 
 type Cs = CriticalSectionRawMutex;
 
@@ -47,7 +52,29 @@ impl HidCommand {
     }
 }
 
-pub static HID_CMDS: Channel<Cs, HidCommand, 32> = Channel::new();
+/// A command plus the release epoch it was accepted in.
+#[derive(Clone, Copy)]
+struct Tagged {
+    epoch: u32,
+    cmd: HidCommand,
+}
+
+static HID_CMDS: Channel<Cs, Tagged, 32> = Channel::new();
+static EPOCH: Epoch = Epoch::new();
+
+/// The current release epoch. Take it when a command is *accepted* (e.g. a
+/// frame authenticated) and pass it to [`submit`].
+pub fn epoch() -> u32 {
+    EPOCH.current()
+}
+
+/// Queue `cmd` for USB. Dropped if a release-all happened since `epoch`
+/// was taken (also while waiting here for room).
+pub async fn submit(epoch: u32, cmd: HidCommand) {
+    if EPOCH.is_current(epoch) {
+        HID_CMDS.send(Tagged { epoch, cmd }).await;
+    }
+}
 
 /// A pending-report queue plus a wakeup for its writer task.
 pub struct Mailbox<Q> {
@@ -86,8 +113,16 @@ pub static MOUSE: Mailbox<MouseQueue> = Mailbox::new(MouseQueue::new());
 pub static CTL: Mailbox<CtlQueue> = Mailbox::new(CtlQueue::new());
 
 /// Release every key and button on every interface, dropping anything
-/// pending. Synchronous so USB event handlers can call it directly.
+/// pending, including commands still in [`HID_CMDS`] (via the epoch).
+/// Synchronous so USB event handlers can call it directly.
 pub fn release_all() {
+    EPOCH.bump();
+    clear_queues();
+}
+
+/// The in-band `HostMsg::ReleaseAll`: already ordered with the commands
+/// around it, so it must not invalidate the ones queued behind it.
+fn clear_queues() {
     KB.with(|q| q.release_all());
     MOUSE.with(|q| q.release_all());
     CTL.with(|q| q.release_all());
@@ -108,14 +143,18 @@ fn apply(c: HidCommand) {
         HidCommand::Mouse(m) => MOUSE.with(|q| q.push(m)),
         HidCommand::Consumer(u) => CTL.with(|q| q.push(CtlReport::Consumer(u))),
         HidCommand::System(u) => CTL.with(|q| q.push(CtlReport::System(u))),
-        HidCommand::ReleaseAll => release_all(),
+        HidCommand::ReleaseAll => clear_queues(),
     }
 }
 
 #[embassy_executor::task]
 pub async fn dispatcher() -> ! {
     loop {
-        apply(HID_CMDS.receive().await);
+        let t = HID_CMDS.receive().await;
+        // No await between the check and the queue push.
+        if EPOCH.is_current(t.epoch) {
+            apply(t.cmd);
+        }
     }
 }
 
@@ -130,9 +169,11 @@ pub fn link_feed() {
     LINK_FEED.signal(());
 }
 
-/// Call on disconnect / handshake failure: releases everything immediately
-/// and disarms the watchdog until the next feed.
+/// Call on disconnect / handshake failure: releases everything right now
+/// (synchronously, so nothing from the old session can follow) and disarms
+/// the watchdog until the next feed.
 pub fn link_lost() {
+    release_all();
     LINK_LOST.signal(());
 }
 
@@ -149,10 +190,12 @@ pub async fn link_failsafe() -> ! {
         loop {
             match select(with_timeout(timeout, LINK_FEED.wait()), LINK_LOST.wait()).await {
                 Either::First(Ok(())) => continue,
-                Either::First(Err(_)) | Either::Second(()) => {
+                Either::First(Err(_)) => {
                     release_all();
                     break;
                 }
+                // link_lost() already released.
+                Either::Second(()) => break,
             }
         }
     }

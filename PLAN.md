@@ -71,11 +71,17 @@ dongle unpaired (LED off).
 
 **Firmware updates** keep the existing key: the app writes only the firmware blocks and leaves the
 key page alone. To get into the bootloader:
-- **UF2:** a vendor USB request sets `GPREGRET = 0x57` (Adafruit's "UF2 mode" magic value) and
-  resets the dongle, which then mounts as a drive.
+- **UF2:** the firmware sets `GPREGRET = 0x57` (Adafruit's "UF2 mode" magic value) and resets
+  the dongle, which then mounts as a drive.
+  - **Release firmware:** only on the sealed `HostMsg::EnterBootloader`, inside an authenticated
+    BLE session. The USB vendor request is refused (stalled): the bootloader exposes the key page
+    to whatever the dongle is plugged into, normally the target PC. (An earlier "30 s after
+    plug‑in" window was dropped: the target PC controls power, so it could reopen it.)
+  - **Dev firmware** (`bootloader-anytime`) also accepts the USB vendor request.
+  - `hidcast flash --update` / `hidcast bootloader` try USB first and fall back to BLE. They only
+    do this for a dongle on the host's own USB (dev_id read via `GET_INFO`), so the bootloader
+    mounts on the host, not on a target PC.
   - Fallback: double‑tap RST to GND.
-  - Allow the request only from the host app's own USB connection during the first 30 s after the
-    dongle is plugged in, so the target PC can't keep throwing it into the bootloader.
 - **PCA10059:** `GPREGRET = 0xB1`, or drive P0.19 low (it's wired to RESET). The fallback is the
   RESET button.
 
@@ -156,7 +162,23 @@ reservation doesn't apply.
 - USB suspend
 - a handshake that hasn't completed
 
-The dongle never auto‑repeats keys; the target OS does that. Handshakes are rate‑limited. The LED shows:
+Releases are ordered with the command stream: each release bumps an epoch, and commands accepted
+before it are dropped, so nothing from a dead session reaches USB afterwards.
+
+**Connection hygiene.** Only one central can be connected, so a squatter must not keep the slot:
+- A central must reach an active session within 2 s of connecting (or of a re‑Hello).
+- At most 3 handshakes per connection.
+- Repeated bad frames get the central disconnected. Advertising resumes immediately.
+- A 1 s global backoff (`Reject(RateLimited)`) follows real authentication failures only (bad
+  Confirm or MAC), not wrong‑dev_id Hellos.
+- The host treats `Reject(UnknownDevice | NotProvisioned | Version)` as final only after 3 in a
+  row, because Rejects are plaintext and can be forged. After any failed handshake it also
+  rescans, prefers the strongest matching peripheral, and tries the one that failed last.
+
+The random static address rotates together with the advertising salt: at boot and every 15 min
+while advertising, never during a connection.
+
+The dongle never auto‑repeats keys; the target OS does that. The LED shows:
 
 | LED | Meaning |
 |---|---|
@@ -359,6 +381,16 @@ receiver's key.
 4. **Physical key extraction.** The SWD pads are exposed and APPROTECT on older chip revisions can
    be bypassed. Someone who steals a dongle could recover its key, so revoke that key in the app
    (forget the dongle, then re‑key the others).
+   - **The UF2 bootloader serves the key page as well.** While the dongle is in the bootloader,
+     whatever it is plugged into can read `CURRENT.UF2`, including the key page at 0xAC000, and
+     write new firmware. This is inherent to the stock bootloader, and double‑tap RST gets there
+     without any software. **Physical access = key access.**
+   - Release firmware therefore never enters the bootloader on a USB request, only on the sealed
+     BLE `EnterBootloader`. The host sends that only when the dongle is on its own USB port.
+   - Dev builds (`FLAVOR=dev`) accept the USB request and must never be left on a target PC.
+     `hidcast info` shows the flavor, and `hidcast flash` warns loudly about dev images.
+   - `--dry-run` `.uf2` files that contain a key are written with mode 0600; delete them after
+     use.
 3. **Windows connection interval.** Windows 10 may give 30–50 ms and ignore the dongle's request.
    Measure with nRF Sniffer. If it's too slow, revisit ESB with a second dongle.
 4. **Windows Raw Input while the LL hook is swallowing events.** Prototype first in Track C.

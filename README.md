@@ -36,7 +36,7 @@ rustup target add thumbv7em-none-eabihf && rustup component add llvm-tools
 #    (Linux: libdbus-1-dev pkg-config; firmware builds need libclang)
 
 # 1. Build the firmware
-./firmware/build.sh nicenano            # dev build (test helpers on)
+./firmware/build.sh nicenano            # dev build (test helpers on; never deploy, see Security)
 
 # 2. Plug a dongle into THIS computer. If it doesn't show up as a drive,
 #    short its RST pad to GND twice quickly.
@@ -104,6 +104,18 @@ hidcast send --text "hello\n"            # uses the receiver's layout (en-US, en
   keychain. Every keystroke is encrypted and authenticated with keys derived from it, and
   replayed packets are rejected.
 - The dongle has no command to change its key; that takes a reflash, which needs physical access.
+- **Physical access = key access.** In its bootloader (double‑tap RST), the dongle's flash, key
+  included, is readable over USB by whatever it is plugged into. If a dongle is lost, `hidcast
+  receivers forget` it.
+- **Deploy release firmware** (`FLAVOR=release ./firmware/build.sh nicenano`, then `hidcast flash
+  --firmware firmware/dist/release/hidcast-nicenano.bin`).
+  - Release firmware refuses bootloader requests over USB, so the target PC can't use them.
+    `hidcast flash --update` reaches the bootloader over an authenticated Bluetooth session
+    instead, when the dongle is plugged into this computer.
+  - Dev builds accept the USB request and have test helpers. `hidcast info` shows the flavor, and
+    `hidcast flash` warns about dev images.
+- `hidcast flash --dry-run` output that includes a key is created readable by you only (0600);
+  delete it after use.
 - No forward secrecy: anyone who obtains the key could decrypt recorded traffic.
 
 Details are in PLAN.md §4.
