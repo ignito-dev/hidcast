@@ -293,8 +293,7 @@ app and releases everything. The user must never wonder "why isn't my keyboard w
   the target's lock LEDs.
 - Soft‑key panel, macros, "Type clipboard" (§5b).
 - macOS permissions screen with steps and buttons that open the right Settings pages.
-- Tech: `eframe`/`egui`. The overlay is a second viewport (always on top, undecorated,
-  transparent, mouse passthrough).
+- Tech: **GPUI** via Longbridge's `gpui-kit` (gpui-component + Lucide icons), pinned exactly. The overlay is a GPUI `PopUp` window plus native click-through on macOS (`gui/native.rs`). Visual direction: ISA-101-style calm greys, safety amber (#F0A202) only for the captured state, route-diagram hero, keycap shortcuts.
 
 ---
 
