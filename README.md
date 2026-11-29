@@ -103,8 +103,11 @@ hidcast send --text "hello\n"            # uses the receiver's layout (en-US, en
 
 ## Security, in short
 
-- When the app flashes a dongle it also writes a random 256‑bit key, which it keeps in the OS
-  keychain. Every keystroke is encrypted and authenticated with keys derived from it, and
+- When the app flashes a dongle it also writes a random 256‑bit key, which it keeps in
+  `keys.json` in its config folder, readable only by you, like SSH keys. So there are no
+  Keychain password prompts. Anything running as your user could read it. To keep keys in the
+  OS keychain instead, put `key_store = "keychain"` in `settings.toml` in the same folder.
+  Every keystroke is encrypted and authenticated with keys derived from it, and
   replayed packets are rejected.
 - The dongle has no command to change its key; that takes a reflash, which needs physical access.
 - **Physical access = key access.** In its bootloader (double‑tap RST), the dongle's flash, key

@@ -1,8 +1,13 @@
 //! Receiver key store.
 //!
-//! - **Secrets** (the 256-bit PSK) live in the OS keychain via `keyring`
-//!   (service `"hidcast"`, user = dev_id as 16 hex digits), or — for tests and
-//!   headless setups — in a plain JSON file (`--keystore-file`, insecure).
+//! - **Secrets** (the 256-bit PSK), by default, live in `keys.json` in the
+//!   config directory: owner-only permissions (0600, directory 0700), like SSH
+//!   keys. No OS prompts. Any program running as the same user can read it.
+//! - Opt-in: the OS keychain via `keyring` (service `"hidcast"`, user = dev_id
+//!   as 16 hex digits) — `key_store = "keychain"` in `settings.toml`. On macOS
+//!   unsigned/dev builds trigger a password prompt on every rebuild.
+//! - Keys left in the OS keychain by older versions are moved into the key
+//!   file the first time they are needed (one last prompt on macOS).
 //! - **Metadata** (dev_id, friendly name, board, creation time, target
 //!   keyboard layout) lives in `receivers.toml` under the platform config
 //!   directory.
@@ -18,6 +23,39 @@ use serde::{Deserialize, Serialize};
 
 pub const KEYRING_SERVICE: &str = "hidcast";
 const META_FILE: &str = "receivers.toml";
+const KEYS_FILE: &str = "keys.json";
+const SETTINGS_FILE: &str = "settings.toml";
+
+/// Which backend holds receiver keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyStoreKind {
+    /// Owner-only key file in the config directory (default).
+    #[default]
+    File,
+    /// OS keychain / credential manager.
+    Keychain,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub key_store: KeyStoreKind,
+}
+
+impl Settings {
+    pub fn load(config_dir: &Path) -> Result<Self> {
+        let p = config_dir.join(SETTINGS_FILE);
+        match std::fs::read_to_string(&p) {
+            Ok(s) => toml::from_str(&s).with_context(|| format!("parsing {}", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
+        }
+    }
+    pub fn save(&self, config_dir: &Path) -> Result<()> {
+        write_atomic(&config_dir.join(SETTINGS_FILE), toml::to_string_pretty(self)?.as_bytes(), false)
+    }
+}
 
 pub fn dev_id_hex(dev_id: u64) -> String {
     format!("{dev_id:016x}")
@@ -74,14 +112,15 @@ impl SecretStore for KeyringSecrets {
     }
 }
 
-/// PSKs in a JSON file `{ "<dev_id hex>": "<psk hex>" }`. **Insecure**: the
-/// keys are stored in plain text. File mode 0600 on Unix.
+/// PSKs in a JSON file `{ "<dev_id hex>": "<psk hex>" }`, owner-only
+/// (0600; parent directory 0700 on Unix). Keys are not encrypted at rest.
 pub struct FileSecrets {
     pub path: PathBuf,
 }
 
 impl FileSecrets {
     fn load(&self) -> Result<BTreeMap<String, String>> {
+        tighten_permissions(&self.path);
         match std::fs::read_to_string(&self.path) {
             Ok(s) if s.trim().is_empty() => Ok(BTreeMap::new()),
             Ok(s) => serde_json::from_str(&s).with_context(|| format!("parsing {}", self.path.display())),
@@ -114,13 +153,83 @@ impl SecretStore for FileSecrets {
         Ok(())
     }
     fn describe(&self) -> String {
-        format!("plain-text key file {} (INSECURE)", self.path.display())
+        format!("key file {} (readable only by you)", self.path.display())
+    }
+}
+
+/// Unix: make sure the key file is 0600 and its directory 0700, even if
+/// something loosened them. No-op elsewhere (per-user profile ACLs apply).
+fn tighten_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fix = |p: &Path, mode: u32| {
+            if let Ok(md) = std::fs::metadata(p) {
+                if md.permissions().mode() & 0o077 != 0 {
+                    log::warn!("tightening permissions on {}", p.display());
+                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
+                }
+            }
+        };
+        fix(path, 0o600);
+        if let Some(dir) = path.parent() {
+            fix(dir, 0o700);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Key file first; keys still in the OS keychain from older versions are
+/// moved into the file on first use.
+pub struct MigratingSecrets {
+    pub file: FileSecrets,
+    pub legacy: Box<dyn SecretStore>,
+}
+
+impl SecretStore for MigratingSecrets {
+    fn set(&self, dev_id: u64, psk: &Psk) -> Result<()> {
+        self.file.set(dev_id, psk)
+    }
+    fn get(&self, dev_id: u64) -> Result<Option<Psk>> {
+        if let Some(k) = self.file.get(dev_id)? {
+            return Ok(Some(k));
+        }
+        match self.legacy.get(dev_id) {
+            Ok(Some(k)) => {
+                self.file.set(dev_id, &k)?;
+                if let Err(e) = self.legacy.delete(dev_id) {
+                    log::warn!("moved key {} to the key file but could not remove it from {}: {e:#}", dev_id_hex(dev_id), self.legacy.describe());
+                } else {
+                    log::info!("moved key {} from {} to the key file", dev_id_hex(dev_id), self.legacy.describe());
+                }
+                Ok(Some(k))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => {
+                log::warn!("could not check {} for key {}: {e:#}", self.legacy.describe(), dev_id_hex(dev_id));
+                Ok(None)
+            }
+        }
+    }
+    fn delete(&self, dev_id: u64) -> Result<()> {
+        self.file.delete(dev_id)?;
+        let _ = self.legacy.delete(dev_id);
+        Ok(())
+    }
+    fn describe(&self) -> String {
+        self.file.describe()
     }
 }
 
 fn write_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let tmp = path.with_extension("tmp");
     {
@@ -197,19 +306,24 @@ impl KeyStore {
         Self { meta_path: config_dir.join(META_FILE), secrets }
     }
 
-    /// Open with CLI options: `keystore_file` selects the insecure file
-    /// backend instead of the OS keychain.
+    /// Open with CLI options. `keystore_file` forces a specific key file
+    /// (tests, headless setups); otherwise `settings.toml` decides: the
+    /// default owner-only key file (migrating any keys left in the OS
+    /// keychain), or the OS keychain.
     pub fn open(config_dir: Option<PathBuf>, keystore_file: Option<PathBuf>) -> Result<Self> {
         let dir = match config_dir {
             Some(d) => d,
             None => default_config_dir()?,
         };
         let secrets: Box<dyn SecretStore> = match keystore_file {
-            Some(path) => {
-                log::warn!("storing receiver keys in plain text at {} (insecure; for testing only)", path.display());
-                Box::new(FileSecrets { path })
-            }
-            None => Box::new(KeyringSecrets),
+            Some(path) => Box::new(FileSecrets { path }),
+            None => match Settings::load(&dir)?.key_store {
+                KeyStoreKind::File => Box::new(MigratingSecrets {
+                    file: FileSecrets { path: dir.join(KEYS_FILE) },
+                    legacy: Box::new(KeyringSecrets),
+                }),
+                KeyStoreKind::Keychain => Box::new(KeyringSecrets),
+            },
         };
         Ok(Self::new(dir, secrets))
     }
@@ -322,6 +436,38 @@ impl KeyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrates_legacy_keys_into_file_once() {
+        let dir = std::env::temp_dir().join(format!("hidcast-migrate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let legacy = FileSecrets { path: dir.join("legacy.json") };
+        legacy.set(7, &[9; 32]).unwrap();
+        let m = MigratingSecrets {
+            file: FileSecrets { path: dir.join("keys.json") },
+            legacy: Box::new(FileSecrets { path: dir.join("legacy.json") }),
+        };
+        assert_eq!(m.get(7).unwrap(), Some([9; 32]));
+        // Now only in the key file.
+        assert_eq!(legacy.get(7).unwrap(), None);
+        assert_eq!(FileSecrets { path: dir.join("keys.json") }.get(7).unwrap(), Some([9; 32]));
+        assert_eq!(m.get(8).unwrap(), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("keys.json")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_default_to_file() {
+        let s: Settings = toml::from_str("").unwrap();
+        assert_eq!(s.key_store, KeyStoreKind::File);
+        let s: Settings = toml::from_str("key_store = \"keychain\"").unwrap();
+        assert_eq!(s.key_store, KeyStoreKind::Keychain);
+    }
 
     /// Store in a unique temp dir with the file secret backend. Never touches
     /// the real keychain or config dir.
