@@ -1,12 +1,17 @@
 //! With feature `embed-firmware`, embed every `firmware/dist/hidcast-<board>.bin`
-//! that exists at build time. Without it (or with no files) the table is empty.
+//! that exists at build time (or from `$HIDCAST_FIRMWARE_DIR`). Without it (or with no files) the table is empty.
 
 use std::path::PathBuf;
 
 fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("embedded_firmware.rs");
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let dist = manifest.join("../../firmware/dist");
+    // Release packaging points this at firmware/dist/release (FLAVOR=release builds).
+    println!("cargo:rerun-if-env-changed=HIDCAST_FIRMWARE_DIR");
+    let dist = match std::env::var_os("HIDCAST_FIRMWARE_DIR") {
+        Some(d) => PathBuf::from(d),
+        None => manifest.join("../../firmware/dist"),
+    };
     let mut code = String::from("pub static EMBEDDED: &[(&str, &[u8])] = &[\n");
     if std::env::var_os("CARGO_FEATURE_EMBED_FIRMWARE").is_some() {
         println!("cargo:rerun-if-changed={}", dist.display());

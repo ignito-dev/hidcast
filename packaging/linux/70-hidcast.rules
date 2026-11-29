@@ -1,0 +1,12 @@
+# HIDCast udev rules. Install to /etc/udev/rules.d/ then:
+#   sudo udevadm control --reload && sudo udevadm trigger
+#
+# 1. Let logged-in users talk to HIDCast receivers (vendor/management
+#    interface) and to UF2 / Nordic DFU bootloaders without root.
+SUBSYSTEM=="usb", ATTR{idVendor}=="1209", ATTR{idProduct}=="0001", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1915", ATTRS{idProduct}=="521f", TAG+="uaccess"
+#
+# 2. Input capture: HIDCast reads and grabs /dev/input/event* (keyboards and
+#    mice). That is keylogger-level access. The recommended way is to add the
+#    controlling user to the `input` group instead of a rule:
+#      sudo usermod -aG input "$USER"   # then log out and back in
