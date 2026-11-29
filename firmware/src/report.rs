@@ -49,6 +49,10 @@ impl KbQueue {
         self.q.pop_front()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.q.is_empty()
+    }
+
     /// Drop everything pending and queue an all-released report.
     pub fn release_all(&mut self) {
         self.q.clear();
@@ -91,6 +95,10 @@ impl MouseQueue {
 
     pub fn pop(&mut self) -> Option<MouseReport> {
         self.q.pop_front()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.q.is_empty()
     }
 
     pub fn release_all(&mut self) {
@@ -208,6 +216,10 @@ impl CtlQueue {
 
     pub fn pop(&mut self) -> Option<CtlReport> {
         self.q.pop_front()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.q.is_empty()
     }
 
     pub fn release_all(&mut self) {

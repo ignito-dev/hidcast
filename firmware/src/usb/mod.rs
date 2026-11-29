@@ -52,6 +52,9 @@ static EVER_CONFIGURED: AtomicBool = AtomicBool::new(false);
 static CONFIGURED_AT_MS: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) static BOOTLOADER_REQUEST: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Signalled whenever [`status`] may have changed (configured, suspended,
+/// keyboard protocol). The BLE session forwards it as `DeviceMsg::Status`.
+pub static STATUS_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 fn now_ms() -> u32 {
     Instant::now().as_millis() as u32
@@ -67,8 +70,7 @@ pub fn bootloader_window_open() -> bool {
         && now_ms().wrapping_sub(CONFIGURED_AT_MS.load(Ordering::Relaxed)) <= ids::ENTER_BOOTLOADER_WINDOW_MS
 }
 
-/// USB state for `DeviceMsg::Status` (Phase 2).
-#[allow(dead_code)]
+/// USB state for `DeviceMsg::Status`.
 pub fn status() -> DeviceStatus {
     DeviceStatus {
         usb_configured: CONFIGURED.load(Ordering::Relaxed),
@@ -85,6 +87,7 @@ impl Handler for DeviceHandler {
         if !enabled {
             CONFIGURED.store(false, Ordering::Relaxed);
             cmd::release_all();
+            STATUS_CHANGED.signal(());
         }
     }
 
@@ -92,6 +95,7 @@ impl Handler for DeviceHandler {
         CONFIGURED.store(false, Ordering::Relaxed);
         hid::reset_state();
         cmd::release_all();
+        STATUS_CHANGED.signal(());
     }
 
     fn configured(&mut self, configured: bool) {
@@ -99,11 +103,13 @@ impl Handler for DeviceHandler {
             CONFIGURED_AT_MS.store(now_ms(), Ordering::Relaxed);
         }
         CONFIGURED.store(configured, Ordering::Relaxed);
+        STATUS_CHANGED.signal(());
         crate::dlog!("usb configured={}", configured);
     }
 
     fn suspended(&mut self, suspended: bool) {
         SUSPENDED.store(suspended, Ordering::Relaxed);
+        STATUS_CHANGED.signal(());
         crate::dlog!("usb suspended={}", suspended);
         if suspended {
             cmd::release_all();

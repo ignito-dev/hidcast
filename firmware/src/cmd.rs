@@ -35,7 +35,6 @@ pub enum HidCommand {
 
 impl HidCommand {
     /// Map a decrypted link message to a HID command (None for non-HID msgs).
-    #[allow(dead_code)] // used by the BLE session in Phase 2
     pub fn from_host_msg(m: &HostMsg) -> Option<Self> {
         Some(match *m {
             HostMsg::Keyboard(r) => HidCommand::Keyboard(r),
@@ -72,6 +71,11 @@ impl<Q> Mailbox<Q> {
         self.q.lock(|q| f(&mut q.borrow_mut()))
     }
 
+    /// Inspect without signalling.
+    pub fn peek<R>(&self, f: impl FnOnce(&Q) -> R) -> R {
+        self.q.lock(|q| f(&q.borrow()))
+    }
+
     pub async fn wait(&self) {
         self.wake.wait().await
     }
@@ -87,6 +91,15 @@ pub fn release_all() {
     KB.with(|q| q.release_all());
     MOUSE.with(|q| q.release_all());
     CTL.with(|q| q.release_all());
+}
+
+/// True once every command sent so far has left [`HID_CMDS`] and every
+/// per-interface queue has been handed to the USB endpoints.
+pub fn hid_drained() -> bool {
+    HID_CMDS.is_empty()
+        && KB.peek(|q| q.is_empty())
+        && MOUSE.peek(|q| q.is_empty())
+        && CTL.peek(|q| q.is_empty())
 }
 
 fn apply(c: HidCommand) {
@@ -111,16 +124,14 @@ pub async fn dispatcher() -> ! {
 static LINK_FEED: Signal<Cs, ()> = Signal::new();
 static LINK_LOST: Signal<Cs, ()> = Signal::new();
 
-/// Call for every valid frame received on the link (Phase 2: BLE session).
+/// Call for every valid frame received on the link (BLE session).
 /// The first feed arms the watchdog.
-#[allow(dead_code)]
 pub fn link_feed() {
     LINK_FEED.signal(());
 }
 
 /// Call on disconnect / handshake failure: releases everything immediately
 /// and disarms the watchdog until the next feed.
-#[allow(dead_code)]
 pub fn link_lost() {
     LINK_LOST.signal(());
 }
