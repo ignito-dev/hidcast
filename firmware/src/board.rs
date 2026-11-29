@@ -35,6 +35,51 @@ pub fn reset_to_bootloader() -> ! {
     cortex_m::peripheral::SCB::sys_reset()
 }
 
+/// nRF52840 POWER.GPREGRET2, used for the panic marker. Bit 0 is left clear
+/// (the nRF5 SDK bootloader uses it as "skip CRC").
+const POWER_GPREGRET2: *mut u32 = 0x4000_0520 as *mut u32;
+/// nRF52840 POWER.RESETREAS (write 1s to clear).
+const POWER_RESETREAS: *mut u32 = 0x4000_0400 as *mut u32;
+const PANIC_MARK: u32 = 0xA0;
+
+/// Remember that this run is ending in a panic. Safe in the panic handler.
+pub fn mark_panic() {
+    // SAFETY: fixed, always-present MMIO register on nRF52840.
+    unsafe { core::ptr::write_volatile(POWER_GPREGRET2, PANIC_MARK) };
+}
+
+/// Read and clear the reset cause. Call once, early in `main`.
+pub fn take_reset_info() -> hidcast_proto::usb::ResetInfo {
+    // SAFETY: fixed MMIO registers; writing 1s clears RESETREAS bits.
+    unsafe {
+        let reas = core::ptr::read_volatile(POWER_RESETREAS);
+        core::ptr::write_volatile(POWER_RESETREAS, reas);
+        let g2 = core::ptr::read_volatile(POWER_GPREGRET2);
+        let panic = g2 & 0xF0 == PANIC_MARK;
+        if panic {
+            core::ptr::write_volatile(POWER_GPREGRET2, g2 & !0xF0);
+        }
+        hidcast_proto::usb::ResetInfo { resetreas: reas, panic }
+    }
+}
+
+static RESET_INFO: embassy_sync::blocking_mutex::Mutex<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    core::cell::Cell<hidcast_proto::usb::ResetInfo>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::Cell::new(hidcast_proto::usb::ResetInfo {
+    resetreas: 0,
+    panic: false,
+}));
+
+pub fn init_reset_info() {
+    let r = take_reset_info();
+    RESET_INFO.lock(|c| c.set(r));
+}
+
+pub fn reset_info() -> hidcast_proto::usb::ResetInfo {
+    RESET_INFO.lock(|c| c.get())
+}
+
 /// Plain reboot into the application.
 #[allow(dead_code)]
 pub fn reset() -> ! {

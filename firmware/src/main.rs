@@ -80,6 +80,8 @@ async fn main(spawner: Spawner) {
     // Don't touch UICR APPROTECT (embassy's default `Allowed` writes UICR and
     // resets on newer chips). Provisioning handles protection later.
     config.debug = Debug::NotConfigured;
+    // Capture why we reset before anything else touches POWER.
+    board::init_reset_info();
     let p = embassy_nrf::init(config);
 
     // MPSL first: it takes over the clocks.

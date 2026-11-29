@@ -130,6 +130,7 @@ mod tests {
             fw_version: (0, 1, 2),
             board: heapless::String::try_from("nicenano").unwrap(),
             dev_id: Some(0xABCD),
+            last_reset: Default::default(),
         };
         let mut buf = [0u8; DEVICE_INFO_MAX_LEN];
         let enc = postcard::to_slice(&info, &mut buf).unwrap();
