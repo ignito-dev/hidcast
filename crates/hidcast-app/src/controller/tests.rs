@@ -135,6 +135,18 @@ fn rig_on(
     receivers: Arc<dyn ReceiverSource>,
     usb: Arc<dyn LocalUsb>,
 ) -> Rig {
+    rig_app(platform, perm, macros, prep, receivers, usb, Arc::new(NoAppStore))
+}
+
+fn rig_app(
+    platform: KeyPlatform,
+    perm: Arc<dyn Permissions>,
+    macros: Vec<MacroEntry>,
+    prep: impl FnOnce(&MockReceiver),
+    receivers: Arc<dyn ReceiverSource>,
+    usb: Arc<dyn LocalUsb>,
+    app: Arc<dyn AppStore>,
+) -> Rig {
     let mock = MockReceiver::new(ID, PSK);
     prep(&mock);
     let be = FakeBackend::default();
@@ -145,6 +157,7 @@ fn rig_on(
         receivers,
         macros: Arc::new(TestMacros(macros)),
         local: usb,
+        app,
     };
     let cfg = ControllerConfig {
         router: RouterConfig {
@@ -315,13 +328,13 @@ fn macro_runs_and_cancels() {
 fn type_clipboard_validates_layout() {
     let r = rig();
     wait(&r.h, "released", |s| s.phase == Phase::Released);
-    r.h.send(UiCommand::TypeClipboard("naïve".into()));
+    r.h.send(UiCommand::TypeText { text: "naïve".into(), options: Default::default(), skip_unsupported: false });
     let s = wait(&r.h, "error", |s| s.last_error.is_some());
     assert!(s.last_error.unwrap().contains("can't type"));
     r.h.send(UiCommand::ClearError);
     r.mock.clear_log();
-    r.h.send(UiCommand::TypeClipboard("ab".into()));
-    wait(&r.h, "typed", |s| s.macro_progress.is_none() && keyboards(&r.mock).len() >= 4);
+    r.h.send(UiCommand::TypeText { text: "ab".into(), options: Default::default(), skip_unsupported: false });
+    wait(&r.h, "typed", |s| s.typing.is_none() && keyboards(&r.mock).len() >= 4);
 }
 
 #[test]
@@ -1091,4 +1104,199 @@ fn mac_target_command_layer_and_os_scoped_macros() {
     r.h.send(UiCommand::SetTargetOs { dev_id: ID, os: Some(TargetOs::Windows) });
     let s = wait(&r.h, "Windows macros", |s| s.effective_os == TargetOs::Windows);
     assert_eq!(names(&s), ["win-only", "any"]);
+}
+
+// ------------------------------------------------------------- type text ---
+
+fn type_text(r: &Rig, text: &str, options: typing::TypeOptions, skip: bool) {
+    r.h.send(UiCommand::TypeText { text: text.into(), options, skip_unsupported: skip });
+}
+
+fn presses(m: &MockReceiver) -> Vec<hidcast_proto::hid::KeyboardReport> {
+    keyboards(m).into_iter().filter(|k| k.keys[0] != 0).collect()
+}
+
+const SLOW: typing::TypeOptions = typing::TypeOptions { speed: typing::Speed::Slow, skip_blank_lines: false, line_wait_ms: 0 };
+
+#[test]
+fn typing_reports_progress_and_stops_mid_text() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    let text = "a".repeat(3000);
+    type_text(&r, &text, SLOW, false);
+    let s = wait(&r.h, "typing", |s| s.typing.as_ref().is_some_and(|t| t.done >= typing::CHUNK));
+    assert_eq!(s.typing.as_ref().unwrap().total, 3000);
+    assert!(s.macro_progress.is_none(), "typing has its own progress");
+    r.h.send(UiCommand::CancelMacro);
+    wait(&r.h, "stopped", |s| s.typing.is_none());
+    assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
+    let typed = presses(&r.mock).len();
+    assert!(typed < 3000, "stopped early ({typed})");
+    r.mock.clear_log();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(presses(&r.mock).is_empty(), "kept typing after Stop");
+}
+
+#[test]
+fn emergency_release_stops_typing() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    type_text(&r, &"b".repeat(3000), SLOW, false);
+    wait(&r.h, "typing", |s| s.typing.as_ref().is_some_and(|t| t.done > 0));
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.be.key(usage::LEFT_SHIFT, true);
+    r.be.key(usage::RIGHT_SHIFT, true);
+    wait(&r.h, "emergency release", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    r.be.key(usage::LEFT_SHIFT, false);
+    r.be.key(usage::RIGHT_SHIFT, false);
+    wait(&r.h, "typing stopped", |s| s.typing.is_none());
+    assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
+}
+
+#[test]
+fn typing_keeps_running_across_a_user_release() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    type_text(&r, &"c".repeat(400), SLOW, false);
+    wait(&r.h, "typing", |s| s.typing.is_some());
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.h.send(UiCommand::Release);
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert!(r.h.state().typing.is_some(), "started while released: keeps going");
+    r.h.send(UiCommand::CancelMacro);
+}
+
+#[test]
+fn typing_skips_or_refuses_unsupported_and_handles_lines() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    type_text(&r, "a€b", typing::TypeOptions::default(), false);
+    let s = wait(&r.h, "refused", |s| s.last_error.is_some());
+    assert!(s.last_error.unwrap().contains("€"));
+    assert!(presses(&r.mock).is_empty(), "nothing typed when refused");
+    r.h.send(UiCommand::ClearError);
+    // Skipped: a, b, Enter, c. Blank lines skipped too.
+    let o = typing::TypeOptions { skip_blank_lines: true, line_wait_ms: 20, ..Default::default() };
+    type_text(&r, "a€b\r\n\n\nc", o, true);
+    wait(&r.h, "typed", |s| s.typing.is_none() && presses(&r.mock).len() >= 4);
+    let keys: Vec<u8> = presses(&r.mock).iter().map(|k| k.keys[0]).collect();
+    assert_eq!(keys, vec![0x04, 0x05, 0x28, 0x06]);
+    // Too long: refused before anything is sent.
+    r.mock.clear_log();
+    type_text(&r, &"a".repeat(typing::MAX_CHARS + 1), typing::TypeOptions::default(), false);
+    let s = wait(&r.h, "too long", |s| s.last_error.is_some());
+    assert!(s.last_error.unwrap().contains("at most"));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(presses(&r.mock).is_empty());
+}
+
+// --------------------------------------------------- settings and history ---
+
+#[derive(Default)]
+struct MemApp {
+    prefs: Mutex<Prefs>,
+    usage: Mutex<super::usage::Usage>,
+}
+impl AppStore for MemApp {
+    fn load_prefs(&self) -> Prefs {
+        self.prefs.lock().unwrap().clone()
+    }
+    fn save_prefs(&self, p: &Prefs) -> Result<(), String> {
+        *self.prefs.lock().unwrap() = p.clone();
+        Ok(())
+    }
+    fn load_usage(&self) -> super::usage::Usage {
+        self.usage.lock().unwrap().clone()
+    }
+    fn save_usage(&self, u: &super::usage::Usage) -> Result<(), String> {
+        *self.usage.lock().unwrap() = u.clone();
+        Ok(())
+    }
+}
+
+fn rig_mem(app: Arc<MemApp>) -> Rig {
+    rig_app(KeyPlatform::Other, Arc::new(Granted), vec![], |_| {}, Arc::new(Fixed(vec![bench1()])), Arc::new(local::NoLocalUsb), app)
+}
+
+#[test]
+fn hotkey_changes_apply_live_and_are_saved() {
+    let app = Arc::new(MemApp::default());
+    let r = rig_mem(app.clone());
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert_eq!(r.h.state().prefs.hotkey, "double-tap RAlt");
+    r.h.send(UiCommand::SetHotkey("double-tap RCtrl".into()));
+    let s = wait(&r.h, "new hotkey", |s| s.prefs.hotkey == "double-tap RCtrl");
+    assert_eq!(s.hotkey_caps.keys, ["Right Ctrl", "Right Ctrl"]);
+    assert_eq!(app.prefs.lock().unwrap().hotkey.as_deref(), Some("double-tap RCtrl"));
+    // The old one does nothing now; the new one takes control.
+    r.be.double_tap_ralt();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(r.h.state().phase, Phase::Released);
+    r.be.tap(usage::RIGHT_CTRL);
+    std::thread::sleep(Duration::from_millis(20));
+    r.be.tap(usage::RIGHT_CTRL);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.h.send(UiCommand::Release);
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    // Unsafe: refused, nothing changes.
+    r.h.send(UiCommand::SetHotkey("A".into()));
+    let s = wait(&r.h, "refused", |s| s.last_error.is_some());
+    assert_eq!(s.prefs.hotkey, "double-tap RCtrl");
+    // While settings records a shortcut, the hotkey is off.
+    r.h.send(UiCommand::RecordingHotkey(true));
+    wait(&r.h, "recording", |s| s.prefs.recording_hotkey);
+    r.be.tap(usage::RIGHT_CTRL);
+    std::thread::sleep(Duration::from_millis(20));
+    r.be.tap(usage::RIGHT_CTRL);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(r.h.state().phase, Phase::Released);
+    r.h.send(UiCommand::RecordingHotkey(false));
+    r.h.send(UiCommand::SetSounds(false));
+    wait(&r.h, "muted", |s| !s.prefs.sounds);
+    assert!(!app.prefs.lock().unwrap().sounds);
+}
+
+#[test]
+fn saved_hotkey_is_used_at_start() {
+    let app = Arc::new(MemApp::default());
+    app.prefs.lock().unwrap().hotkey = Some("Ctrl+Alt+Space".into());
+    let r = rig_mem(app);
+    let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert_eq!(s.prefs.hotkey, "Ctrl+Alt+Space");
+    assert_eq!(s.hotkey_caps.keys, ["Ctrl", "Alt", "Space"]);
+}
+
+#[test]
+fn send_keys_row_follows_history_but_not_every_click() {
+    let app = Arc::new(MemApp::default());
+    {
+        let mut u = app.usage.lock().unwrap();
+        u.record(TargetOs::Windows, &parse_chord("Alt+F4").unwrap(), super::usage::now_secs());
+    }
+    let r = rig_mem(app.clone());
+    let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
+    let row: Vec<String> = s.send_row.iter().map(|k| k.label.clone()).collect();
+    assert_eq!(row[0], "Alt+F4", "{row:?}");
+    for _ in 0..3 {
+        r.h.send(UiCommand::SendSoftKey(parse_chord("F5").unwrap()));
+    }
+    let s = wait(&r.h, "recorded", |s| s.prefs.usage_entries == 2);
+    assert_eq!(s.send_row.iter().map(|k| k.label.clone()).collect::<Vec<_>>(), row, "no reflow while clicking");
+    assert_eq!(app.usage.lock().unwrap().entries.iter().find(|e| e.chord == "F5").unwrap().count, 3);
+    // Command-layer chords count too (in the target's terms).
+    r.be.double_tap_ralt();
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.be.double_tap_ralt();
+    wait(&r.h, "command", |s| s.phase == Phase::CommandLayer);
+    r.be.tap(0x0F); // L
+    wait(&r.h, "lock recorded", |s| s.prefs.usage_entries == 3);
+    assert!(app.usage.lock().unwrap().entries.iter().any(|e| e.chord == "Win+L"));
+    // Reset: back to the defaults.
+    r.h.send(UiCommand::Release);
+    r.h.send(UiCommand::ResetUsage);
+    let s = wait(&r.h, "reset", |s| s.prefs.usage_entries == 0 && s.send_row.first().is_some_and(|k| k.label == "Ctrl+Alt+Del"));
+    assert_eq!(s.send_row.len(), 5);
+    assert!(app.usage.lock().unwrap().entries.is_empty());
 }

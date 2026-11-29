@@ -17,6 +17,7 @@ use crate::controller::{
     ReceiverSource, ScanHit, SwapSetting, TargetOs, UiState, banner,
 };
 use crate::controller::macros::MacroEntry;
+use crate::controller::typing::{Speed, TypeOptions};
 use crate::store::{KeyStore, dev_id_hex};
 use hidcast_macros::MacroSet;
 
@@ -378,6 +379,7 @@ pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
         layout: meta.as_ref().map(layout_for).unwrap_or_default(),
         os_override: meta.as_ref().and_then(crate::store::os_override),
         swap: SwapSetting::from_stored(meta.as_ref().and_then(|m| m.swap_cmd_ctrl)),
+        typing: meta.as_ref().map(typing_for).unwrap_or_default(),
     };
     let backend = default_backend();
     let backend_name = backend.name();
@@ -389,10 +391,12 @@ pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
         macros: Arc::new(ConfigMacros { config_dir: None }),
         // Refuses to take control while this receiver is on our own USB.
         local: Arc::new(crate::dongle::DesktopUsb::default()),
+        app: Arc::new(controller::NoAppStore),
     };
     let cfg = ControllerConfig {
         router: RouterConfig { hotkey: hotkey.clone(), ..Default::default() },
         initial: Some(p.dev_id),
+        hotkey_from_args: true,
         ..Default::default()
     };
     let mut ctl = Controller::spawn(cfg, deps).context("starting the controller")?;
@@ -577,6 +581,14 @@ impl ReceiverSource for StoreReceivers {
     fn set_swap(&self, dev_id: u64, swap: SwapSetting) -> Result<(), String> {
         self.with(|s| s.set_swap(&dev_id_hex(dev_id), swap.to_stored()).map(|_| ()))
     }
+    fn set_typing(&self, dev_id: u64, opts: TypeOptions) -> Result<(), String> {
+        let t = (opts != TypeOptions::default()).then(|| crate::store::TypingMeta {
+            speed: (opts.speed != Speed::Normal).then(|| opts.speed.id().to_string()),
+            skip_blank_lines: opts.skip_blank_lines,
+            line_wait_ms: opts.line_wait_ms,
+        });
+        self.with(|s| s.set_typing(&dev_id_hex(dev_id), t).map(|_| ()))
+    }
     fn board(&self, dev_id: u64) -> Option<String> {
         self.with(|s| s.find_by_dev_id(dev_id)).ok().flatten().map(|m| m.board)
     }
@@ -633,11 +645,24 @@ pub fn load_receivers(store: &KeyStore) -> Result<Vec<ReceiverInfo>> {
                 layout: layout_for(&m),
                 os_override: crate::store::os_override(&m),
                 swap: SwapSetting::from_stored(m.swap_cmd_ctrl),
+                typing: typing_for(&m),
             }),
             None => log::warn!("no key for {:?} ({}); skipping it", m.name, m.dev_id),
         }
     }
     Ok(v)
+}
+
+/// The receiver's "Type text" options.
+pub fn typing_for(meta: &crate::store::ReceiverMeta) -> TypeOptions {
+    match &meta.typing {
+        None => TypeOptions::default(),
+        Some(t) => TypeOptions {
+            speed: t.speed.as_deref().and_then(Speed::from_id).unwrap_or_default(),
+            skip_blank_lines: t.skip_blank_lines,
+            line_wait_ms: t.line_wait_ms.min(controller::typing::MAX_LINE_WAIT_MS),
+        },
+    }
 }
 
 /// The receiver's target keyboard layout.
@@ -651,17 +676,28 @@ pub struct ConfigMacros {
     pub config_dir: Option<std::path::PathBuf>,
 }
 
+impl ConfigMacros {
+    fn path(&self) -> Result<std::path::PathBuf, String> {
+        match &self.config_dir {
+            Some(d) => Ok(d.join("macros.toml")),
+            None => hidcast_macros::default_path().map_err(|e| e.to_string()),
+        }
+    }
+    fn load(&self) -> Result<MacroSet, String> {
+        let p = self.path()?;
+        if p.exists() { MacroSet::load(&p) } else { Ok(MacroSet::builtin()) }.map_err(|e| e.to_string())
+    }
+}
+
 impl MacroProvider for ConfigMacros {
     fn for_target(&self, rx: &ReceiverInfo) -> Result<Vec<MacroEntry>, String> {
-        let set = match &self.config_dir {
-            Some(d) => {
-                let p = d.join("macros.toml");
-                if p.exists() { MacroSet::load(&p) } else { Ok(MacroSet::builtin()) }
-            }
-            None => MacroSet::load_default(),
-        }
-        .map_err(|e| e.to_string())?;
-        Ok(controller::macros::for_target(&set, &rx.name))
+        Ok(controller::macros::for_target(&self.load()?, &rx.name))
+    }
+    fn library(&self) -> Result<MacroSet, String> {
+        self.load()
+    }
+    fn save_library(&self, set: &MacroSet) -> Result<(), String> {
+        set.save(&self.path()?).map_err(|e| e.to_string())
     }
 }
 

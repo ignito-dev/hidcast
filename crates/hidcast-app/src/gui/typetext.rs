@@ -1,0 +1,407 @@
+//! "Type text": the section under the hero (the clipboard, a file, a
+//! snippet; a dropped file too), the preview dialog with its options, and
+//! the progress bar with Stop while it types.
+//!
+//! The section has a fixed height in every state, so "Send keys" below it
+//! never moves.
+
+use std::path::Path;
+
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, WindowExt as _};
+use gpui_kit::base::Selectable as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::app::{HidcastView, mono_font};
+use super::theme::{self, Palette, size};
+use super::widgets;
+use crate::controller::typing::{self, Size, Speed, TypeOptions};
+use crate::controller::{UiCommand, UiState, copy};
+
+/// The section's height below its heading (px).
+pub const BODY_H: f32 = 98.;
+/// Lines and characters shown in the preview.
+const PREVIEW_LINES: usize = 12;
+const PREVIEW_CHARS: usize = 900;
+/// Files larger than this aren't read (more than the typing limit anyway).
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// "Wait after each line" choices (ms).
+const LINE_WAITS: [u32; 5] = [0, 100, 250, 500, 1000];
+
+/// Where the text came from (the dialog's first line).
+#[derive(Clone)]
+pub enum Source {
+    Clipboard,
+    File(String),
+    Snippet,
+}
+
+impl Source {
+    fn text(&self) -> String {
+        match self {
+            Source::Clipboard => "From the clipboard".into(),
+            Source::File(n) => format!("From the file “{n}”"),
+            Source::Snippet => "From the text you entered".into(),
+        }
+    }
+}
+
+fn wait_label(ms: u32) -> String {
+    match ms {
+        0 => "Off".into(),
+        1000 => "1 s".into(),
+        n => format!("{n} ms"),
+    }
+}
+
+impl HidcastView {
+    pub(super) fn snippet_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
+        if self.snippet.is_none() {
+            self.snippet = Some(cx.new(|cx| TextareaState::new(window, cx).placeholder("Type or paste a few lines here…")));
+        }
+        self.snippet.clone().expect("set")
+    }
+
+    /// The section: heading, note, snippet field and the source buttons, or
+    /// the progress while typing.
+    pub(super) fn type_text(&mut self, s: &UiState, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let body = match &s.typing {
+            Some(t) => self.typing_progress(t, p).into_any_element(),
+            None => self.type_sources(s, p, window, cx).into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .py(px(20.))
+            .child(widgets::heading("Type text", p))
+            .child(
+                div()
+                    .mt(px(2.))
+                    .text_size(px(size::SMALL))
+                    .text_color(p.muted)
+                    .truncate()
+                    .child(format!("Sent as keystrokes with the {} layout. You can also drop a text file here.", s.layout.name())),
+            )
+            .child(div().mt(px(12.)).h(px(BODY_H)).flex_none().overflow_hidden().child(body))
+    }
+
+    fn type_sources(&mut self, s: &UiState, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let on = s.link_up && s.macro_progress.is_none();
+        let why = (!on).then_some(if s.link_up { "Wait for the macro to finish." } else { "Not connected to the receiver yet." });
+        let field = self.snippet_field(window, cx);
+        let has_snippet = !field.read(cx).value().is_empty();
+        let view = cx.entity().downgrade();
+        let clip = Button::new("type-clipboard")
+            .outline()
+            .small()
+            .icon(Icon::new(IconName::Copy))
+            .label("Type clipboard")
+            .disabled(!on)
+            .when_some(why, |b, w| b.tooltip(w))
+            .on_click(move |_, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    let t = cx.read_from_clipboard().and_then(|i| i.text()).unwrap_or_default();
+                    this.open_type_preview(t, Source::Clipboard, window, cx);
+                });
+            });
+        let view = cx.entity().downgrade();
+        let file = Button::new("type-file").outline().small().icon(Icon::new(IconName::File)).label("Type a file…").disabled(!on).on_click(move |_, window, cx| {
+            let _ = view.update(cx, |this, cx| this.pick_file(window, cx));
+        });
+        let view = cx.entity().downgrade();
+        let f2 = field.clone();
+        let snippet = Button::new("type-snippet").outline().small().label("Type this").disabled(!on || !has_snippet).on_click(move |_, window, cx| {
+            let t = f2.read(cx).value().to_string();
+            let _ = view.update(cx, |this, cx| this.open_type_preview(t, Source::Snippet, window, cx));
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                Textarea::new(&field)
+                    .h(px(58.))
+                    .border_color(p.cap_edge)
+                    .text_size(px(size::SMALL))
+                    .aria_label("Text to type"),
+            )
+            .child(div().flex().items_center().gap(px(8.)).child(clip).child(file).child(div().flex_1()).child(snippet))
+    }
+
+    fn typing_progress(&self, t: &typing::TypingProgress, p: &Palette) -> Div {
+        let cmd = self.cmd.clone();
+        let f = t.fraction();
+        let left = typing::duration_text(t.time_left());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .pt(px(8.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Typing…"))
+            .child(div().h(px(6.)).rounded_full().bg(p.hairline).child(div().h_full().rounded_full().bg(p.text).w(relative(f))))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(p.muted)
+                            .font_features(theme::tabular())
+                            .child(format!("{} of {} characters · {left} left", typing::group(t.done), typing::group(t.total))),
+                    )
+                    .child(
+                        Button::new("type-stop")
+                            .danger()
+                            .label("Stop")
+                            .tooltip("Stop typing now and let go of every key")
+                            .on_click(move |_, _, _| cmd.send(UiCommand::CancelMacro)),
+                    ),
+            )
+    }
+
+    fn pick_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Type".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, window, cx| this.type_file(&path, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Read a text file (picked or dropped) and show the preview.
+    pub(super) fn type_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string());
+        let text = match std::fs::metadata(path) {
+            Ok(m) if m.is_dir() => Err(format!("“{name}” is a folder. Choose a text file.")),
+            Ok(m) if m.len() > MAX_FILE_BYTES => Err(format!(
+                "“{name}” is too large to type ({} MB). HIDCast types at most {} characters at a time.",
+                m.len() / (1024 * 1024),
+                typing::group(typing::MAX_CHARS)
+            )),
+            Ok(_) => match std::fs::read(path) {
+                Ok(b) => String::from_utf8(b).map_err(|_| format!("“{name}” isn't plain text (UTF-8), so HIDCast can't type it.")),
+                Err(e) => Err(format!("Can't open “{name}”: {e}")),
+            },
+            Err(e) => Err(format!("Can't open “{name}”: {e}")),
+        };
+        match text {
+            Ok(t) => self.open_type_preview(t, Source::File(name), window, cx),
+            Err(e) => self.state.last_error = Some(e),
+        }
+        cx.notify();
+    }
+
+    /// The preview: the first lines (unsupported characters highlighted),
+    /// counts, layout, time, options; then Type (or Skip them and type).
+    pub(super) fn open_type_preview(&mut self, text: String, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        self.type_opts = self.state.type_options;
+        let view = cx.entity().downgrade();
+        let p = Palette::get(cx);
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let Some(v) = view.upgrade() else { return dialog };
+            let (s, opts) = {
+                let v = v.read(cx);
+                (v.state.clone(), v.type_opts)
+            };
+            let layout = s.layout;
+            let target = s.target.as_deref().map(copy::target_phrase).unwrap_or_else(|| "the other computer".into());
+            let check = typing::check(&text, layout, &opts);
+            let empty = text.is_empty();
+            let skip = !check.unsupported.is_empty();
+            let too_long = check.size == Size::TooLong;
+            let ok = s.link_up && !empty && !too_long && s.typing.is_none() && s.macro_progress.is_none() && check.chars > check.unsupported.len();
+            let stats = format!(
+                "{} characters · {} line{} · {} layout · {}",
+                typing::group(check.chars),
+                typing::group(check.lines),
+                if check.lines == 1 { "" } else { "s" },
+                layout.name(),
+                typing::duration_text(check.estimate)
+            );
+            let note = |icon: IconName, color: Hsla, t: String| {
+                div().flex().items_start().gap(px(8.)).child(div().pt(px(1.)).child(Icon::new(icon).size(px(15.)).text_color(color))).child(div().flex_1().min_w_0().child(t))
+            };
+            let mut body = div().flex().flex_col().gap(px(10.)).child(div().text_color(p.muted).child(source.text()));
+            if empty {
+                body = body.child(note(
+                    IconName::CircleAlert,
+                    theme::red(),
+                    match source {
+                        Source::Clipboard => "The clipboard has no text. Copy some text, then try again.".into(),
+                        _ => "There is no text to type.".into(),
+                    },
+                ));
+            } else {
+                body = body.child(preview(&text, &check.unsupported, &p)).child(div().text_color(p.muted).font_features(theme::tabular()).child(stats));
+            }
+            if too_long {
+                body = body.child(note(
+                    IconName::CircleAlert,
+                    theme::red(),
+                    format!(
+                        "This is too long to type in one go: HIDCast types at most {} characters. Split it into smaller parts.",
+                        typing::group(typing::MAX_CHARS)
+                    ),
+                ));
+            } else if check.size == Size::Long {
+                body = body.child(note(
+                    IconName::Info,
+                    p.muted,
+                    format!("This is long. Typing it takes {}. You can stop at any time.", typing::duration_text(check.estimate)),
+                ));
+            }
+            if skip && !too_long {
+                let n = check.unsupported.len();
+                body = body.child(note(
+                    IconName::TriangleAlert,
+                    theme::red(),
+                    format!(
+                        "The {} layout can't type {} ({n} character{}, highlighted). Skip them, or cancel and choose the right keyboard layout in Settings.",
+                        layout.name(),
+                        typing::char_list(&check.unsupported_chars),
+                        if n == 1 { "" } else { "s" }
+                    ),
+                ));
+            }
+            if !s.link_up {
+                body = body.child(note(IconName::Info, p.muted, "Not connected to the receiver yet.".into()));
+            }
+            body = body.child(widgets::hairline(&p)).child(options(view.clone(), opts, &p));
+
+            let cmd = s.target_dev_id.map(|id| (id, v.read(cx).cmd.clone()));
+            let t = text.clone();
+            let label = if skip { "Skip them and type".to_string() } else { format!("Type on {target}") };
+            dialog
+                .w(px(480.))
+                .bg(p.raised)
+                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child(format!("Type text on {target}")))
+                .child(body)
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(Button::new("type-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("type-go").primary().label(label).disabled(!ok).on_click(move |_, window, cx| {
+                            if let Some((_, c)) = &cmd {
+                                c.send(UiCommand::TypeText { text: t.clone(), options: opts, skip_unsupported: skip });
+                            }
+                            window.close_dialog(cx);
+                        })),
+                )
+        });
+    }
+}
+
+/// The first lines of `text`, with the characters at `bad` (char
+/// positions) highlighted.
+fn preview(text: &str, bad: &[usize], p: &Palette) -> impl IntoElement {
+    let mut shown = String::new();
+    let mut ranges = Vec::new();
+    let mut lines = 0;
+    let mut cut = false;
+    for (i, c) in text.chars().enumerate() {
+        if i >= PREVIEW_CHARS || lines >= PREVIEW_LINES {
+            cut = true;
+            break;
+        }
+        let start = shown.len();
+        match c {
+            '\n' => {
+                lines += 1;
+                shown.push_str("⏎\n");
+            }
+            '\r' => {}
+            '\t' => shown.push_str("⇥ "),
+            c => shown.push(c),
+        }
+        if bad.binary_search(&i).is_ok() {
+            ranges.push(start..shown.len());
+        }
+    }
+    if cut {
+        shown.push_str("\n…");
+    }
+    let style = HighlightStyle { background_color: Some(theme::red().opacity(0.28)), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+    div()
+        .id("type-preview")
+        .max_h(px(170.))
+        .overflow_y_scroll()
+        .p(px(12.))
+        .rounded(px(8.))
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.hairline)
+        .font_family(mono_font())
+        .text_size(px(size::SMALL))
+        .child(StyledText::new(shown).with_highlights(ranges.into_iter().map(move |r| (r, style))))
+}
+
+/// Change the options and save them for this receiver.
+fn apply(view: &WeakEntity<HidcastView>, cx: &mut App, f: impl FnOnce(&mut TypeOptions)) {
+    let _ = view.update(cx, |this, cx| {
+        let mut n = this.type_opts;
+        f(&mut n);
+        this.type_opts = n;
+        if let Some(id) = this.state.target_dev_id {
+            this.cmd.send(UiCommand::SetTypeOptions { dev_id: id, options: n });
+        }
+        cx.notify();
+    });
+}
+
+/// Speed, line endings, the wait after each line. A change is saved for
+/// this receiver.
+fn options(view: WeakEntity<HidcastView>, o: TypeOptions, p: &Palette) -> Div {
+    let row = |label: &'static str, control: AnyElement| {
+        div().flex().items_center().justify_between().gap(px(12.)).child(div().text_color(p.text).child(label)).child(control)
+    };
+    let v = view.clone();
+    let speed = ButtonGroup::new("type-speed")
+        .outline()
+        .xsmall()
+        .children(Speed::ALL.iter().enumerate().map(|(i, s)| {
+            Button::new(("speed", i)).label(format!("{} · {} ms", s.label(), s.key_delay().as_millis())).selected(o.speed == *s)
+        }))
+        .on_click(move |ix: &Vec<usize>, _, cx| {
+            if let Some(&i) = ix.first() {
+                apply(&v, cx, |n| n.speed = Speed::ALL[i]);
+            }
+        });
+    let v = view.clone();
+    let lines = ButtonGroup::new("type-lines")
+        .outline()
+        .xsmall()
+        .child(Button::new("lines-enter").label("Enter after each").selected(!o.skip_blank_lines))
+        .child(Button::new("lines-skip").label("Skip blank lines").selected(o.skip_blank_lines))
+        .on_click(move |ix: &Vec<usize>, _, cx| {
+            if let Some(&i) = ix.first() {
+                apply(&v, cx, |n| n.skip_blank_lines = i == 1);
+            }
+        });
+    let v = view;
+    let wait = ButtonGroup::new("type-wait")
+        .outline()
+        .xsmall()
+        .children(LINE_WAITS.iter().enumerate().map(|(i, ms)| Button::new(("wait", i)).label(wait_label(*ms)).selected(o.line_wait_ms == *ms)))
+        .on_click(move |ix: &Vec<usize>, _, cx| {
+            if let Some(&i) = ix.first() {
+                apply(&v, cx, |n| n.line_wait_ms = LINE_WAITS[i]);
+            }
+        });
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(row("Speed", speed.into_any_element()))
+        .child(div().text_size(px(size::SMALL)).text_color(p.muted).child("Slow suits older control panels that miss keys."))
+        .child(row("Lines", lines.into_any_element()))
+        .child(row("Wait after each line", wait.into_any_element()))
+}

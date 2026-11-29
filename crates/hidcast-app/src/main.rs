@@ -2,10 +2,17 @@
 //!
 //! `hidcast` with no subcommand (or `hidcast gui`) opens the app window;
 //! every other subcommand is the CLI in [`cli`].
+//!
+//! Windows: a GUI program (no console window when double-clicked). Started
+//! with arguments from a terminal, it attaches to that terminal's console
+//! so the command-line output still shows.
+
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod cli;
 mod control;
 mod controller;
+mod desktop;
 mod dongle;
 mod firmware;
 mod gui;
@@ -40,11 +47,28 @@ fn gui_invocation(args: &[OsString]) -> Option<gui::GuiArgs> {
     }
 }
 
+/// Windows: print to the terminal we were started from, if any.
+#[cfg(windows)]
+fn attach_console(args: &[OsString]) {
+    if args.len() > 1 {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // Fails (harmlessly) when there is no parent console.
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
+}
+
 fn main() -> std::process::ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
+    #[cfg(windows)]
+    attach_console(&args);
     let result = match gui_invocation(&args) {
         Some(g) => {
-            init_logging(g.verbose);
+            // The app logs to a file in the log folder; development runs
+            // (canned states, screenshots) to the terminal.
+            let dev = g.gui_smoke_test.is_some() || g.gui_shots.is_some();
+            if dev || !desktop::init_file_logging(g.verbose) {
+                init_logging(g.verbose);
+            }
             gui::run(g)
         }
         None => {
@@ -56,6 +80,7 @@ fn main() -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
+            log::error!("{e:#}");
             eprintln!("error: {e:#}");
             std::process::ExitCode::FAILURE
         }

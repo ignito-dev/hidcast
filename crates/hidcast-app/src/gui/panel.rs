@@ -160,7 +160,7 @@ impl HidcastView {
         self.name_input.clone().expect("set")
     }
 
-    fn layout_menu(&self, id: &'static str, current: Layout, on_pick: impl Fn(Layout, &mut App) + 'static) -> impl IntoElement {
+    pub(super) fn layout_menu(&self, id: &'static str, current: Layout, on_pick: impl Fn(Layout, &mut App) + 'static) -> impl IntoElement {
         let pick = std::rc::Rc::new(on_pick);
         Button::new(id).outline().small().dropdown_caret(true).label(current.name()).dropdown_menu(move |mut menu, _, _| {
             for l in LAYOUTS {

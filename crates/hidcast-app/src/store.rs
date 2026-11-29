@@ -47,10 +47,26 @@ impl KeyStoreKind {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub key_store: KeyStoreKind,
+    /// The grab toggle ("double-tap RAlt", "Ctrl+Alt+Space"); unset = the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey: Option<String>,
+    /// Capture / release sounds.
+    #[serde(default = "yes")]
+    pub sounds: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { key_store: KeyStoreKind::default(), hotkey: None, sounds: true }
+    }
 }
 
 impl Settings {
@@ -358,6 +374,21 @@ pub struct ReceiverMeta {
     /// Windows or Linux PC), else on / off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_cmd_ctrl: Option<bool>,
+    /// "Type text" options; absent = the defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typing: Option<TypingMeta>,
+}
+
+/// Stored "Type text" options.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypingMeta {
+    /// "normal", "slow", "fast".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<String>,
+    #[serde(default)]
+    pub skip_blank_lines: bool,
+    #[serde(default)]
+    pub line_wait_ms: u32,
 }
 
 /// The layout to type with on `r`'s target: its `layout` setting, or en-US
@@ -470,6 +501,7 @@ impl KeyStore {
             layout: None,
             target_os_override: None,
             swap_cmd_ctrl: None,
+            typing: None,
         };
         m.receivers.push(meta.clone());
         if let Err(e) = self.save(&m) {
@@ -530,6 +562,11 @@ impl KeyStore {
         self.update(sel, |r| r.target_os_override = os.filter(|o| *o != TargetOs::Unknown).map(|o| o.id().to_owned()))
     }
 
+    /// Set the "Type text" options (`None` = the defaults).
+    pub fn set_typing(&self, sel: &str, t: Option<TypingMeta>) -> Result<ReceiverMeta> {
+        self.update(sel, |r| r.typing = t)
+    }
+
     /// Set the Cmd↔Ctrl swap: `None` = automatic.
     pub fn set_swap(&self, sel: &str, swap: Option<bool>) -> Result<ReceiverMeta> {
         self.update(sel, |r| r.swap_cmd_ctrl = swap)
@@ -588,6 +625,11 @@ mod tests {
     fn settings_default_to_file() {
         let s: Settings = toml::from_str("").unwrap();
         assert_eq!(s.key_store, KeyStoreKind::File);
+        assert!(s.sounds && s.hotkey.is_none());
+        let s: Settings = toml::from_str("hotkey = \"Ctrl+Alt+Space\"\nsounds = false").unwrap();
+        assert_eq!((s.hotkey.as_deref(), s.sounds), (Some("Ctrl+Alt+Space"), false));
+        let text = toml::to_string_pretty(&Settings::default()).unwrap();
+        assert!(!text.contains("hotkey"), "{text}");
         let s: Settings = toml::from_str("key_store = \"keychain\"").unwrap();
         assert_eq!(s.key_store, KeyStoreKind::Keychain);
     }
@@ -652,6 +694,9 @@ mod tests {
         let r = s.set_target_os("bench-1", Some(TargetOs::Linux)).unwrap();
         assert_eq!(r.target_os_override.as_deref(), Some("linux"));
         s.set_swap("bench-1", Some(false)).unwrap();
+        let t = TypingMeta { speed: Some("slow".into()), skip_blank_lines: true, line_wait_ms: 200 };
+        assert_eq!(s.set_typing("bench-1", Some(t.clone())).unwrap().typing, Some(t.clone()));
+        assert_eq!(s.find("bench-1").unwrap().typing, Some(t));
         let text = std::fs::read_to_string(dir.join(META_FILE)).unwrap();
         assert!(text.contains("target_os_override = \"linux\"") && text.contains("swap_cmd_ctrl = false"), "{text}");
         let r = s.find("bench-1").unwrap();
