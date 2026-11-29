@@ -40,7 +40,7 @@ static CTL_IDLE_MS: AtomicU32 = AtomicU32::new(IDLE_INFINITE);
 
 /// Keyboard LED state set by the target PC (Num/Caps/Scroll...).
 pub static KB_LEDS: AtomicU8 = AtomicU8::new(0);
-/// Signalled on every LED change; Phase 2 forwards it as `DeviceMsg::Leds`.
+/// Signalled on every LED change; the BLE session forwards it as `DeviceMsg::Leds`.
 pub static KB_LEDS_CHANGED: Signal<Cs, u8> = Signal::new();
 
 /// Last input reports handed to USB, for GET_REPORT.
@@ -120,6 +120,7 @@ impl RequestHandler for KbHandler {
     fn set_protocol(&mut self, mode: HidProtocolMode) -> OutResponse {
         crate::dlog!("kbd SET_PROTOCOL {:?}", mode);
         store_protocol(&KB_PROTOCOL, mode);
+        super::STATUS_CHANGED.signal(());
         OutResponse::Accepted
     }
 
