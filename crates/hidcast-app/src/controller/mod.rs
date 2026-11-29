@@ -22,9 +22,12 @@
 pub mod banner;
 pub mod capture_ext;
 pub mod copy;
+pub mod editing;
 pub mod local;
 pub mod macros;
 pub mod target;
+pub mod typing;
+pub mod usage;
 pub mod usb_view;
 #[cfg(test)]
 mod tests;
@@ -47,6 +50,8 @@ use tokio_util::sync::CancellationToken;
 pub use banner::KeyPlatform;
 use local::{Detected, LocalDevice, LocalJobKind, LocalJobView, LocalKind, LocalUsb};
 use macros::MacroEntry;
+pub use hidcast_macros::{Macro, MacroSet};
+use typing::{TypeOptions, TypingProgress};
 pub use target::{SwapSetting, TargetOs};
 
 // ------------------------------------------------------------------ inputs ---
@@ -63,6 +68,8 @@ pub struct ReceiverInfo {
     pub os_override: Option<TargetOs>,
     /// "Swap ⌘ and Ctrl".
     pub swap: SwapSetting,
+    /// "Type text" options.
+    pub typing: TypeOptions,
 }
 
 impl std::fmt::Debug for ReceiverInfo {
@@ -134,6 +141,9 @@ pub trait ReceiverSource: Send + Sync + 'static {
     fn set_swap(&self, _dev_id: u64, _swap: SwapSetting) -> Result<(), String> {
         Err(READ_ONLY.into())
     }
+    fn set_typing(&self, _dev_id: u64, _opts: TypeOptions) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
     /// Board recorded for a receiver ("nicenano"), if known.
     fn board(&self, _dev_id: u64) -> Option<String> {
         None
@@ -152,7 +162,58 @@ const READ_ONLY: &str = "the receiver list is read-only here";
 /// Macros configured per target.
 pub trait MacroProvider: Send + Sync + 'static {
     fn for_target(&self, rx: &ReceiverInfo) -> Result<Vec<MacroEntry>, String>;
+    /// Every macro, for the editor.
+    fn library(&self) -> Result<MacroSet, String> {
+        Err(READ_ONLY.into())
+    }
+    /// Replace every macro (the editor's Save).
+    fn save_library(&self, _set: &MacroSet) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
 }
+
+/// App preferences the user changes in the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prefs {
+    /// The grab toggle (`HotkeyConfig` syntax); `None` = the default.
+    pub hotkey: Option<String>,
+    pub sounds: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { hotkey: None, sounds: true }
+    }
+}
+
+/// Where preferences and the usage history live, and the OS login item
+/// (desktop: `settings.toml`, `usage.toml`, a login item). The defaults
+/// keep everything in memory.
+pub trait AppStore: Send + Sync + 'static {
+    fn load_prefs(&self) -> Prefs {
+        Prefs::default()
+    }
+    fn save_prefs(&self, _p: &Prefs) -> Result<(), String> {
+        Ok(())
+    }
+    fn load_usage(&self) -> usage::Usage {
+        usage::Usage::default()
+    }
+    fn save_usage(&self, _u: &usage::Usage) -> Result<(), String> {
+        Ok(())
+    }
+    /// Opens at login? `None`: not available here.
+    fn launch_at_login(&self) -> Option<bool> {
+        None
+    }
+    fn set_launch_at_login(&self, _on: bool) -> Result<(), String> {
+        Err("opening at login isn't available here".into())
+    }
+}
+
+/// [`AppStore`] that keeps nothing (tests, the terminal front-end).
+pub struct NoAppStore;
+impl AppStore for NoAppStore {}
 
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +251,7 @@ pub struct Deps {
     pub macros: Arc<dyn MacroProvider>,
     /// This computer's USB, for receivers plugged into it.
     pub local: Arc<dyn LocalUsb>,
+    pub app: Arc<dyn AppStore>,
 }
 
 pub type LinkTweak = Arc<dyn Fn(&mut LinkConfig) + Send + Sync>;
@@ -218,6 +280,12 @@ pub struct ControllerConfig {
     /// Local jobs: wait for the bootloader / for the receiver to restart.
     pub bootloader_timeout: Duration,
     pub restart_timeout: Duration,
+    /// Running as an installed app (macOS: from HIDCast.app), not from a
+    /// terminal: the permission screen names the app only.
+    pub packaged: bool,
+    /// The hotkey came from the command line: changing it in settings
+    /// still works, for this run.
+    pub hotkey_from_args: bool,
 }
 
 impl Default for ControllerConfig {
@@ -236,6 +304,8 @@ impl Default for ControllerConfig {
             search_long_after: Duration::from_secs(10),
             bootloader_timeout: Duration::from_secs(15),
             restart_timeout: Duration::from_secs(20),
+            packaged: false,
+            hotkey_from_args: false,
         }
     }
 }
@@ -376,8 +446,39 @@ pub struct UiState {
     /// Why Take control (and the hotkey) is off, when it is.
     pub control_blocked: Option<String>,
     pub key_store: KeyStoreView,
+    /// Settings the user changes in the window.
+    pub prefs: PrefsView,
+    /// The "Send keys" row: the user's most-used keys for this target's
+    /// OS, or its defaults. Re-ranked only when the receiver or the target
+    /// OS changes (so it never reflows under the pointer).
+    pub send_row: Vec<macros::SoftKeyEntry>,
+    /// Every macro (the editor), and why they couldn't be read.
+    pub macro_library: Vec<Macro>,
+    pub macro_library_error: Option<String>,
+    /// Bumped after each successful save of the macros.
+    pub macros_saved: u32,
+    /// The selected receiver's "Type text" options.
+    pub type_options: TypeOptions,
+    /// "Type text" in progress.
+    pub typing: Option<TypingProgress>,
+    /// See [`ControllerConfig::packaged`].
+    pub packaged: bool,
     /// The controller has shut down.
     pub stopped: bool,
+}
+
+/// The settings sheet's model.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct PrefsView {
+    /// The active hotkey (`HotkeyConfig` syntax).
+    pub hotkey: String,
+    pub sounds: bool,
+    /// `None`: not available on this system / build.
+    pub launch_at_login: Option<bool>,
+    /// Soft-key uses remembered (for "Reset").
+    pub usage_entries: usize,
+    /// Capturing a new hotkey in settings (the hotkey is off meanwhile).
+    pub recording_hotkey: bool,
 }
 
 impl UiState {
@@ -430,8 +531,28 @@ pub enum UiCommand {
     /// Run a macro by name. The UI confirms first when `needs_confirm`.
     RunMacro(String),
     CancelMacro,
-    /// Type this text on the target (the UI reads the clipboard).
-    TypeClipboard(String),
+    /// Type this text on the target (the clipboard, a file, a snippet).
+    /// Characters the layout can't type are left out when
+    /// `skip_unsupported`, else nothing is typed.
+    TypeText { text: String, options: TypeOptions, skip_unsupported: bool },
+    /// A receiver's "Type text" options.
+    SetTypeOptions { dev_id: u64, options: TypeOptions },
+    /// A receiver's keyboard layout.
+    SetLayout { dev_id: u64, layout: Layout },
+    /// New grab toggle (`HotkeyConfig` syntax); refused if unsafe.
+    SetHotkey(String),
+    /// The settings sheet is recording a shortcut: the hotkey is off.
+    RecordingHotkey(bool),
+    SetSounds(bool),
+    SetLaunchAtLogin(bool),
+    /// Forget which soft keys were used.
+    ResetUsage,
+    /// Re-read every macro (the editor opens).
+    ReloadMacros,
+    /// Replace every macro.
+    SaveMacros(MacroSet),
+    /// Run a macro that isn't saved yet (the editor's Test run).
+    TestMacro(Macro),
     Identify,
     /// Reload the receiver list and scan.
     Rescan,
@@ -534,7 +655,17 @@ type SharedLink = Arc<Mutex<Option<LinkHandle>>>;
 pub struct Controller;
 
 impl Controller {
-    pub fn spawn(cfg: ControllerConfig, deps: Deps) -> std::io::Result<ControllerHandle> {
+    pub fn spawn(mut cfg: ControllerConfig, deps: Deps) -> std::io::Result<ControllerHandle> {
+        // The saved hotkey, unless the command line chose one.
+        let prefs = deps.app.load_prefs();
+        if !cfg.hotkey_from_args
+            && let Some(saved) = prefs.hotkey.as_deref()
+        {
+            match editing::parse_hotkey(saved) {
+                Ok(h) => cfg.router.hotkey = h,
+                Err(e) => log::warn!("saved hotkey {saved:?} not used: {e}"),
+            }
+        }
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("hidcast-ctl").enable_all().build()?;
         let (router, outputs) = Router::new(cfg.router.clone());
         // Until a link is up, a grab auto-releases after the link-down timeout.
@@ -566,6 +697,7 @@ impl Controller {
             hotkey_caps: copy::hotkey_caps(&cfg.router.hotkey, cfg.platform),
             emergency_text: capture_ext::emergency_help(),
             capture: CaptureView { backend: backend_name, ..Default::default() },
+            packaged: cfg.packaged,
             ..Default::default()
         };
         let (state_tx, state_rx) = watch::channel(init.clone());
@@ -601,6 +733,11 @@ impl Controller {
             bundled: HashMap::new(),
             local_task: None,
             release_reason: None,
+            app: deps.app,
+            prefs,
+            usage: usage::Usage::default(),
+            ranked_for: None,
+            recording_hotkey: false,
             s: init,
             state_tx,
         };
@@ -732,6 +869,8 @@ enum Job {
     Connector(u64, Result<Box<dyn Connector>, String>),
     ScanDone(Result<Vec<ScanHit>, String>),
     Progress(u64, usize, usize),
+    /// Characters typed so far.
+    TypeProgress(u64, usize),
     Done(u64, String, Result<(), String>),
     Notice(Notice),
     Error(String),
@@ -801,6 +940,13 @@ struct Core {
     local_task: Option<(u64, Option<u64>, tokio::task::JoinHandle<()>)>,
     /// The reason for the next `Released`, when the controller forced it.
     release_reason: Option<String>,
+    app: Arc<dyn AppStore>,
+    prefs: Prefs,
+    usage: usage::Usage,
+    /// What the "Send keys" row was ranked for: (receiver, soft-key set).
+    ranked_for: Option<(Option<u64>, &'static str)>,
+    /// Settings is recording a new hotkey: engaging is off.
+    recording_hotkey: bool,
     s: UiState,
     state_tx: watch::Sender<UiState>,
 }
@@ -857,6 +1003,15 @@ impl Core {
     }
 
     fn startup(&mut self) {
+        self.usage = self.app.load_usage();
+        self.s.prefs = PrefsView {
+            hotkey: self.hotkey.to_string(),
+            sounds: self.prefs.sounds,
+            launch_at_login: self.app.launch_at_login(),
+            usage_entries: self.usage.entries.len(),
+            recording_hotkey: false,
+        };
+        self.reload_library();
         self.reload_receivers();
         self.selected = match self.cfg.initial {
             Some(id) => Some(id),
@@ -1120,7 +1275,11 @@ impl Core {
             }
             Ctl::CommandLayer(false) => {}
             // In the target's terms; never swapped.
-            Ctl::Command(Command::SendChord(keys)) => self.send_chord(target::command_chord(self.s.effective_os, keys)),
+            Ctl::Command(Command::SendChord(keys)) => {
+                let keys = target::command_chord(self.s.effective_os, keys);
+                self.record_use(&keys);
+                self.send_chord(keys)
+            }
             Ctl::Command(Command::RunMacro(n)) => {
                 let found = self.visible_macros().find(|m| m.slot == Some(n)).cloned();
                 match found {
@@ -1183,10 +1342,18 @@ impl Core {
                     p.total = total;
                 }
             }
+            Job::TypeProgress(id, done) => {
+                if let (Some(j), Some(p)) = (&self.job, self.s.typing.as_mut())
+                    && j.id == id
+                {
+                    p.done = done;
+                }
+            }
             Job::Done(id, name, r) => {
                 if self.job.as_ref().is_some_and(|j| j.id == id) {
                     self.job = None;
                     self.s.macro_progress = None;
+                    self.s.typing = None;
                 }
                 match r {
                     Ok(()) => self.notice(format!("[macro] {name}: done")),
@@ -1284,7 +1451,10 @@ impl Core {
                     self.connect(id);
                 }
             }
-            UiCommand::SendSoftKey(keys) => self.send_chord(keys),
+            UiCommand::SendSoftKey(keys) => {
+                self.record_use(&keys);
+                self.send_chord(keys)
+            }
             UiCommand::RunMacro(name) => {
                 if self.s.confirm_request.as_deref() == Some(name.as_str()) {
                     self.s.confirm_request = None;
@@ -1292,7 +1462,53 @@ impl Core {
                 self.run_macro(&name)
             }
             UiCommand::CancelMacro => self.cancel_job(),
-            UiCommand::TypeClipboard(text) => self.type_text(text),
+            UiCommand::TypeText { text, options, skip_unsupported } => self.type_text(text, options, skip_unsupported),
+            UiCommand::SetTypeOptions { dev_id, options } => match self.receivers_src.set_typing(dev_id, options) {
+                Ok(()) => self.reload_receivers(),
+                Err(e) => self.warn(format!("Could not save the typing options: {e}")),
+            },
+            UiCommand::SetLayout { dev_id, layout } => match self.receivers_src.set_layout(dev_id, layout) {
+                Ok(()) => self.reload_receivers(),
+                Err(e) => self.warn(format!("Could not set the layout: {e}")),
+            },
+            UiCommand::SetHotkey(text) => self.set_hotkey(&text),
+            UiCommand::RecordingHotkey(on) => {
+                self.recording_hotkey = on;
+                self.s.prefs.recording_hotkey = on;
+            }
+            UiCommand::SetSounds(on) => {
+                self.prefs.sounds = on;
+                self.s.prefs.sounds = on;
+                self.save_prefs();
+            }
+            UiCommand::SetLaunchAtLogin(on) => {
+                if let Err(e) = self.app.set_launch_at_login(on) {
+                    self.warn(format!("Could not change “Open at login”: {e}"));
+                }
+                self.s.prefs.launch_at_login = self.app.launch_at_login();
+            }
+            UiCommand::ResetUsage => {
+                self.usage = usage::Usage::default();
+                if let Err(e) = self.app.save_usage(&self.usage) {
+                    self.warn(format!("Could not reset the key history: {e}"));
+                }
+                self.s.prefs.usage_entries = 0;
+                self.ranked_for = None;
+            }
+            UiCommand::ReloadMacros => self.reload_library(),
+            UiCommand::SaveMacros(set) => match self.macro_src.save_library(&set) {
+                Ok(()) => {
+                    self.notice(format!("[macro] saved {} macro(s)", set.macros.len()));
+                    self.s.macros_saved = self.s.macros_saved.wrapping_add(1);
+                    self.reload_library();
+                    self.reload_target_macros();
+                }
+                Err(e) => self.warn(format!("Macros not saved: {e}")),
+            },
+            UiCommand::TestMacro(m) => {
+                let e = MacroEntry::new(m);
+                self.run_entry(e);
+            }
             UiCommand::Identify => match self.current_link() {
                 Some(l) if l.is_active() => {
                     l.identify();
@@ -1461,7 +1677,7 @@ impl Core {
         });
     }
 
-    fn begin_job(&mut self, name: &str) -> Option<(u64, CancellationToken, LinkHandle)> {
+    fn begin_job(&mut self, name: &str, typing: Option<TypingProgress>) -> Option<(u64, CancellationToken, LinkHandle)> {
         if let Some(j) = &self.job {
             let busy = j.name.clone();
             self.warn(format!("{busy} is still running (cancel it first)"));
@@ -1472,7 +1688,11 @@ impl Core {
         let cancel = CancellationToken::new();
         let while_captured = self.router.mode() != Mode::Released;
         self.job = Some(RunningJob { id, name: name.to_string(), cancel: cancel.clone(), while_captured });
-        self.s.macro_progress = Some(MacroProgress { name: name.to_string(), done: 0, total: 0 });
+        if typing.is_some() {
+            self.s.typing = typing;
+        } else {
+            self.s.macro_progress = Some(MacroProgress { name: name.to_string(), done: 0, total: 0 });
+        }
         Some((id, cancel, l))
     }
 
@@ -1481,8 +1701,14 @@ impl Core {
             self.warn(format!("no macro called {name:?} for this target"));
             return;
         };
+        self.run_entry(m);
+    }
+
+    fn run_entry(&mut self, m: MacroEntry) {
+        let name = m.name.clone();
+        let name = name.as_str();
         let Some(rx) = self.selected_rx().cloned() else { return };
-        let Some((id, cancel, l)) = self.begin_job(name) else { return };
+        let Some((id, cancel, l)) = self.begin_job(name, None) else { return };
         self.used.insert((rx.dev_id, m.name.clone()));
         let jobs = self.job_tx.clone();
         let key_delay = self.cfg.key_delay;
@@ -1497,52 +1723,108 @@ impl Core {
         });
     }
 
-    fn type_text(&mut self, text: String) {
+    fn type_text(&mut self, text: String, options: TypeOptions, skip_unsupported: bool) {
         let Some(rx) = self.selected_rx().cloned() else {
             self.warn("choose a receiver first");
             return;
         };
-        if let Err(e) = rx.layout.strokes(&text) {
-            self.warn(format!("can't type that on a {} keyboard: {e}", rx.layout.name()));
+        let plan = match typing::plan(&text, rx.layout, &options, skip_unsupported) {
+            Ok(p) => p,
+            Err(e) => {
+                self.warn(e);
+                return;
+            }
+        };
+        let total = typing::plan_chars(&plan);
+        if total == 0 {
+            self.warn("There is nothing to type.");
             return;
         }
-        let name = "Type clipboard";
-        let Some((id, cancel, l)) = self.begin_job(name) else { return };
+        let name = "Type text";
+        let progress = TypingProgress { done: 0, total, started: Instant::now(), options };
+        let Some((id, cancel, l)) = self.begin_job(name, Some(progress)) else { return };
+        self.notice(format!("[type] {total} characters with the {} layout", rx.layout.name()));
         let jobs = self.job_tx.clone();
         tokio::spawn(async move {
-            let chars: Vec<char> = text.chars().collect();
-            let total = chars.len();
-            let mut r = Ok(());
-            let mut buf = [0u8; 4];
-            for (i, c) in chars.iter().enumerate() {
-                if cancel.is_cancelled() {
-                    l.release_all();
-                    r = Err(macros::CANCELLED.to_string());
-                    break;
-                }
-                let typed = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => None,
-                    r = l.type_text(c.encode_utf8(&mut buf), rx.layout) => Some(r),
-                };
-                match typed {
-                    None => {
-                        l.release_all();
-                        r = Err(macros::CANCELLED.to_string());
-                        break;
-                    }
-                    Some(Err(e)) => {
-                        r = Err(e.to_string());
-                        break;
-                    }
-                    Some(Ok(())) => {}
-                }
-                if i % 4 == 3 || i + 1 == total {
-                    let _ = jobs.send(Job::Progress(id, i + 1, total));
-                }
-            }
+            let pj = jobs.clone();
+            let r = typing::run(&l, &plan, rx.layout, options.speed.key_delay(), &cancel, move |d| {
+                let _ = pj.send(Job::TypeProgress(id, d));
+            })
+            .await;
             let _ = jobs.send(Job::Done(id, name.to_string(), r));
         });
+    }
+
+    // ------------------------------------------------------- preferences ---
+
+    fn save_prefs(&mut self) {
+        if let Err(e) = self.app.save_prefs(&self.prefs) {
+            self.warn(format!("Could not save the settings: {e}"));
+        }
+    }
+
+    fn set_hotkey(&mut self, text: &str) {
+        let h = match editing::parse_hotkey(text) {
+            Ok(h) => h,
+            Err(e) => {
+                self.warn(e);
+                return;
+            }
+        };
+        self.router.set_hotkey(h.clone());
+        let p = self.cfg.platform;
+        self.s.hotkey_text = banner::hotkey_text(&h, p);
+        self.s.hotkey_short = banner::hotkey_short(&h, p);
+        self.s.hotkey_caps = copy::hotkey_caps(&h, p);
+        self.s.prefs.hotkey = h.to_string();
+        self.prefs.hotkey = Some(h.to_string());
+        self.notice(format!("hotkey: {h}"));
+        self.hotkey = h;
+        self.save_prefs();
+    }
+
+    /// One use of a soft key or a command-layer chord.
+    fn record_use(&mut self, keys: &[HidKey]) {
+        self.usage.record(self.s.effective_os, keys, usage::now_secs());
+        self.s.prefs.usage_entries = self.usage.entries.len();
+        if let Err(e) = self.app.save_usage(&self.usage) {
+            log::warn!("usage history not saved: {e}");
+        }
+    }
+
+    /// Rank the "Send keys" row when the receiver or the target's key set
+    /// changed since the last ranking (not on every use).
+    fn rerank(&mut self) {
+        let key = (self.selected, usage::set_id(self.s.effective_os));
+        if self.ranked_for == Some(key) {
+            return;
+        }
+        self.ranked_for = Some(key);
+        let keys = macros::soft_keys(self.s.effective_os);
+        self.s.send_row = usage::rank(&keys, &self.usage, self.s.effective_os, usage::now_secs());
+    }
+
+    fn reload_library(&mut self) {
+        match self.macro_src.library() {
+            Ok(set) => {
+                self.s.macro_library = set.macros;
+                self.s.macro_library_error = None;
+            }
+            Err(e) => {
+                self.s.macro_library = Vec::new();
+                self.s.macro_library_error = Some(e);
+            }
+        }
+    }
+
+    /// Re-read the selected receiver's macros (after a save).
+    fn reload_target_macros(&mut self) {
+        if let Some(rx) = self.selected_rx().cloned() {
+            match self.macro_src.for_target(&rx) {
+                Ok(m) => self.macros = m,
+                Err(e) => self.warn(format!("macros: {e}")),
+            }
+        }
     }
 
     // ----------------------------------------------------- local receiver ---
@@ -1596,8 +1878,9 @@ impl Core {
         } else {
             None
         };
-        if blocked.is_some() != !self.router.engage_allowed() {
-            self.router.set_engage_allowed(blocked.is_none());
+        let allow = blocked.is_none() && !self.recording_hotkey;
+        if allow != self.router.engage_allowed() {
+            self.router.set_engage_allowed(allow);
         }
         if let Some(why) = &blocked
             && self.router.mode() != Mode::Released
@@ -1737,6 +2020,7 @@ impl Core {
         self.s.target = sel.as_ref().map(|r| r.name.clone());
         self.s.target_dev_id = sel.as_ref().map(|r| r.dev_id);
         self.s.layout = sel.as_ref().map(|r| r.layout).unwrap_or_default();
+        self.s.type_options = sel.as_ref().map(|r| r.typing).unwrap_or_default();
         self.s.receivers = self
             .receivers
             .iter()
@@ -1750,6 +2034,7 @@ impl Core {
             })
             .collect();
         self.sync_swap();
+        self.rerank();
         let macros: Vec<MacroView> = self
             .visible_macros()
             .map(|m| MacroView {

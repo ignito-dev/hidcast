@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# Build HIDCast.app (macOS).
+# Build HIDCast.app, a .zip and a drag-to-Applications .dmg (macOS).
 #
 #   packaging/macos/build-app.sh                 # ad-hoc signed (dev)
 #   SIGN_IDENTITY="HIDCast Dev" packaging/macos/build-app.sh
 #   SIGN_IDENTITY="Developer ID Application: …" NOTARY_PROFILE=hidcast-notary \
 #     packaging/macos/build-app.sh      # signed, notarized, stapled .app/.zip/.dmg
+#
+# Options (environment):
+#   SKIP_FIRMWARE=1   use the release firmware already in firmware/dist/release
+#                     (CI builds it once on Linux) instead of building it here
+#   OUT_NAME=…        base name of the .zip/.dmg (default HIDCast)
 #
 # Why sign with a stable identity: macOS ties the Input Monitoring /
 # Accessibility / Bluetooth grants to the code signature. Ad-hoc signatures
@@ -12,19 +17,22 @@
 # development create a self-signed "Code Signing" certificate named e.g.
 # "HIDCast Dev" in Keychain Access (Certificate Assistant → Create a
 # Certificate…) and pass it as SIGN_IDENTITY. For distribution use a Developer
-# ID certificate, then notarize:
-#   xcrun notarytool submit dist/HIDCast.zip --keychain-profile <profile> --wait
-#   xcrun stapler staple dist/HIDCast.app
+# ID certificate, then notarize (NOTARY_PROFILE, created once with
+# `xcrun notarytool store-credentials hidcast-notary --apple-id … --team-id …`
+# or `--key … --key-id … --issuer …`).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
-FLAVOR=release ./firmware/build.sh nicenano >/dev/null
-FLAVOR=release ./firmware/build.sh pca10059 >/dev/null
+if [[ "${SKIP_FIRMWARE:-}" != 1 ]]; then
+  FLAVOR=release ./firmware/build.sh nicenano >/dev/null
+  FLAVOR=release ./firmware/build.sh pca10059 >/dev/null
+fi
 HIDCAST_FIRMWARE_DIR="$root/firmware/dist/release" \
   cargo build --release -p hidcast-app --features embed-firmware
 
-version="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"name":"hidcast-app","version":"\([^"]*\)".*/\1/p')"
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+name="${OUT_NAME:-HIDCast}"
 app="dist/HIDCast.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -39,22 +47,29 @@ codesign --force --options runtime "$ts" \
   --entitlements packaging/macos/entitlements.plist \
   --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
-( cd dist && rm -f HIDCast.zip && ditto -c -k --keepParent HIDCast.app HIDCast.zip )
 
-# Notarize when a Developer ID identity and a notarytool keychain profile are
-# set: NOTARY_PROFILE=hidcast-notary (created once with
-# `xcrun notarytool store-credentials hidcast-notary --apple-id … --team-id …`).
+notarize() { xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait; }
 if [[ -n "${NOTARY_PROFILE:-}" && "$identity" != "-" ]]; then
-  echo "notarizing (this takes a few minutes)…"
-  xcrun notarytool submit dist/HIDCast.zip --keychain-profile "$NOTARY_PROFILE" --wait
+  echo "notarizing the app (this takes a few minutes)…"
+  ( cd dist && rm -f notarize.zip && ditto -c -k --keepParent HIDCast.app notarize.zip )
+  notarize dist/notarize.zip
+  rm -f dist/notarize.zip
   xcrun stapler staple "$app"
-  ( cd dist && rm -f HIDCast.zip && ditto -c -k --keepParent HIDCast.app HIDCast.zip )
-  # A drag-to-Applications disk image.
-  rm -f dist/HIDCast.dmg
-  hdiutil create -volname HIDCast -srcfolder "$app" -ov -format UDZO dist/HIDCast.dmg >/dev/null
-  codesign --force --sign "$identity" dist/HIDCast.dmg
-  xcrun notarytool submit dist/HIDCast.dmg --keychain-profile "$NOTARY_PROFILE" --wait
-  xcrun stapler staple dist/HIDCast.dmg
-  echo "notarized: dist/HIDCast.app, dist/HIDCast.zip, dist/HIDCast.dmg"
 fi
-echo "built $root/$app (signed with: $identity)"
+( cd dist && rm -f "$name.zip" && ditto -c -k --keepParent HIDCast.app "$name.zip" )
+
+# A drag-to-Applications disk image.
+stage="$(mktemp -d)"
+cp -R "$app" "$stage/"
+ln -s /Applications "$stage/Applications"
+rm -f "dist/$name.dmg"
+hdiutil create -volname HIDCast -srcfolder "$stage" -ov -format UDZO "dist/$name.dmg" >/dev/null
+rm -rf "$stage"
+if [[ "$identity" != "-" ]]; then
+  codesign --force --sign "$identity" "dist/$name.dmg"
+  if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+    notarize "dist/$name.dmg"
+    xcrun stapler staple "dist/$name.dmg"
+  fi
+fi
+echo "built $root/$app, dist/$name.zip, dist/$name.dmg (signed with: $identity${NOTARY_PROFILE:+, notarized})"

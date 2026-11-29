@@ -9,8 +9,6 @@ use std::time::Instant;
 use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::popover::Popover;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -18,19 +16,22 @@ use gpui_kit::*;
 
 use super::assets;
 use super::audio::{Audio, Cue};
+use super::editor::MacroEditor;
+use super::settings::HotkeyRec;
+use super::typetext::Source;
 use super::overlay;
 use super::route::{self, Route, RouteMode};
 use super::theme::{self, Palette, size};
 use super::widgets::{self, CapOn, CapSize, keycap, keycaps};
 use crate::controller::macros::{SoftKeyEntry, soft_key_groups, soft_keys};
+use crate::controller::typing::TypeOptions;
 use crate::controller::target::OVERRIDE_CHOICES;
 use crate::controller::{
     ControllerHandle, KeyBackend, KeyPlatform, MacroView, PermissionProblem, Phase, SwapSetting, TargetOs, UiCommand, UiState, banner,
     copy,
     usb_view::{self, UiMode},
 };
-use gpui_kit::component::input::InputState;
-use gpui_kit::component::radio::Radio;
+use gpui_kit::component::input::{InputState, TextareaState};
 use hidcast_link::Layout;
 
 const FLOW_MS: f32 = 380.;
@@ -54,7 +55,6 @@ pub mod hero {
     pub const EMERGENCY: f32 = 24.;
     pub const H: f32 = TOP + ROUTE + HEADING_GAP + HEADING + DETAIL_GAP + DETAIL + BUTTON_GAP + BUTTON + EMERGENCY_GAP + EMERGENCY;
 }
-const PREVIEW_CHARS: usize = 240;
 /// The captured frame's width, reserved in every state.
 pub const FRAME: f32 = 3.;
 
@@ -113,10 +113,16 @@ pub struct HidcastView {
     pub(super) name_input: Option<Entity<InputState>>,
     pub(super) name_for: Option<String>,
     pub(super) setup_layout: Layout,
-    mode: Mode,
+    pub(super) mode: Mode,
     pub state: UiState,
     audio: Option<Audio>,
-    muted: bool,
+    /// Settings: recording a new hotkey.
+    pub(super) hotkey_rec: Option<HotkeyRec>,
+    /// "Type text": the snippet field, and the options the preview edits.
+    pub(super) snippet: Option<Entity<TextareaState>>,
+    pub(super) type_opts: TypeOptions,
+    /// The open macro editor.
+    pub(super) editor: Option<MacroEditor>,
     prev_phase: Option<Phase>,
     title: String,
     more_keys: bool,
@@ -129,8 +135,6 @@ pub struct HidcastView {
     confirming: Option<String>,
     /// Open this dialog on the first frame (shots).
     pub demo_dialog: Option<&'static str>,
-    /// Shots: render the settings popover open.
-    settings_open: bool,
     /// The window root (so Tab works before anything has focus).
     focus: FocusHandle,
     /// The primary button.
@@ -155,7 +159,10 @@ impl HidcastView {
             setup_layout: Layout::default(),
             mode,
             audio: if mode == Mode::Live { Some(Audio::new()) } else { None },
-            muted: false,
+            hotkey_rec: None,
+            snippet: None,
+            type_opts: TypeOptions::default(),
+            editor: None,
             prev_phase: None,
             title: String::new(),
             more_keys: false,
@@ -167,7 +174,6 @@ impl HidcastView {
             confirming: None,
             demo_dialog: None,
             focus: cx.focus_handle(),
-            settings_open: false,
             primary_focus: cx.focus_handle(),
             state,
             _subs: subs,
@@ -199,7 +205,7 @@ impl HidcastView {
     }
 
     fn cue(&self, c: Cue) {
-        if !self.muted
+        if self.state.prefs.sounds
             && let Some(a) = &self.audio
         {
             a.play(c);
@@ -261,11 +267,18 @@ impl HidcastView {
         }
         if let Some(which) = self.demo_dialog.take() {
             match which {
-                "clipboard" => self.open_clipboard(Some(DEMO_CLIP.to_string()), window, cx),
+                "clipboard" => self.open_type_preview(DEMO_CLIP.to_string(), Source::Clipboard, window, cx),
+                "type-text" => self.open_type_preview(DEMO_FILE.to_string(), Source::File("restart-pumps.sh".into()), window, cx),
                 "confirm" => self.open_confirm("Login".into(), false, window, cx),
                 "focus" => self.primary_focus.focus(window, cx),
                 "more" => self.more_keys = true,
-                "settings" => self.settings_open = true,
+                "settings" => self.open_settings(window, cx),
+                "hotkey-record" => {
+                    self.open_settings(window, cx);
+                    super::settings::demo_recording(self, window, cx, Some("“A” on its own would stop working for typing. Add Ctrl, Alt or ⌘/Win."));
+                }
+                "macro-editor" => self.open_macro_editor(None, window, cx),
+                "macro-step-edit" => self.open_macro_editor(Some(0), window, cx),
                 "settings-keys" => self.confirm_key_store(KeyBackend::Keychain, window, cx),
                 _ => {}
             }
@@ -288,6 +301,8 @@ pub fn is_dark(a: WindowAppearance) -> bool {
 }
 
 const DEMO_CLIP: &str = "operator\tLine 4 / Station 2\nsetpoint=72.5";
+/// A canned file for the "type-text" shot (with characters en-US can't type).
+const DEMO_FILE: &str = "#!/bin/sh\n# Restart the pumps on line 4 – café shift\nsystemctl restart pump@1\nsystemctl restart pump@2\n\nsleep 5\nsystemctl status 'pump@*' --no-pager\n";
 
 impl Render for HidcastView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -318,6 +333,13 @@ impl Render for HidcastView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &super::FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &super::FocusPrev, window, cx| window.focus_prev(cx)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                let usable = this.state.link_up && this.state.typing.is_none() && this.state.macro_progress.is_none();
+                if usable && let Some(path) = paths.paths().first() {
+                    let path = path.clone();
+                    this.type_file(&path, window, cx);
+                }
+            }))
             .size_full()
             .relative()
             .flex()
@@ -431,88 +453,11 @@ impl HidcastView {
                 )
                 .child(identify)
             })
-            .child(self.settings(s, p, cx))
+            .child(Button::new("settings-btn").ghost().icon(IconName::Settings).tooltip("Settings").accessibility_label("Settings").on_click(cx.listener(
+                |this, _, window, cx| this.open_settings(window, cx),
+            )))
     }
 
-    fn settings(&self, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = cx.entity().downgrade();
-        let muted = self.muted;
-        let caps = s.hotkey_caps.keys.clone();
-        let layout = s.layout.name().to_string();
-        let target = s.target.clone();
-        let ks = s.key_store.clone();
-        let pp = *p;
-        let view2 = cx.entity().downgrade();
-        let target_rows = s.target_dev_id.map(|id| target_settings(&self.cmd, id, s));
-        Popover::new("settings")
-            .anchor(Anchor::TopRight)
-            .default_open(self.settings_open)
-            .trigger(Button::new("settings-btn").ghost().icon(IconName::Settings).tooltip("Settings").accessibility_label("Settings"))
-            .content(move |_, _, _| {
-                let v = view.clone();
-                let row = |label: &'static str, right: AnyElement| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(16.))
-                        .min_h(px(32.))
-                        .child(div().text_color(pp.text).child(label))
-                        .child(right)
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .w(px(320.))
-                    .p(px(4.))
-                    .child(row("Take or return control", keycaps(&caps, CapSize::Small, CapOn::Surface, &pp).into_any_element()))
-                    .child(
-                        row(
-                            "Sounds",
-                            Switch::new("sounds")
-                                .checked(!muted)
-                                .accessibility_label("Play sounds")
-                                .on_click(move |on, _, cx| {
-                                    let _ = v.update(cx, |this, cx| {
-                                        this.muted = !*on;
-                                        cx.notify();
-                                    });
-                                })
-                                .into_any_element(),
-                        ),
-                    )
-                    .when_some(target.clone(), |d, t| {
-                        d.child(row("Keyboard layout", div().text_color(pp.muted).child(format!("{layout} on {t}")).into_any_element()))
-                    })
-                    .when_some(target_rows.clone(), |d, rows| d.child(widgets::hairline(&pp)).child(rows.render(&pp)))
-                    .child(widgets::hairline(&pp))
-                    .child(div().text_color(pp.text).child("Where keys are kept"))
-                    .child({
-                        let opt = |id: &'static str, label: &'static str, k: KeyBackend| {
-                            let v = view2.clone();
-                            Radio::new(id)
-                                .label(label)
-                                .checked(ks.backend == Some(k))
-                                .disabled(!ks.switchable || ks.busy)
-                                .on_click(move |_, window, cx| {
-                                    let _ = v.update(cx, |this, cx| this.confirm_key_store(k, window, cx));
-                                })
-                        };
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(opt("ks-file", "Key file (no password prompts)", KeyBackend::File))
-                            .child(opt("ks-keychain", "System keychain", KeyBackend::Keychain))
-                            .child(div().text_size(px(size::SMALL)).text_color(pp.muted).child(if ks.busy {
-                                "Moving keys…".to_string()
-                            } else {
-                                ks.detail.clone()
-                            }))
-                    })
-            })
-    }
 }
 
 // -------------------------------------------------------------------- main ---
@@ -527,6 +472,8 @@ impl HidcastView {
             .child(self.hero(s, p))
             .child(self.notices(s, p))
             .child(div().mt(px(20.)).child(widgets::hairline(p)))
+            .child(self.type_text(s, p, window, cx))
+            .child(widgets::hairline(p))
             .child(self.send_keys(s, p, cx))
             .child(widgets::hairline(p))
             .child(self.macros(s, p, window, cx))
@@ -749,7 +696,9 @@ impl HidcastView {
         let on = s.link_up;
         let os = s.effective_os;
         let soft = soft_keys(os);
-        let primary: Vec<&SoftKeyEntry> = soft.iter().filter(|k| k.primary).collect();
+        // The user's most-used keys (ranked by the controller), else the defaults.
+        let row: Vec<SoftKeyEntry> = if s.send_row.is_empty() { soft.iter().filter(|k| k.primary).cloned().collect() } else { s.send_row.clone() };
+        let primary: Vec<&SoftKeyEntry> = row.iter().collect();
         let mut col = div()
             .flex()
             .flex_col()
@@ -781,16 +730,12 @@ impl HidcastView {
         );
         if open {
             for g in soft_key_groups(os) {
-                // Not again what the primary row already sends (BIOS F2 / F10…).
-                let keys: Vec<&SoftKeyEntry> = soft
-                    .iter()
-                    .filter(|k| k.group == g && !k.primary && !primary.iter().any(|pk| pk.chord == k.chord))
-                    .collect();
+                // Everything not already in the row (by what it sends: BIOS F2 / F10…).
+                let keys: Vec<&SoftKeyEntry> = soft.iter().filter(|k| k.group == g && !primary.iter().any(|pk| pk.chord == k.chord)).collect();
                 if keys.is_empty() {
                     continue;
                 }
-                let first_group = soft.first().is_some_and(|k| k.group == g);
-                let title = if first_group { format!("More {} keys", g.to_lowercase()) } else { g.clone() };
+                let title = g.clone();
                 col = col.child(
                     div()
                         .flex()
@@ -809,15 +754,17 @@ impl HidcastView {
 
     fn macros(&mut self, s: &UiState, p: &Palette, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let target = s.target.as_deref().map(copy::target_phrase).unwrap_or_else(|| "this receiver".into());
-        let busy = s.macro_progress.is_some();
-        let mut col = div().flex().flex_col().pt(px(20.)).child(widgets::heading("Macros", p));
+        let view = cx.entity().downgrade();
+        let edit = Button::new("macros-edit").ghost().small().label("Edit").on_click(move |_, window, cx| {
+            let _ = view.update(cx, |this, cx| this.open_macro_editor(None, window, cx));
+        });
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .pt(px(20.))
+            .child(div().flex().items_center().justify_between().child(widgets::heading("Macros", p)).child(div().mr(px(-8.)).child(edit)));
         if s.macros.is_empty() {
-            col = col.child(
-                div()
-                    .mt(px(6.))
-                    .text_color(p.muted)
-                    .child(format!("No macros for {target}. Add them to macros.toml in the config folder.")),
-            );
+            col = col.child(div().mt(px(6.)).text_color(p.muted).child(format!("No macros for {target} yet. Choose Edit to add one.")));
         }
         let mut list = div().flex().flex_col().mt(px(8.));
         for (i, m) in s.macros.iter().enumerate() {
@@ -826,27 +773,12 @@ impl HidcastView {
             }
             list = list.child(self.macro_row(i, m, s, p, cx));
         }
-        col = col.child(list);
-
-        let view = cx.entity().downgrade();
-        col.child(
-            div().mt(px(14.)).flex().items_center().gap(px(12.)).child(
-                Button::new("type-clipboard")
-                    .outline()
-                    .small()
-                    .label("Type clipboard…")
-                    .disabled(!s.link_up || busy)
-                    .tooltip("Type this computer's clipboard text on the target, as keystrokes")
-                    .on_click(move |_, window, cx| {
-                        let _ = view.update(cx, |this, cx| this.open_clipboard(None, window, cx));
-                    }),
-            ),
-        )
+        col.child(list)
     }
 
     fn macro_row(&self, i: usize, m: &MacroView, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let running = s.macro_progress.as_ref().filter(|pr| pr.name == m.name);
-        let busy = s.macro_progress.is_some();
+        let busy = s.macro_progress.is_some() || s.typing.is_some();
         let compact = s.hotkey_caps.compact();
         let mut row = div()
             .id(("macro", i))
@@ -982,93 +914,11 @@ impl HidcastView {
         });
     }
 
-    /// "Type clipboard…": preview, layout, character count. `text` = canned (shots).
-    fn open_clipboard(&mut self, text: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let text = text.or_else(|| cx.read_from_clipboard().and_then(|i| i.text()));
-        let s = &self.state;
-        let layout = s.layout;
-        let target = s.target.as_deref().map(copy::target_phrase).unwrap_or_else(|| "the target".into());
-        let (text, error) = match text {
-            Some(t) if !t.is_empty() => {
-                let err = layout.strokes(&t).err().map(|e| {
-                    format!("Can't type this with the {} layout: {e}. Nothing will be sent.", layout.name())
-                });
-                (t, err)
-            }
-            _ => (String::new(), Some("The clipboard has no text. Copy some text, then try again.".to_string())),
-        };
-        let n = text.chars().count();
-        let mut preview: String = text.chars().take(PREVIEW_CHARS).collect();
-        if n > PREVIEW_CHARS {
-            preview.push('…');
-        }
-        let preview = preview.replace('\t', "⇥ ").replace('\n', "⏎\n");
-        let p = Palette::get(cx);
-        let cmd = self.cmd.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let c = cmd.clone();
-            let t = text.clone();
-            let ok = error.is_none() && n > 0;
-            dialog
-                .w(px(440.))
-                .bg(p.raised)
-                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child(format!("Type clipboard on {target}")))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .when(n > 0, |d| {
-                            d.child(
-                                div()
-                                    .id("clip-preview")
-                                    .max_h(px(160.))
-                                    .overflow_y_scroll()
-                                    .p(px(12.))
-                                    .rounded(px(8.))
-                                    .bg(p.surface)
-                                    .border_1()
-                                    .border_color(p.hairline)
-                                    .font_family(mono_font())
-                                    .text_size(px(size::SMALL))
-                                    .child(preview.clone()),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_color(p.muted)
-                                .font_features(theme::tabular())
-                                .child(format!("{n} characters, typed with the {} layout.", layout.name())),
-                        )
-                        .when_some(error.clone(), |d, e| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .items_start()
-                                    .gap(px(8.))
-                                    .child(Icon::new(IconName::CircleAlert).size(px(15.)).text_color(theme::red()))
-                                    .child(div().flex_1().child(e)),
-                            )
-                        }),
-                )
-                .footer(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(px(8.))
-                        .child(Button::new("clip-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                        .child(Button::new("clip-type").primary().label(format!("Type on {target}")).disabled(!ok).on_click(move |_, window, cx| {
-                            c.send(UiCommand::TypeClipboard(t.clone()));
-                            window.close_dialog(cx);
-                        })),
-                )
-        });
-    }
 }
 
 impl HidcastView {
     /// "Move your keys to the system keychain?"
-    fn confirm_key_store(&mut self, to: KeyBackend, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn confirm_key_store(&mut self, to: KeyBackend, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.key_store.backend == Some(to) && self.mode != Mode::Shot {
             return;
         }
@@ -1112,7 +962,7 @@ impl HidcastView {
     }
 }
 
-fn mono_font() -> SharedString {
+pub(super) fn mono_font() -> SharedString {
     if cfg!(target_os = "macos") {
         "Menlo".into()
     } else if cfg!(windows) {
@@ -1133,7 +983,11 @@ impl HidcastView {
         // (title, body, optional (button label, settings URL))
         type Step = (String, String, Option<(&'static str, &'static str)>);
         let mut steps: Vec<Step> = Vec::new();
-        let who = "Switch on HIDCast, or the terminal app you started it from.";
+        let who = if s.packaged {
+            "Switch on HIDCast in the list. If it isn't there, click +, then choose HIDCast in Applications."
+        } else {
+            "Switch on the app you started HIDCast from (Terminal, iTerm or your editor), or HIDCast if it is listed."
+        };
         if s.capture.permissions.contains(&PermissionProblem::InputMonitoring) {
             steps.push(("Allow Input Monitoring".into(), who.into(), Some(("Open Input Monitoring settings", PREFS_LISTEN))));
         }
@@ -1193,7 +1047,7 @@ impl HidcastView {
                     .min_w_0()
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(size::HEADING)).child("Check again"))
                     .child(div().text_color(p.muted).child(if mac {
-                        "If HIDCast still can't see the keyboard, quit and reopen it. macOS applies some changes only after a restart."
+                        "If HIDCast still can't see the keyboard, quit it (⌘Q) and open it again. macOS applies some changes only after a restart."
                     } else {
                         "If it still fails, quit and reopen HIDCast."
                     }))

@@ -44,15 +44,19 @@ raw-window-handle = "0.6"
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
 tokio-util = "0.7.20"
 async-trait = "0.1.92"
+# Single instance: a second launch asks the first to show its window.
+interprocess = "2.4.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Overlay click-through, reduced-motion setting, Dock icon (gui/native.rs).
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSData", "NSString"] }
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSResponder", "NSView", "NSWindow"] }
+# "Open HIDCast at login" (SMAppService, macOS 13+).
+objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-foundation", "SMAppService"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_System_Registry"] }
 
 [build-dependencies]
 hidcast-proto = { path = "../hidcast-proto" }

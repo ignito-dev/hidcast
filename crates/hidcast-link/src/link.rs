@@ -418,6 +418,13 @@ impl LinkHandle {
     /// each step acknowledged by the receiver and followed by
     /// [`LinkConfig::key_delay`].
     pub async fn type_text(&self, text: &str, layout: Layout) -> Result<()> {
+        self.type_text_paced(text, layout, self.cfg.key_delay).await
+    }
+
+    /// [`type_text`](Self::type_text) with `key_delay` after each key press
+    /// and release instead of [`LinkConfig::key_delay`] (slow HMIs, or fast
+    /// for long text).
+    pub async fn type_text_paced(&self, text: &str, layout: Layout, key_delay: Duration) -> Result<()> {
         let strokes = layout.strokes(text)?;
         let _g = self.op_lock.lock().await;
         if !self.is_active() {
@@ -429,12 +436,12 @@ impl LinkHandle {
                 self.release_all();
                 return Err(e);
             }
-            sleep(self.cfg.key_delay).await;
+            sleep(key_delay).await;
             if let Err(e) = self.snapshot(KeyboardReport::EMPTY).await {
                 self.release_all();
                 return Err(e);
             }
-            sleep(self.cfg.key_delay).await;
+            sleep(key_delay).await;
         }
         Ok(())
     }

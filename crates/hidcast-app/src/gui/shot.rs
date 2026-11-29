@@ -103,6 +103,12 @@ pub const PHASES: &[&str] = &[
     "released-bios",
     "swap-active",
     "settings-target",
+    "hotkey-record",
+    "macro-editor",
+    "macro-step-edit",
+    "send-keys-recent",
+    "type-text",
+    "type-text-sending",
 ];
 
 /// States that change only the hero: their "Send keys" heading must sit at
@@ -119,6 +125,8 @@ pub const HERO_STATES: &[&str] = &[
     "released-mac",
     "released-bios",
     "swap-active",
+    "type-text-sending",
+    "send-keys-recent",
 ];
 
 /// Receiver-view states whose body (below the intro's hairline) must sit
@@ -128,7 +136,7 @@ pub const USB_STATES: &[&str] = &["usb-known", "usb-known-update", "usb-flashing
 /// Receiver-view states: also rendered tall (`<phase>-tall-<tag>.png`) so
 /// the whole body shows.
 fn also_tall(phase: &str) -> bool {
-    phase.starts_with("usb-")
+    phase.starts_with("usb-") || matches!(phase, "send-keys-recent" | "type-text-sending" | "more")
 }
 
 /// One render: (name, "Send keys" top or the receiver view's body line, header ink (y, x), scale).
@@ -147,13 +155,16 @@ impl Shot<'_> {
         [self.px[i], self.px[i + 1], self.px[i + 2]]
     }
     /// Top of the "Send keys" heading: the first inked row in the left
-    /// third below the first full-width hairline under the header. The
-    /// hero's red banner and route borders never span the width in the
-    /// hairline colour, so they can't be mistaken for it.
+    /// third below the second full-width hairline under the header (the
+    /// first one sits above "Type text"). The hero's red banner and route
+    /// borders, and the snippet field's border, never span the width in
+    /// the hairline colour, so they can't be mistaken for one.
     fn send_keys_top(&self, bg: [u8; 3], hairline: [u8; 3]) -> Option<usize> {
         let (x0, x1) = (self.w / 10, self.w * 9 / 10);
-        let start = self.h / 8;
-        let line = (start..self.h).find(|&y| (x0..x1).all(|x| self.at(x, y) == hairline))?;
+        let is_line = |y: usize| (x0..x1).all(|x| self.at(x, y) == hairline);
+        let first = (self.h / 8..self.h).find(|&y| is_line(y))?;
+        let after = (first..self.h).find(|&y| !is_line(y))?;
+        let line = (after..self.h).find(|&y| is_line(y))?;
         let (l0, l1) = (self.w / 20, self.w / 3);
         (line + 2..self.h).find(|&y| (l0..l1).any(|x| self.at(x, y) != bg))
     }
@@ -231,6 +242,10 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
                 "focus" => Some("focus"),
                 "more" => Some("more"),
                 "settings" | "settings-target" => Some("settings"),
+                "hotkey-record" => Some("hotkey-record"),
+                "macro-editor" => Some("macro-editor"),
+                "macro-step-edit" => Some("macro-step-edit"),
+                "type-text" => Some("type-text"),
                 "settings-keys" => Some("settings-keys"),
                 _ => None,
             };
@@ -273,8 +288,9 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
         }
         // Fixed geometry: per window size, every hero state puts "Send
         // keys" and the header text at the same pixel.
-        for suffix in ["", "-min"] {
-            let group: Vec<_> = tops.iter().filter(|(n, ..)| n.ends_with("-min") == (suffix == "-min")).collect();
+        let size_of = |n: &str| if n.ends_with("-min") { "-min" } else if n.ends_with("-tall") { "-tall" } else { "" };
+        for suffix in ["", "-min", "-tall"] {
+            let group: Vec<_> = tops.iter().filter(|(n, ..)| size_of(n) == suffix).collect();
             for (name, top, ink, scale) in &group {
                 let logical = top.map(|t| format!("{:.1}", t as f32 / *scale as f32)).unwrap_or_else(|| "not found".into());
                 eprintln!("geometry {tag}: {name:<14} \"Send keys\" top y = {logical} pt, header ink at {ink:?} px");

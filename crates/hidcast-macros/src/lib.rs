@@ -30,6 +30,7 @@ mod names;
 mod parse;
 mod runner;
 mod softkeys;
+mod write;
 
 pub use hidcast_link::{Layout, LinkHandle};
 /// Re-exported so callers don't need their own `tokio-util` dependency.
@@ -39,6 +40,7 @@ pub use names::{chord_name, chord_keys, key_name};
 pub use parse::TEMPLATE;
 pub use runner::run;
 pub use hidcast_proto::os_detect::TargetOs;
+pub use write::{HEADER, leading_comments, os_id};
 pub use softkeys::{CommandKey, KeySet, SoftKey, del_key, lock_key, soft_key_groups, soft_keys};
 
 /// Longest single `delay_ms` step accepted (60 s).
@@ -211,6 +213,16 @@ pub fn write_template(path: &Path, force: bool) -> Result<()> {
 /// in the layout, delays are sane, `release` only releases pressed keys, and
 /// no `type` step runs while `press` keys are held (typing would drop them).
 pub fn validate(m: &Macro, layout: Layout) -> Result<()> {
+    check(m, Some(layout))
+}
+
+/// [`validate`] without the layout check: the structure only (name, slot,
+/// steps, held keys, delays). For editors, where the layout isn't known.
+pub fn validate_structure(m: &Macro) -> Result<()> {
+    check(m, None)
+}
+
+fn check(m: &Macro, layout: Option<Layout>) -> Result<()> {
     let bad = |message: String| Err(MacroError::Invalid { name: m.name.clone(), message });
     if m.name.trim().is_empty() {
         return bad("name is empty".into());
@@ -250,7 +262,7 @@ pub fn validate(m: &Macro, layout: Layout) -> Result<()> {
                 if !held.is_empty() {
                     return bad(format!("step {n}: `type` while {} held; release first", chord_name(&held)));
                 }
-                if let Err(e) = layout.strokes(t) {
+                if let Some(Err(e)) = layout.map(|l| l.strokes(t)) {
                     return bad(match e {
                         LayoutError::Unsupported { ch, pos, layout } => format!(
                             "step {n}: character {ch:?} (U+{:04X}) at position {pos} can't be typed with layout {layout}",

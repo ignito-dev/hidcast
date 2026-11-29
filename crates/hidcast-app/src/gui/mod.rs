@@ -10,12 +10,15 @@
 mod app;
 mod assets;
 pub mod audio;
+mod editor;
 mod native;
 mod overlay;
 mod panel;
 mod route;
+mod settings;
 mod shot;
 mod theme;
+mod typetext;
 mod widgets;
 
 use std::cell::RefCell;
@@ -33,8 +36,9 @@ use crate::control::{BleRadio, ConfigMacros, DesktopPermissions, StoreReceivers}
 use crate::controller::local::{self, BootloaderKind, BundledInfo, Detected, FwInfo, LocalJobKind, LocalJobView};
 use crate::controller::{
     CaptureView, Controller, ControllerConfig, Deps, KeyBackend, KeyPlatform, KeyStoreView, MacroProgress, MacroView, Phase,
-    PermissionProblem, ReceiverInfo, ReceiverView, SwapSetting, TargetOs, UiState, banner, capture_ext, copy, target,
+    PermissionProblem, PrefsView, ReceiverInfo, ReceiverView, SwapSetting, TargetOs, UiState, banner, capture_ext, copy, target,
 };
+use crate::controller::typing::TypingProgress;
 use hidcast_proto::usb::{Flavor, ResetInfo};
 use crate::store::KeyStore;
 use app::{Cmd, HidcastView, Mode};
@@ -54,7 +58,8 @@ pub struct GuiArgs {
     /// Receiver to select at start (name or dev_id prefix).
     #[arg(long, short)]
     pub receiver: Option<String>,
-    /// Grab toggle: "double-tap RAlt" (default), "double-tap RCtrl", or a chord.
+    /// Grab toggle for this run: "double-tap RAlt" (default), "double-tap
+    /// RCtrl", or a chord. Without it, the one chosen in Settings.
     #[arg(long)]
     pub hotkey: Option<String>,
     /// Development: show the window with canned state (no Bluetooth, no
@@ -75,6 +80,7 @@ pub struct GuiArgs {
 actions!(hidcast, [Quit, FocusNext, FocusPrev]);
 
 pub fn run(a: GuiArgs) -> Result<()> {
+    let hotkey_from_args = a.hotkey.is_some();
     let hotkey = match &a.hotkey {
         Some(s) => HotkeyConfig::parse(s).map_err(|e| anyhow!("bad --hotkey {s:?}: {e}"))?,
         None => HotkeyConfig::default(),
@@ -95,6 +101,27 @@ pub fn run(a: GuiArgs) -> Result<()> {
     };
     let quit_after = demo.as_ref().map(|_| Duration::from_secs_f64(a.gui_smoke_secs.max(0.2)));
 
+    // One window per user: a second launch brings this one to the front.
+    let (show_tx, show_rx) = std::sync::mpsc::channel::<()>();
+    let _instance = match &demo {
+        Some(_) => None,
+        None => {
+            let dir = match &a.config_dir {
+                Some(d) => d.clone(),
+                None => crate::store::default_config_dir()?,
+            };
+            match crate::desktop::single_instance(&dir, move || {
+                let _ = show_tx.send(());
+            }) {
+                crate::desktop::Launch::First(i) => Some(i),
+                crate::desktop::Launch::Second => {
+                    log::info!("HIDCast is already running; showing its window");
+                    return Ok(());
+                }
+            }
+        }
+    };
+
     // The controller (and its runtime) lives outside GPUI so that quitting
     // always reaches `shutdown`, which releases every key on the target.
     let handle = Rc::new(RefCell::new(None));
@@ -108,10 +135,18 @@ pub fn run(a: GuiArgs) -> Result<()> {
                 receivers: Arc::new(StoreReceivers { config_dir: a.config_dir.clone(), keystore_file: a.keystore_file.clone() }),
                 macros: Arc::new(ConfigMacros { config_dir: a.config_dir.clone() }),
                 local: Arc::new(crate::dongle::DesktopUsb::default()),
+                app: Arc::new(crate::desktop::DesktopApp {
+                    config_dir: match &a.config_dir {
+                        Some(d) => d.clone(),
+                        None => crate::store::default_config_dir()?,
+                    },
+                }),
             };
             let cfg = ControllerConfig {
                 router: RouterConfig { hotkey: hotkey.clone(), ..Default::default() },
                 initial,
+                packaged: crate::desktop::packaged(),
+                hotkey_from_args,
                 ..Default::default()
             };
             let h = Controller::spawn(cfg, deps)?;
@@ -187,6 +222,24 @@ pub fn run(a: GuiArgs) -> Result<()> {
         cx.on_app_quit(move |_| {
             hook();
             async {}
+        })
+        .detach();
+        // A second launch: show this window.
+        let win_any: AnyWindowHandle = win;
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let mut asked = false;
+                while show_rx.try_recv().is_ok() {
+                    asked = true;
+                }
+                if asked {
+                    cx.update(|cx| {
+                        cx.activate(true);
+                        let _ = win_any.update(cx, |_, window, _| window.activate_window());
+                    });
+                }
+            }
         })
         .detach();
         if let Some(d) = quit_after {
@@ -268,6 +321,9 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             detail: "~/Library/Application Support/hidcast/keys.json, readable only by you".into(),
             busy: false,
         },
+        prefs: PrefsView { hotkey: hotkey.to_string(), sounds: true, launch_at_login: Some(false), usage_entries: 0, recording_hotkey: false },
+        macro_library: demo_library(),
+        packaged: true,
         ..Default::default()
     };
     // A dongle on this computer's USB, through the controller's own resolver.
@@ -375,7 +431,45 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             s.phase = Phase::Captured;
         }
         "settings-target" => with_os(&mut s, Some(TargetOs::Windows), None, SwapSetting::Auto),
+        "send-keys-recent" => {
+            with_os(&mut s, Some(TargetOs::Windows), None, SwapSetting::Auto);
+            let now = crate::controller::usage::now_secs();
+            let mut u = crate::controller::usage::Usage::default();
+            for (chord, n, ago) in [("Alt+F4", 6, 3600), ("F5", 2, 60), ("Ctrl+Alt+Del", 9, 86_400 * 2), ("Win+E", 1, 600)] {
+                for _ in 0..n {
+                    u.record(TargetOs::Windows, &hidcast_capture::parse_chord(chord).unwrap_or_default(), now - ago);
+                }
+            }
+            s.prefs.usage_entries = u.entries.len();
+            s.send_row = crate::controller::usage::rank(&crate::controller::macros::soft_keys(TargetOs::Windows), &u, TargetOs::Windows, now);
+        }
+        "type-text-sending" => {
+            s.typing = Some(TypingProgress {
+                done: 1_240,
+                total: 5_310,
+                started: Instant::now() - Duration::from_secs(62),
+                options: Default::default(),
+            });
+        }
         _ => {}
     }
+    if s.send_row.is_empty() {
+        s.send_row = crate::controller::usage::rank(&crate::controller::macros::soft_keys(s.effective_os), &Default::default(), s.effective_os, 0);
+    }
     s
+}
+
+/// The canned macro library (the editor shots): a login macro first.
+fn demo_library() -> Vec<crate::controller::Macro> {
+    let login = r#"
+[[macro]]
+name = "Login"
+slot = 4
+os = ["windows"]
+confirm = true
+steps = [{ chord = "Ctrl+Alt+Del" }, { delay_ms = 1500 }, { type = "opérateur" }, { chord = "Enter" }]
+"#;
+    let mut v = hidcast_macros::MacroSet::from_toml(login, "demo").map(|s| s.macros).unwrap_or_default();
+    v.extend(hidcast_macros::MacroSet::builtin().macros);
+    v
 }

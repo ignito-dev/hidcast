@@ -587,6 +587,9 @@ fn save_prefs(store: &dyn ReceiverSource, rx: &ReceiverInfo) -> Result<(), Strin
     if rx.swap != super::SwapSetting::Auto {
         store.set_swap(rx.dev_id, rx.swap)?;
     }
+    if rx.typing != super::typing::TypeOptions::default() {
+        store.set_typing(rx.dev_id, rx.typing)?;
+    }
     Ok(())
 }
 
@@ -642,6 +645,7 @@ pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
                 layout: req.layout,
                 os_override: old.and_then(|o| o.os_override),
                 swap: old.map(|o| o.swap).unwrap_or_default(),
+                typing: old.map(|o| o.typing).unwrap_or_default(),
             };
             let saved = ctx.store.add(&rx, &req.board).and_then(|()| save_prefs(&*ctx.store, &rx));
             if let Err(e) = saved {
