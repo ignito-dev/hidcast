@@ -10,8 +10,9 @@ name = "hidcast"
 path = "src/main.rs"
 
 [features]
-default = []
-# Embed firmware/dist/hidcast-<board>.bin into the binary (files that exist at build time).
+default = ["embed-firmware"]
+# Embed firmware/dist/hidcast-<board>.bin (and its .flavor / .version) into the
+# binary: the app's "bundled firmware" (files that exist at build time).
 embed-firmware = []
 # `--gui-shots DIR`: render every canned window state to PNG offscreen
 # (GPUI's headless renderer; no window is shown). Development only.

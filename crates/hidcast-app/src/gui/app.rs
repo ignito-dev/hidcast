@@ -22,7 +22,10 @@ use super::route::{self, Route, RouteMode};
 use super::theme::{self, Palette, size};
 use super::widgets::{self, CapOn, CapSize, keycap, keycaps};
 use crate::controller::macros::{SoftKeyEntry, soft_key_groups, soft_keys};
-use crate::controller::{ControllerHandle, KeyPlatform, MacroView, PermissionProblem, Phase, UiCommand, UiState, banner, copy};
+use crate::controller::{ControllerHandle, KeyBackend, KeyPlatform, MacroView, PermissionProblem, Phase, UiCommand, UiState, banner, copy};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::radio::Radio;
+use hidcast_link::Layout;
 
 const FLOW_MS: f32 = 380.;
 
@@ -99,7 +102,11 @@ impl Flow {
 }
 
 pub struct HidcastView {
-    cmd: Cmd,
+    pub(super) cmd: Cmd,
+    /// Receiver panel: the name field, and the default it was filled with.
+    pub(super) name_input: Option<Entity<InputState>>,
+    pub(super) name_for: Option<String>,
+    pub(super) setup_layout: Layout,
     mode: Mode,
     pub state: UiState,
     audio: Option<Audio>,
@@ -139,6 +146,9 @@ impl HidcastView {
         let f = if captured { 1. } else { 0. };
         HidcastView {
             cmd,
+            name_input: None,
+            name_for: None,
+            setup_layout: Layout::default(),
             mode,
             audio: if mode == Mode::Live { Some(Audio::new()) } else { None },
             muted: false,
@@ -254,6 +264,7 @@ impl HidcastView {
                 "focus" => self.primary_focus.focus(window, cx),
                 "more" => self.more_keys = true,
                 "settings" => self.settings_open = true,
+                "settings-keys" => self.confirm_key_store(KeyBackend::Keychain, window, cx),
                 _ => {}
             }
         }
@@ -288,7 +299,7 @@ impl Render for HidcastView {
 
         let body: AnyElement = if !s.capture.permissions.is_empty() {
             self.permissions(&s, &p, cx).into_any_element()
-        } else if s.phase == Phase::NoReceivers && s.receivers.is_empty() {
+        } else if s.phase == Phase::NoReceivers && s.receivers.is_empty() && s.local_device.is_none() && s.local_job.is_none() {
             self.empty(&s, &p, cx).into_any_element()
         } else {
             self.main(&s, &p, window, cx).into_any_element()
@@ -421,7 +432,9 @@ impl HidcastView {
         let caps = s.hotkey_caps.keys.clone();
         let layout = s.layout.name().to_string();
         let target = s.target.clone();
+        let ks = s.key_store.clone();
         let pp = *p;
+        let view2 = cx.entity().downgrade();
         Popover::new("settings")
             .anchor(Anchor::TopRight)
             .default_open(self.settings_open)
@@ -464,6 +477,31 @@ impl HidcastView {
                         d.child(row("Keyboard layout", div().text_color(pp.muted).child(format!("{layout} on {t}")).into_any_element()))
                     })
                     .child(widgets::hairline(&pp))
+                    .child(div().text_color(pp.text).child("Where keys are kept"))
+                    .child({
+                        let opt = |id: &'static str, label: &'static str, k: KeyBackend| {
+                            let v = view2.clone();
+                            Radio::new(id)
+                                .label(label)
+                                .checked(ks.backend == Some(k))
+                                .disabled(!ks.switchable || ks.busy)
+                                .on_click(move |_, window, cx| {
+                                    let _ = v.update(cx, |this, cx| this.confirm_key_store(k, window, cx));
+                                })
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(opt("ks-file", "Key file (no password prompts)", KeyBackend::File))
+                            .child(opt("ks-keychain", "System keychain", KeyBackend::Keychain))
+                            .child(div().text_size(px(size::SMALL)).text_color(pp.muted).child(if ks.busy {
+                                "Moving keys…".to_string()
+                            } else {
+                                ks.detail.clone()
+                            }))
+                    })
+                    .child(widgets::hairline(&pp))
                     .child(
                         div()
                             .text_size(px(size::SMALL))
@@ -478,6 +516,7 @@ impl HidcastView {
 
 impl HidcastView {
     fn main(&mut self, s: &UiState, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = self.receiver_panel(s, p, window, cx);
         div()
             .flex()
             .flex_col()
@@ -486,6 +525,7 @@ impl HidcastView {
             .child(self.hero(s, p))
             .child(self.notices(s, p))
             .child(div().mt(px(20.)).child(widgets::hairline(p)))
+            .when_some(panel, |d, panel| d.child(panel).child(widgets::hairline(p)))
             .child(self.send_keys(s, p, cx))
             .child(widgets::hairline(p))
             .child(self.macros(s, p, window, cx))
@@ -512,7 +552,14 @@ impl HidcastView {
         };
         let target = s.target.clone().unwrap_or_else(|| "Receiver".into());
 
-        let route_slot = div().flex_none().h(px(hero::ROUTE)).child(route::route(r, copy::host_title(s.platform), &target, p));
+        let route_slot = div().flex_none().h(px(hero::ROUTE)).child(route::route(
+            r,
+            copy::host_title(s.platform),
+            &target,
+            copy::target_node_label(s),
+            copy::target_node_tip(s),
+            p,
+        ));
         let heading = div()
             .flex_none()
             .h(px(hero::HEADING))
@@ -525,10 +572,12 @@ impl HidcastView {
 
         // The one primary action.
         let cmd = self.cmd.clone();
-        let can_take = s.capture.running && s.link_up && !captured;
+        let can_take = s.capture.running && s.link_up && !captured && s.control_blocked.is_none();
         let label = if captured { copy::RETURN_CONTROL } else { copy::TAKE_CONTROL };
         let disabled_why = if captured || can_take {
             None
+        } else if s.control_blocked.is_some() {
+            Some("Plug the receiver into the computer you want to control.")
         } else if !s.capture.running {
             Some("Input capture is off on this computer.")
         } else {
@@ -636,7 +685,7 @@ impl HidcastView {
                 caps = vec![s.hotkey_short.clone()];
             }
             let captured = s.phase == Phase::Captured;
-            let usable = captured || (s.link_up && s.capture.running);
+            let usable = captured || (s.link_up && s.capture.running && s.control_blocked.is_none());
             keys.flex_wrap()
                 .gap(px(10.))
                 .when(!usable, |d| d.opacity(0.5))
@@ -1021,6 +1070,52 @@ impl HidcastView {
     }
 }
 
+impl HidcastView {
+    /// "Move your keys to the system keychain?"
+    fn confirm_key_store(&mut self, to: KeyBackend, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.key_store.backend == Some(to) && self.mode != Mode::Shot {
+            return;
+        }
+        let n = self.state.receivers.len();
+        let p = Palette::get(cx);
+        let cmd = self.cmd.clone();
+        let (title, body) = match to {
+            KeyBackend::Keychain => (
+                "Keep keys in the system keychain?",
+                "HIDCast moves your receivers' keys out of the key file into the system keychain. The keychain may ask for your password when HIDCast starts or after an update.",
+            ),
+            KeyBackend::File => (
+                "Keep keys in a key file?",
+                "HIDCast moves your receivers' keys out of the system keychain into a file that only you can read. No more password prompts, but any program running as you can read it.",
+            ),
+        };
+        let keys = match n {
+            0 => "You have no receivers yet.".to_string(),
+            1 => "1 key will be moved.".to_string(),
+            n => format!("{n} keys will be moved."),
+        };
+        window.open_dialog(cx, move |dialog, _, _| {
+            let c = cmd.clone();
+            dialog
+                .w(px(420.))
+                .bg(p.raised)
+                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().flex().flex_col().gap(px(8.)).child(div().child(body)).child(div().text_color(p.muted).child(keys.clone())))
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(Button::new("ks-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("ks-go").primary().label("Move keys").on_click(move |_, window, cx| {
+                            c.send(UiCommand::SetKeyStore(to));
+                            window.close_dialog(cx);
+                        })),
+                )
+        });
+    }
+}
+
 fn mono_font() -> SharedString {
     if cfg!(target_os = "macos") {
         "Menlo".into()
@@ -1142,7 +1237,7 @@ impl HidcastView {
                     .max_w(px(360.))
                     .text_center()
                     .text_color(p.muted)
-                    .child(format!("A receiver is the HIDCast USB dongle. Plug it into {host} and run hidcast flash to set it up, then plug it into the computer you want to control.")),
+                    .child(format!("A receiver is the HIDCast USB dongle. Plug it into {host} to set it up here, then plug it into the computer you want to control.")),
             )
             .child(div().flex().mt(px(24.)).child(Button::new("setup").primary().large().label("Set up a receiver").on_click(move |_, window, cx| {
                 let _ = view.update(cx, |this, cx| this.open_setup(window, cx));

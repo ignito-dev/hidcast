@@ -106,7 +106,8 @@ hidcast send --text "hello\n"            # uses the receiver's layout (en-US, en
 - When the app flashes a dongle it also writes a random 256‑bit key, which it keeps in
   `keys.json` in its config folder, readable only by you, like SSH keys. So there are no
   Keychain password prompts. Anything running as your user could read it. To keep keys in the
-  OS keychain instead, put `key_store = "keychain"` in `settings.toml` in the same folder.
+  OS keychain instead, choose "System keychain" under Settings → Where keys are kept (it moves the
+  existing keys), or put `key_store = "keychain"` in `settings.toml` in the same folder.
   Every keystroke is encrypted and authenticated with keys derived from it, and
   replayed packets are rejected.
 - The dongle has no command to change its key; that takes a reflash, which needs physical access.
@@ -139,6 +140,12 @@ moves weekly).
 - `cargo run -p hidcast-app --features gui-shots -- --gui-shots DIR` renders every state, light and
   dark (plus the overlay and the dialogs), to PNGs offscreen with GPUI's headless renderer. No window
   appears. macOS and Linux only (GPUI has no headless renderer on Windows).
+- A dongle plugged into this computer gets a panel in the window: set up a new one (name + target
+  keyboard layout), or update / identify / rename / re-key / forget one. Take control is disabled
+  while the selected receiver itself is plugged in here (it would loop). The firmware it writes is
+  the one bundled at build time (`embed-firmware`, on by default: `firmware/dist/hidcast-<board>.bin`
+  plus its `.flavor` / `.version`, or `$HIDCAST_FIRMWARE_DIR`), so rebuild the app after
+  `firmware/build.sh`.
 - Cross-checking Windows from macOS: `cargo check --target x86_64-pc-windows-msvc` runs
   `embed-resource` (GPUI's manifest and the app icon), which needs `llvm-rc` on `PATH`
   (`brew install llvm`, then add `$(brew --prefix llvm)/bin`). A Linux cross-check from macOS

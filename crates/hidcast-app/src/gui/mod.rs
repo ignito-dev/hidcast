@@ -12,6 +12,7 @@ mod assets;
 pub mod audio;
 mod native;
 mod overlay;
+mod panel;
 mod route;
 mod shot;
 mod theme;
@@ -29,10 +30,12 @@ use hidcast_capture::{HotkeyConfig, RouterConfig, default_backend};
 use hidcast_link::Layout;
 
 use crate::control::{BleRadio, ConfigMacros, DesktopPermissions, StoreReceivers};
+use crate::controller::local::{self, BootloaderKind, BundledInfo, Detected, FwInfo, LocalJobKind, LocalJobView};
 use crate::controller::{
-    CaptureView, Controller, ControllerConfig, Deps, KeyPlatform, MacroProgress, MacroView, Phase,
-    PermissionProblem, ReceiverView, UiState, banner, capture_ext, copy,
+    CaptureView, Controller, ControllerConfig, Deps, KeyBackend, KeyPlatform, KeyStoreView, MacroProgress, MacroView, Phase,
+    PermissionProblem, ReceiverInfo, ReceiverView, UiState, banner, capture_ext, copy,
 };
+use hidcast_proto::usb::{Flavor, ResetInfo};
 use crate::store::KeyStore;
 use app::{Cmd, HidcastView, Mode};
 
@@ -56,7 +59,8 @@ pub struct GuiArgs {
     pub hotkey: Option<String>,
     /// Development: show the window with canned state (no Bluetooth, no
     /// capture, no key store) and exit. Value: the phase to show
-    /// (released, captured, command, auto, searching, permissions, empty, macro).
+    /// (released, captured, command, auto, searching, permissions, empty,
+    /// macro, local-new, local-known, flashing, …; see `shot::PHASES`).
     #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "released", require_equals = true)]
     pub gui_smoke_test: Option<String>,
     /// With --gui-smoke-test: seconds before exiting (default 2).
@@ -103,6 +107,7 @@ pub fn run(a: GuiArgs) -> Result<()> {
                 radio: Arc::new(BleRadio),
                 receivers: Arc::new(StoreReceivers { config_dir: a.config_dir.clone(), keystore_file: a.keystore_file.clone() }),
                 macros: Arc::new(ConfigMacros { config_dir: a.config_dir.clone() }),
+                local: Arc::new(crate::dongle::DesktopUsb::default()),
             };
             let cfg = ControllerConfig {
                 router: RouterConfig { hotkey: hotkey.clone(), ..Default::default() },
@@ -247,7 +252,34 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
         hotkey_short: banner::hotkey_short(hotkey, p),
         hotkey_caps: copy::hotkey_caps(hotkey, p),
         emergency_text: capture_ext::emergency_help(),
+        key_store: KeyStoreView {
+            backend: Some(KeyBackend::File),
+            switchable: true,
+            detail: "~/Library/Application Support/hidcast/keys.json, readable only by you".into(),
+            busy: false,
+        },
         ..Default::default()
+    };
+    // A dongle on this computer's USB, through the controller's own resolver.
+    let receivers: Vec<ReceiverInfo> = s
+        .receivers
+        .iter()
+        .map(|r| ReceiverInfo { dev_id: r.dev_id, psk: [0; 32], name: r.name.clone(), layout: r.layout })
+        .collect();
+    let plugged = |d: Detected, bundled: Option<BundledInfo>| {
+        local::resolve(&[d], &receivers, Some(0xA1B2_C3D4_E5F6_0718), &move |_: &str| bundled.clone(), p)
+    };
+    let release = Some(BundledInfo { version: Some((0, 2, 0)), flavor: Some(Flavor::Release) });
+    let running = |id: u64, v: (u8, u8, u8), flavor: Flavor, last_reset: ResetInfo| Detected::Running {
+        serial: Some("A1B2C3".into()),
+        info: Ok(FwInfo { dev_id: Some(id), version: v, flavor: Some(flavor), board: "nicenano".into(), last_reset }),
+    };
+    let job = |step: &str, percent: Option<u8>, outcome: Option<Result<String, String>>| LocalJobView {
+        kind: LocalJobKind::SetUp,
+        title: "Setting up the receiver".into(),
+        step: step.into(),
+        percent,
+        outcome,
     };
     match phase {
         "captured" => s.phase = Phase::Captured,
@@ -266,10 +298,46 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             s.receivers[0].name = long.into();
             s.phase = if phase == "long-name" { Phase::Captured } else { auto("the link to the receiver was lost") };
         }
-        "searching" => {
+        "searching" | "searching-long" => {
             s.phase = Phase::Searching;
             s.link_up = false;
             s.leds = None;
+            s.rssi = None;
+            s.link_detail = Some("receiver not found (is it powered and in range?)".into());
+            s.search_long = phase == "searching-long";
+        }
+        "local-new" => {
+            let d = Detected::Bootloader {
+                kind: BootloaderKind::Uf2,
+                location: "/Volumes/NICENANO".into(),
+                board: Some("nicenano".into()),
+                model: Some("nice!nano".into()),
+            };
+            s.local_device = plugged(d, release.clone());
+        }
+        "local-known" => {
+            s.local_device = plugged(running(0x0102_0304_0506_0708, (0, 2, 0), Flavor::Release, ResetInfo::default()), release.clone());
+        }
+        "local-known-update" => {
+            let dog = ResetInfo { resetreas: ResetInfo::DOG, panic: false };
+            s.local_device = plugged(running(0x0102_0304_0506_0708, (0, 1, 0), Flavor::Dev, dog), release.clone());
+        }
+        "local-unknown" => {
+            s.local_device = plugged(running(0x7777_0000_1111_2222, (0, 1, 0), Flavor::Dev, ResetInfo::default()), release.clone());
+        }
+        "local-is-target" => {
+            s.local_device = plugged(running(0xA1B2_C3D4_E5F6_0718, (0, 2, 0), Flavor::Release, ResetInfo::default()), release.clone());
+            s.control_blocked = Some(local::loop_reason(p));
+        }
+        "flashing" => {
+            s.local_job = Some(job("Writing firmware…", Some(42), None));
+        }
+        "flash-done" => {
+            s.local_job = Some(job(
+                "",
+                None,
+                Some(Ok("Done. Unplug it and plug it into the computer you want to control.".into())),
+            ));
         }
         "permissions" => {
             s.capture.running = false;

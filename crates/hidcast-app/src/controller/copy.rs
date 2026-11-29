@@ -99,8 +99,12 @@ fn target(s: &UiState) -> String {
     }
 }
 
-/// The hero line: where the keyboard and mouse go right now.
+/// The hero line: where the keyboard and mouse go right now, or, while
+/// searching, that the receiver isn't there.
 pub fn input_location(s: &UiState) -> String {
+    if s.phase == Phase::Searching {
+        return if s.search_long { "Receiver not found".into() } else { "Looking for the receiver…".into() };
+    }
     let at = match (&s.target, banner::is_captured(&s.phase)) {
         (Some(t), true) => target_label(t),
         (None, true) => "the receiver".into(),
@@ -109,16 +113,34 @@ pub fn input_location(s: &UiState) -> String {
     format!("Keyboard and mouse: {at}")
 }
 
+/// The receiver node's small second line in the route diagram.
+pub fn target_node_label(s: &UiState) -> &'static str {
+    match s.phase {
+        Phase::Searching if s.search_long => "Not found",
+        Phase::Searching => "Searching…",
+        _ => "Receiver",
+    }
+}
+
+/// Tooltip on the receiver node: why the last connection attempt failed.
+pub fn target_node_tip(s: &UiState) -> Option<String> {
+    s.link_detail.as_ref().filter(|_| !s.link_up).map(|d| format!("Last try: {d}"))
+}
+
 /// The quiet line under the hero, or `None`.
 pub fn link_line(s: &UiState) -> Option<String> {
     let t = target(s);
+    if let Some(why) = &s.control_blocked
+        && !banner::is_captured(&s.phase)
+    {
+        return Some(why.clone());
+    }
     Some(match &s.phase {
         Phase::NoReceivers if s.receivers.is_empty() => return None,
         Phase::NoReceivers => "Choose a receiver to control.".into(),
-        Phase::Searching => match &s.link_detail {
-            Some(d) => format!("Looking for {t}. Last try: {d}."),
-            None => format!("Looking for {t}. Check that it is plugged in and nearby."),
-        },
+        // The heading says it; the details are in the node's tooltip.
+        Phase::Searching if s.search_long => "Is it plugged in and nearby?".into(),
+        Phase::Searching => return None,
         Phase::Connecting => format!("Connecting to {t}…"),
         Phase::Released | Phase::AutoReleased { .. } => format!("Connected to {t}."),
         Phase::Captured | Phase::CommandLayer if !s.link_up => {
@@ -139,6 +161,8 @@ pub fn auto_release_text(reason: &str, p: KeyPlatform) -> String {
         }
         r if r.starts_with("emergency release") => "Emergency release (both Shift keys held)".to_string(),
         r if r.starts_with("released by HIDCast") => "HIDCast stopped control (screen locked, an error, or quitting)".into(),
+        // Already a full explanation (e.g. the receiver is plugged in here).
+        r if r.ends_with('.') => return r.to_string(),
         r => {
             let mut c = r.chars();
             c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
@@ -247,6 +271,33 @@ mod tests {
         let mut down = c.clone();
         down.link_up = false;
         assert!(link_line(&down).unwrap().contains("link lost"));
+    }
+
+    #[test]
+    fn searching_words() {
+        let mut s = st(Phase::Searching, KeyPlatform::Mac);
+        s.link_up = false;
+        s.link_detail = Some("not found".into());
+        assert_eq!(input_location(&s), "Looking for the receiver…");
+        assert_eq!(link_line(&s), None);
+        assert_eq!(target_node_label(&s), "Searching…");
+        assert_eq!(target_node_tip(&s).unwrap(), "Last try: not found");
+        s.search_long = true;
+        assert_eq!(input_location(&s), "Receiver not found");
+        assert_eq!(link_line(&s).unwrap(), "Is it plugged in and nearby?");
+        assert_eq!(target_node_label(&s), "Not found");
+        let r = st(Phase::Released, KeyPlatform::Mac);
+        assert_eq!(target_node_label(&r), "Receiver");
+        assert_eq!(target_node_tip(&r), None);
+    }
+
+    #[test]
+    fn blocked_line() {
+        let mut s = st(Phase::Released, KeyPlatform::Mac);
+        s.control_blocked = Some(super::super::local::loop_reason(KeyPlatform::Mac));
+        assert_eq!(link_line(&s).unwrap(), "This receiver is plugged into this Mac. Plug it into the computer you want to control.");
+        let r = "This receiver is plugged into this Mac. Plug it into the computer you want to control.";
+        assert_eq!(auto_release_text(r, KeyPlatform::Mac), r);
     }
 
     #[test]

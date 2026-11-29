@@ -385,6 +385,8 @@ pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
         radio: Arc::new(BleRadio),
         receivers: Arc::new(FixedReceivers(vec![rx])),
         macros: Arc::new(ConfigMacros { config_dir: None }),
+        // Refuses to take control while this receiver is on our own USB.
+        local: Arc::new(crate::dongle::DesktopUsb::default()),
     };
     let cfg = ControllerConfig {
         router: RouterConfig { hotkey: hotkey.clone(), ..Default::default() },
@@ -539,13 +541,74 @@ pub struct StoreReceivers {
     pub keystore_file: Option<std::path::PathBuf>,
 }
 
+impl StoreReceivers {
+    fn with<T>(&self, f: impl FnOnce(&KeyStore) -> Result<T>) -> Result<T, String> {
+        KeyStore::open(self.config_dir.clone(), self.keystore_file.clone()).and_then(|s| f(&s)).map_err(|e| format!("{e:#}"))
+    }
+    fn config_dir(&self) -> Result<std::path::PathBuf> {
+        match &self.config_dir {
+            Some(d) => Ok(d.clone()),
+            None => crate::store::default_config_dir(),
+        }
+    }
+}
+
 impl ReceiverSource for StoreReceivers {
     fn list(&self) -> Result<Vec<ReceiverInfo>, String> {
-        let load = || -> Result<Vec<ReceiverInfo>> {
-            let store = KeyStore::open(self.config_dir.clone(), self.keystore_file.clone())?;
-            load_receivers(&store)
+        self.with(load_receivers)
+    }
+    fn add(&self, rx: &ReceiverInfo, board: &str) -> Result<(), String> {
+        self.with(|s| s.add(rx.dev_id, &rx.psk, &rx.name, board).map(|_| ()))
+    }
+    fn forget(&self, dev_id: u64) -> Result<(), String> {
+        self.with(|s| s.forget(&dev_id_hex(dev_id)).map(|_| ()))
+    }
+    fn rename(&self, dev_id: u64, name: &str) -> Result<(), String> {
+        self.with(|s| s.rename(&dev_id_hex(dev_id), name).map(|_| ()))
+    }
+    fn set_layout(&self, dev_id: u64, layout: Layout) -> Result<(), String> {
+        self.with(|s| s.set_layout(&dev_id_hex(dev_id), layout).map(|_| ()))
+    }
+    fn board(&self, dev_id: u64) -> Option<String> {
+        self.with(|s| s.find_by_dev_id(dev_id)).ok().flatten().map(|m| m.board)
+    }
+    fn key_store(&self) -> controller::KeyStoreView {
+        use crate::store::{KeyStoreKind, Settings};
+        let dir = match self.config_dir() {
+            Ok(d) => d,
+            Err(e) => return controller::KeyStoreView { detail: format!("{e:#}"), ..Default::default() },
         };
-        load().map_err(|e| format!("{e:#}"))
+        if let Some(f) = &self.keystore_file {
+            return controller::KeyStoreView {
+                backend: Some(controller::KeyBackend::File),
+                switchable: false,
+                detail: format!("{} (--keystore-file)", f.display()),
+                busy: false,
+            };
+        }
+        let kind = Settings::load(&dir).map(|s| s.key_store).unwrap_or_default();
+        controller::KeyStoreView {
+            backend: Some(match kind {
+                KeyStoreKind::File => controller::KeyBackend::File,
+                KeyStoreKind::Keychain => controller::KeyBackend::Keychain,
+            }),
+            switchable: true,
+            detail: match kind {
+                KeyStoreKind::File => format!("{}, readable only by you", dir.join("keys.json").display()),
+                KeyStoreKind::Keychain => "The system keychain may ask for your password.".into(),
+            },
+            busy: false,
+        }
+    }
+    fn set_key_store(&self, to: controller::KeyBackend) -> Result<usize, String> {
+        if self.keystore_file.is_some() {
+            return Err("a --keystore-file is in use".into());
+        }
+        let kind = match to {
+            controller::KeyBackend::File => crate::store::KeyStoreKind::File,
+            controller::KeyBackend::Keychain => crate::store::KeyStoreKind::Keychain,
+        };
+        self.config_dir().and_then(|d| crate::store::switch_key_store(&d, kind)).map_err(|e| format!("{e:#}"))
     }
 }
 

@@ -22,6 +22,7 @@
 pub mod banner;
 pub mod capture_ext;
 pub mod copy;
+pub mod local;
 pub mod macros;
 #[cfg(test)]
 mod tests;
@@ -40,6 +41,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 pub use banner::KeyPlatform;
+use local::{Detected, LocalDevice, LocalJobKind, LocalJobView, LocalKind, LocalUsb};
 use macros::MacroEntry;
 
 // ------------------------------------------------------------------ inputs ---
@@ -77,10 +79,59 @@ pub trait Radio: Send + Sync + 'static {
     async fn scan(&self, known: &[(u64, Psk)], dur: Duration) -> Result<Vec<ScanHit>, String>;
 }
 
-/// The known receivers (the key store on desktop).
+/// Where receiver keys are kept (desktop: `settings.toml` `key_store`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyBackend {
+    /// Owner-only key file: no password prompts.
+    File,
+    /// The OS keychain / credential manager.
+    Keychain,
+}
+
+/// The key store as the settings show it.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct KeyStoreView {
+    /// `None`: not known / not applicable.
+    pub backend: Option<KeyBackend>,
+    /// Switching is possible (not a fixed `--keystore-file`, a writable store).
+    pub switchable: bool,
+    /// Where exactly (shown small).
+    pub detail: String,
+    /// A switch is in progress.
+    pub busy: bool,
+}
+
+/// The known receivers (the key store on desktop). The write methods
+/// default to "read-only".
 pub trait ReceiverSource: Send + Sync + 'static {
     fn list(&self) -> Result<Vec<ReceiverInfo>, String>;
+    /// Record a new receiver (key and metadata).
+    fn add(&self, _rx: &ReceiverInfo, _board: &str) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    fn forget(&self, _dev_id: u64) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    fn rename(&self, _dev_id: u64, _name: &str) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    fn set_layout(&self, _dev_id: u64, _layout: Layout) -> Result<(), String> {
+        Err(READ_ONLY.into())
+    }
+    /// Board recorded for a receiver ("nicenano"), if known.
+    fn board(&self, _dev_id: u64) -> Option<String> {
+        None
+    }
+    fn key_store(&self) -> KeyStoreView {
+        KeyStoreView::default()
+    }
+    /// Move every key to `to`. Returns how many moved.
+    fn set_key_store(&self, _to: KeyBackend) -> Result<usize, String> {
+        Err(READ_ONLY.into())
+    }
 }
+
+const READ_ONLY: &str = "the receiver list is read-only here";
 
 /// Macros configured per target.
 pub trait MacroProvider: Send + Sync + 'static {
@@ -121,6 +172,8 @@ pub struct Deps {
     pub radio: Arc<dyn Radio>,
     pub receivers: Arc<dyn ReceiverSource>,
     pub macros: Arc<dyn MacroProvider>,
+    /// This computer's USB, for receivers plugged into it.
+    pub local: Arc<dyn LocalUsb>,
 }
 
 pub type LinkTweak = Arc<dyn Fn(&mut LinkConfig) + Send + Sync>;
@@ -142,6 +195,13 @@ pub struct ControllerConfig {
     pub repaint: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Adjust each link's config (tests: faster timeouts).
     pub link_tweak: Option<LinkTweak>,
+    /// How often to look at this computer's USB.
+    pub local_poll: Duration,
+    /// Searching longer than this: "Receiver not found".
+    pub search_long_after: Duration,
+    /// Local jobs: wait for the bootloader / for the receiver to restart.
+    pub bootloader_timeout: Duration,
+    pub restart_timeout: Duration,
 }
 
 impl Default for ControllerConfig {
@@ -156,6 +216,10 @@ impl Default for ControllerConfig {
             platform: KeyPlatform::current(),
             repaint: None,
             link_tweak: None,
+            local_poll: Duration::from_millis(1500),
+            search_long_after: Duration::from_secs(10),
+            bootloader_timeout: Duration::from_secs(15),
+            restart_timeout: Duration::from_secs(20),
         }
     }
 }
@@ -250,6 +314,9 @@ pub struct UiState {
     /// Target lock LEDs ([`hidcast_proto::hid::led`] bits), once reported.
     pub leds: Option<u8>,
     pub usb: Option<DeviceStatus>,
+    /// The receiver's guess at the target PC's OS, from the current session
+    /// (`None` until reported, and after a disconnect).
+    pub target_os: Option<hidcast_proto::msg::TargetOs>,
     pub layout: Layout,
     pub receivers: Vec<ReceiverView>,
     /// HIDCast receivers in range that aren't ours.
@@ -272,6 +339,18 @@ pub struct UiState {
     pub hotkey_caps: copy::HotkeyCaps,
     /// The link actor gave up (fatal rejection); a new selection restarts it.
     pub link_stopped: bool,
+    /// When the current search for the receiver began (Connecting or
+    /// Searching), `None` otherwise.
+    pub searching_since: Option<Instant>,
+    /// Searching for longer than [`ControllerConfig::search_long_after`].
+    pub search_long: bool,
+    /// A HIDCast dongle plugged into THIS computer.
+    pub local_device: Option<LocalDevice>,
+    /// A setup / update in progress, or its result until dismissed.
+    pub local_job: Option<LocalJobView>,
+    /// Why Take control (and the hotkey) is off, when it is.
+    pub control_blocked: Option<String>,
+    pub key_store: KeyStoreView,
     /// The controller has shut down.
     pub stopped: bool,
 }
@@ -335,6 +414,20 @@ pub enum UiCommand {
     RecheckPermissions,
     DismissConfirm,
     ClearError,
+    /// Local receiver: provision a new key with this name and layout (a new
+    /// dongle, "Set up again on this computer", "Replace key").
+    SetUpLocal { name: String, layout: Layout },
+    /// Local receiver: firmware update, key kept.
+    UpdateLocal,
+    IdentifyLocal,
+    RenameLocal(String),
+    SetLocalLayout(Layout),
+    /// Remove the local receiver's key from this computer.
+    ForgetLocal,
+    /// Hide a finished job's result.
+    DismissLocalJob,
+    /// Move the keys to the other backend.
+    SetKeyStore(KeyBackend),
     Quit,
 }
 
@@ -470,6 +563,12 @@ impl Controller {
             user_release: false,
             auto_released: None,
             ever_active: false,
+            local: deps.local,
+            detected: Vec::new(),
+            detecting: false,
+            bundled: HashMap::new(),
+            local_task: None,
+            release_reason: None,
             s: init,
             state_tx,
         };
@@ -592,6 +691,10 @@ enum Job {
     Done(u64, String, Result<(), String>),
     Notice(Notice),
     Error(String),
+    Detected(Vec<Detected>),
+    LocalStep(u64, local::JobStep),
+    LocalDone(u64, Result<String, String>),
+    KeyStoreSwitched(Result<usize, String>),
 }
 
 struct RunningJob {
@@ -605,7 +708,7 @@ struct RunningJob {
 }
 
 /// Lets `Box<dyn Connector>` drive the generic link actor.
-struct DynConnector(Box<dyn Connector>);
+pub(crate) struct DynConnector(Box<dyn Connector>);
 #[async_trait]
 impl Connector for DynConnector {
     async fn connect(&mut self) -> hidcast_link::Result<Connection> {
@@ -643,6 +746,15 @@ struct Core {
     user_release: bool,
     auto_released: Option<(String, Instant)>,
     ever_active: bool,
+    local: Arc<dyn LocalUsb>,
+    detected: Vec<Detected>,
+    detecting: bool,
+    /// Bundled firmware per board (looked up once).
+    bundled: HashMap<String, Option<local::BundledInfo>>,
+    /// The running local job: (id, dev_id it is about, its task).
+    local_task: Option<(u64, Option<u64>, tokio::task::JoinHandle<()>)>,
+    /// The reason for the next `Released`, when the controller forced it.
+    release_reason: Option<String>,
     s: UiState,
     state_tx: watch::Sender<UiState>,
 }
@@ -659,6 +771,8 @@ impl Core {
         self.publish();
         let mut tick = tokio::time::interval(self.cfg.tick);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut poll = tokio::time::interval(self.cfg.local_poll);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 c = ui.recv() => match c {
@@ -668,6 +782,7 @@ impl Core {
                 Some(e) = ctl.recv() => self.ctl(e),
                 Some((g, e)) = link_rx.recv() => if g == self.link_gen { self.link_event(e) },
                 Some(j) = jobs.recv() => self.job(j),
+                _ = poll.tick() => self.poll_local(),
                 _ = tick.tick() => {}
             }
             self.publish();
@@ -722,6 +837,7 @@ impl Core {
             Ok(r) => self.receivers = r,
             Err(e) => self.warn(format!("can't read the receiver list: {e}")),
         }
+        self.s.key_store = KeyStoreView { busy: self.s.key_store.busy, ..self.receivers_src.key_store() };
     }
 
     fn try_start_capture(&mut self) {
@@ -775,9 +891,11 @@ impl Core {
         self.ever_active = false;
     }
 
+    /// Forget what the last session reported (signal, target OS).
     fn clear_rssi(&mut self) {
         self.s.rssi = None;
         self.s.rssi_live = false;
+        self.s.target_os = None;
     }
 
     fn connect(&mut self, dev_id: u64) {
@@ -893,6 +1011,12 @@ impl Core {
                 }
             }
             LinkEvent::SyncAck(_) => {}
+            LinkEvent::TargetOs(os) => {
+                if self.s.target_os != Some(os) {
+                    log::info!("[target] OS: {os:?}");
+                }
+                self.s.target_os = Some(os);
+            }
             LinkEvent::Error(e) => self.notice(format!("[link] error: {e}")),
             LinkEvent::Stopped => {
                 self.router.set_link_up(false);
@@ -918,7 +1042,11 @@ impl Core {
             }
             Ctl::Released(r) => {
                 let (why, auto) = capture_ext::release_reason(r);
-                let (why, auto) = if std::mem::take(&mut self.user_release) && !auto_by_nature(r) {
+                let forced_why = self.release_reason.take().filter(|_| r == ReleaseReason::Forced);
+                let (why, auto) = if let Some(w) = forced_why {
+                    self.user_release = false;
+                    (w, true)
+                } else if std::mem::take(&mut self.user_release) && !auto_by_nature(r) {
                     ("released from the app".to_string(), false)
                 } else {
                     (why, auto)
@@ -1013,13 +1141,74 @@ impl Core {
                 let _ = self.notice_tx.send(n);
             }
             Job::Error(e) => self.warn(e),
+            Job::Detected(d) => {
+                self.detecting = false;
+                // Ignore polls that finished after a job started.
+                if self.local_task.is_none() {
+                    if d != self.detected {
+                        log::info!("[usb] {d:?}");
+                    }
+                    self.detected = d;
+                }
+            }
+            Job::LocalStep(id, st) => {
+                if self.local_task.as_ref().is_some_and(|t| t.0 == id)
+                    && let Some(j) = self.s.local_job.as_mut()
+                {
+                    match st {
+                        local::JobStep::Step(t) => {
+                            log::info!("[receiver] {t}");
+                            j.step = t;
+                            j.percent = None;
+                        }
+                        local::JobStep::Fraction(f) => j.percent = Some((f.clamp(0., 1.) * 100.).round() as u8),
+                    }
+                }
+            }
+            Job::LocalDone(id, r) => {
+                if self.local_task.as_ref().is_some_and(|t| t.0 == id) {
+                    self.local_task = None;
+                    match &r {
+                        Ok(m) => self.notice(format!("[receiver] {m}")),
+                        Err(e) => log::warn!("[receiver] {e}"),
+                    }
+                    if let Some(j) = self.s.local_job.as_mut() {
+                        j.percent = None;
+                        j.outcome = Some(r);
+                    }
+                    // New key, new firmware: re-read, and reconnect the target.
+                    self.reload_receivers();
+                    self.detected.clear();
+                    self.poll_local();
+                    if let Some(id) = self.selected {
+                        if self.receivers.iter().any(|r| r.dev_id == id) {
+                            self.connect(id);
+                        } else {
+                            self.disconnect_current();
+                            self.selected = None;
+                        }
+                    } else if self.receivers.len() == 1 {
+                        self.connect(self.receivers[0].dev_id);
+                    }
+                }
+            }
+            Job::KeyStoreSwitched(r) => {
+                self.s.key_store.busy = false;
+                match r {
+                    Ok(n) => self.notice(format!("moved {n} key(s)")),
+                    Err(e) => self.warn(format!("Keys not moved: {e}")),
+                }
+                self.reload_receivers();
+            }
         }
     }
 
     fn ui(&mut self, c: UiCommand) {
         match c {
             UiCommand::Capture => {
-                if !self.s.capture.running {
+                if let Some(why) = self.s.control_blocked.clone() {
+                    self.warn(why);
+                } else if !self.s.capture.running {
                     self.warn("input capture isn't running (see permissions)");
                 } else if self.selected.is_none() {
                     self.warn("choose a receiver first");
@@ -1064,6 +1253,77 @@ impl Core {
             }
             UiCommand::DismissConfirm => self.s.confirm_request = None,
             UiCommand::ClearError => self.s.last_error = None,
+            UiCommand::SetUpLocal { name, layout } => self.start_local_job(LocalJobKind::SetUp, name, layout),
+            UiCommand::UpdateLocal => self.start_local_job(LocalJobKind::Update, String::new(), Layout::default()),
+            UiCommand::IdentifyLocal => {
+                if let Some(d) = self.s.local_device.as_ref().filter(|d| d.is_running()) {
+                    let (usb, serial, jobs) = (self.local.clone(), d.serial.clone(), self.job_tx.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let j = match usb.identify(serial.as_deref()) {
+                            Ok(()) => Job::Notice(Notice { warn: false, text: "Identify sent: the receiver's light should blink.".into() }),
+                            Err(e) => Job::Error(format!("Identify failed: {e}")),
+                        };
+                        let _ = jobs.send(j);
+                    });
+                }
+            }
+            UiCommand::RenameLocal(name) => {
+                if let Some(id) = self.local_known_id() {
+                    let name = name.trim().to_string();
+                    let r = if name.is_empty() {
+                        Err("the name must not be empty".to_string())
+                    } else if self.receivers.iter().any(|r| r.name == name && r.dev_id != id) {
+                        Err(format!("a receiver called {name:?} already exists"))
+                    } else {
+                        self.receivers_src.rename(id, &name)
+                    };
+                    match r {
+                        Ok(()) => self.reload_receivers(),
+                        Err(e) => self.warn(format!("Rename failed: {e}")),
+                    }
+                }
+            }
+            UiCommand::SetLocalLayout(l) => {
+                if let Some(id) = self.local_known_id() {
+                    match self.receivers_src.set_layout(id, l) {
+                        Ok(()) => self.reload_receivers(),
+                        Err(e) => self.warn(format!("Could not set the layout: {e}")),
+                    }
+                }
+            }
+            UiCommand::ForgetLocal => {
+                if let Some(id) = self.local_known_id() {
+                    match self.receivers_src.forget(id) {
+                        Ok(()) => {
+                            if self.selected == Some(id) {
+                                self.disconnect_current();
+                                self.selected = None;
+                            }
+                            self.reload_receivers();
+                        }
+                        Err(e) => self.warn(format!("Forget failed: {e}")),
+                    }
+                }
+            }
+            UiCommand::DismissLocalJob => {
+                if self.s.local_job.as_ref().is_some_and(|j| !j.running()) {
+                    self.s.local_job = None;
+                }
+            }
+            UiCommand::SetKeyStore(to) => {
+                if self.s.key_store.busy || self.s.key_store.backend == Some(to) {
+                    return;
+                }
+                if !self.s.key_store.switchable {
+                    self.warn("Where keys are kept can't be changed in this mode.");
+                    return;
+                }
+                self.s.key_store.busy = true;
+                let (src, jobs) = (self.receivers_src.clone(), self.job_tx.clone());
+                tokio::task::spawn_blocking(move || {
+                    let _ = jobs.send(Job::KeyStoreSwitched(src.set_key_store(to)));
+                });
+            }
             UiCommand::Quit => {}
         }
     }
@@ -1189,6 +1449,134 @@ impl Core {
         });
     }
 
+    // ----------------------------------------------------- local receiver ---
+
+    fn poll_local(&mut self) {
+        if self.detecting || self.local_task.is_some() {
+            return;
+        }
+        self.detecting = true;
+        let (usb, jobs) = (self.local.clone(), self.job_tx.clone());
+        tokio::task::spawn_blocking(move || {
+            let _ = jobs.send(Job::Detected(usb.detect()));
+        });
+    }
+
+    /// Recompute the panel model and the take-control block. Cheap; called
+    /// on every publish.
+    fn refresh_local(&mut self) {
+        for d in &self.detected {
+            let board = match d {
+                Detected::Running { info: Ok(i), .. } => Some(i.board.clone()),
+                Detected::Bootloader { board, .. } => board.clone(),
+                Detected::Running { .. } => None,
+            };
+            if let Some(b) = board
+                && !self.bundled.contains_key(&b)
+            {
+                let info = self.local.bundled(&b);
+                self.bundled.insert(b, info);
+            }
+        }
+        let bundled = &self.bundled;
+        let lookup = |b: &str| bundled.get(b).cloned().flatten();
+        self.s.local_device = local::resolve(&self.detected, &self.receivers, self.selected, &lookup, self.cfg.platform);
+
+        let job_on_target = self.local_task.as_ref().is_some_and(|t| t.1.is_some() && t.1 == self.selected);
+        let blocked = if self.s.local_device.as_ref().is_some_and(|d| d.is_target) {
+            Some(local::loop_reason(self.cfg.platform))
+        } else if job_on_target {
+            Some("This receiver is being updated. Wait until it is done.".to_string())
+        } else {
+            None
+        };
+        if blocked.is_some() != !self.router.engage_allowed() {
+            self.router.set_engage_allowed(blocked.is_none());
+        }
+        if let Some(why) = &blocked
+            && self.router.mode() != Mode::Released
+            && self.release_reason.is_none()
+        {
+            self.notice(format!("releasing: {why}"));
+            self.release_reason = Some(why.clone());
+            self.router.force_release();
+        }
+        self.s.control_blocked = blocked;
+    }
+
+    /// The local receiver's dev_id, when its key is ours.
+    fn local_known_id(&mut self) -> Option<u64> {
+        match self.s.local_device.as_ref() {
+            Some(d) if d.kind == LocalKind::Known => d.dev_id(),
+            _ => {
+                self.warn("No receiver of yours is plugged into this computer.");
+                None
+            }
+        }
+    }
+
+    fn start_local_job(&mut self, kind: LocalJobKind, name: String, layout: Layout) {
+        if self.local_task.is_some() {
+            self.warn("A receiver setup or update is already running.");
+            return;
+        }
+        let Some(dev) = self.s.local_device.clone() else {
+            self.warn("No receiver is plugged into this computer.");
+            return;
+        };
+        let start = local::pick(&self.detected, self.selected).cloned();
+        let (Some(start), Some(board)) = (start, dev.board.clone()) else {
+            self.warn("That receiver is gone. Plug it in again.");
+            return;
+        };
+        if dev.bundled.is_none() {
+            self.warn(format!("This build of HIDCast has no firmware for the {board} board."));
+            return;
+        }
+        let dev_id = dev.dev_id();
+        let old = dev_id.and_then(|id| self.receivers.iter().find(|r| r.dev_id == id).cloned());
+        let old_board = dev_id.and_then(|id| self.receivers_src.board(id)).unwrap_or_else(|| board.clone());
+        // One Bluetooth connection per receiver: drop ours to it first.
+        if dev_id.is_some() && dev_id == self.selected {
+            self.disconnect_current();
+        }
+        let id = rand_id();
+        let title = match (kind, &dev.kind) {
+            (LocalJobKind::Update, _) => "Updating the receiver's firmware",
+            (LocalJobKind::SetUp, LocalKind::Known) => "Replacing the receiver's key",
+            (LocalJobKind::SetUp, _) => "Setting up the receiver",
+        };
+        self.s.local_job = Some(LocalJobView { kind, title: title.into(), step: "Starting…".into(), percent: None, outcome: None });
+        let req = local::JobRequest {
+            kind,
+            start,
+            board,
+            old,
+            old_board,
+            name,
+            layout,
+            link_tweak: self.cfg.link_tweak.clone(),
+            bootloader_timeout: self.cfg.bootloader_timeout,
+            restart_timeout: self.cfg.restart_timeout,
+        };
+        let jobs = self.job_tx.clone();
+        let pj = jobs.clone();
+        let ctx = local::JobCtx {
+            usb: self.local.clone(),
+            store: self.receivers_src.clone(),
+            radio: self.radio.clone(),
+            progress: Arc::new(move |st| {
+                let _ = pj.send(Job::LocalStep(id, st));
+            }),
+        };
+        self.notice(format!("[receiver] {title}"));
+        let task = tokio::spawn(async move {
+            let r = local::run_job(ctx, req).await;
+            let _ = jobs.send(Job::LocalDone(id, r));
+        });
+        self.local_task = Some((id, dev_id, task));
+    }
+
     // ----------------------------------------------------------- publish ---
 
     fn phase(&mut self, now: Instant) -> Phase {
@@ -1217,7 +1605,15 @@ impl Core {
 
     fn publish(&mut self) {
         let now = Instant::now();
+        self.refresh_local();
         self.s.phase = self.phase(now);
+        if matches!(self.s.phase, Phase::Searching | Phase::Connecting) {
+            let since = *self.s.searching_since.get_or_insert(now);
+            self.s.search_long = now.duration_since(since) >= self.cfg.search_long_after;
+        } else {
+            self.s.searching_since = None;
+            self.s.search_long = false;
+        }
         let sel = self.selected_rx().cloned();
         self.s.target = sel.as_ref().map(|r| r.name.clone());
         self.s.target_dev_id = sel.as_ref().map(|r| r.dev_id);
@@ -1262,6 +1658,11 @@ impl Core {
     async fn quit(&mut self) {
         // Release on the target, stop capture, then disconnect.
         self.router.force_release();
+        // Let a firmware write finish (an interrupted one can leave the
+        // receiver in update mode, which is recoverable, but not half-keyed).
+        if let Some((_, _, task)) = self.local_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(20), task).await;
+        }
         if let Some(j) = self.job.take() {
             j.cancel.cancel();
         }
