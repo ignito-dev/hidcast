@@ -17,6 +17,7 @@ pub mod frame;
 pub mod hid;
 pub mod keypage;
 pub mod msg;
+pub mod session;
 pub mod usb;
 
 /// Bump on any incompatible change to wire formats.
