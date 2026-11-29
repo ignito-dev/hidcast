@@ -240,8 +240,13 @@ pub struct UiState {
     pub connect_attempt: u32,
     /// Why the link last went down.
     pub link_detail: Option<String>,
-    /// RSSI of the target from the last scan.
-    pub rssi: Option<i16>,
+    /// Live signal strength (dBm) the receiver measures on our packets,
+    /// reported over the session. `None` while not connected, and while
+    /// connected until the first report (older receiver firmware never
+    /// sends one). Scan RSSI is only in [`ReceiverView::rssi`].
+    pub rssi: Option<i8>,
+    /// `rssi` came from the receiver during the current session.
+    pub rssi_live: bool,
     /// Target lock LEDs ([`hidcast_proto::hid::led`] bits), once reported.
     pub leds: Option<u8>,
     pub usb: Option<DeviceStatus>,
@@ -269,6 +274,38 @@ pub struct UiState {
     pub link_stopped: bool,
     /// The controller has shut down.
     pub stopped: bool,
+}
+
+impl UiState {
+    /// Signal bars 0–4 for the live link, `None` = nothing to show.
+    pub fn signal_bars(&self) -> Option<u8> {
+        self.rssi.map(rssi_bars)
+    }
+
+    /// Tooltip for the signal bars.
+    pub fn signal_tip(&self) -> String {
+        match self.rssi {
+            Some(r) => format!("Signal {} dBm", dbm_text(r)),
+            None if self.link_up => "Signal strength not reported yet".into(),
+            None => "Signal strength shown once connected".into(),
+        }
+    }
+}
+
+/// RSSI (dBm) → signal bars 0–4.
+pub fn rssi_bars(rssi: i8) -> u8 {
+    match rssi {
+        r if r >= -60 => 4,
+        r if r >= -70 => 3,
+        r if r >= -80 => 2,
+        r if r >= -90 => 1,
+        _ => 0,
+    }
+}
+
+/// "−58" with a real minus sign.
+fn dbm_text(rssi: i8) -> String {
+    if rssi < 0 { format!("\u{2212}{}", rssi.unsigned_abs()) } else { rssi.to_string() }
 }
 
 impl Default for KeyPlatform {
@@ -731,10 +768,16 @@ impl Core {
         self.s.link_up = false;
         self.s.leds = None;
         self.s.usb = None;
+        self.clear_rssi();
         self.s.connect_attempt = 0;
         self.s.link_detail = None;
         self.s.link_stopped = false;
         self.ever_active = false;
+    }
+
+    fn clear_rssi(&mut self) {
+        self.s.rssi = None;
+        self.s.rssi_live = false;
     }
 
     fn connect(&mut self, dev_id: u64) {
@@ -819,6 +862,7 @@ impl Core {
                 self.router.set_link_up(false);
                 let was_up = self.s.link_up;
                 self.s.link_up = false;
+                self.clear_rssi();
                 self.s.link_detail = Some(why.to_string());
                 if was_up || why.is_fatal() {
                     self.notice(format!("[link] disconnected: {why}"));
@@ -841,11 +885,19 @@ impl Core {
                 }
                 self.s.usb = Some(st);
             }
+            LinkEvent::LinkQuality(rssi) => {
+                // Only meaningful for the session it was measured on.
+                if self.s.link_up {
+                    self.s.rssi = Some(rssi);
+                    self.s.rssi_live = true;
+                }
+            }
             LinkEvent::SyncAck(_) => {}
             LinkEvent::Error(e) => self.notice(format!("[link] error: {e}")),
             LinkEvent::Stopped => {
                 self.router.set_link_up(false);
                 self.s.link_up = false;
+                self.clear_rssi();
                 self.s.link_stopped = true;
                 if self.s.link_detail.is_none() {
                     self.s.link_detail = Some("link stopped".into());
@@ -1170,7 +1222,6 @@ impl Core {
         self.s.target = sel.as_ref().map(|r| r.name.clone());
         self.s.target_dev_id = sel.as_ref().map(|r| r.dev_id);
         self.s.layout = sel.as_ref().map(|r| r.layout).unwrap_or_default();
-        self.s.rssi = sel.as_ref().and_then(|r| self.scan.get(&r.dev_id).copied().flatten());
         self.s.receivers = self
             .receivers
             .iter()
@@ -1222,6 +1273,7 @@ impl Core {
         }
         self.s.stopped = true;
         self.s.link_up = false;
+        self.clear_rssi();
         self.publish();
     }
 }

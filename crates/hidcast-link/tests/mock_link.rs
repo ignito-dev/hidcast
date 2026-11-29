@@ -321,6 +321,8 @@ async fn device_messages_become_events() {
     let st = DeviceStatus { usb_configured: true, boot_protocol: true, usb_suspended: false };
     assert!(rx.notify(&DeviceMsg::Status(st)));
     until(&mut ev, |e| *e == LinkEvent::Status(st)).await;
+    assert!(rx.notify(&DeviceMsg::LinkQuality { rssi: -58 }));
+    until(&mut ev, |e| *e == LinkEvent::LinkQuality(-58)).await;
 }
 
 #[tokio::test(start_paused = true)]
