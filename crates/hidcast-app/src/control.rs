@@ -1,20 +1,24 @@
-//! Control mode: BLE `scan`, one-shot `send`, and full KVM `connect`.
+//! Control mode: BLE `scan`, one-shot `send`, and full KVM `connect` (a text
+//! front-end over [`crate::controller::Controller`]), plus the desktop
+//! implementations of the controller's injected dependencies.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use hidcast_capture::{
-    Command, EventSink, HotkeyConfig, Output, ReleaseReason, Router, RouterConfig, check_permissions,
-    default_backend, parse_chord, secure_input_active,
-};
+use hidcast_capture::{HotkeyConfig, RouterConfig, check_permissions, default_backend, parse_chord, secure_input_active};
 use hidcast_link::ble::{self, BleConnector, FoundKind};
-use hidcast_link::{Layout, Link, LinkConfig, LinkError, LinkEvent, LinkHandle, MouseSource};
+use hidcast_link::{Connector, Layout, Link, LinkConfig, LinkError, LinkEvent};
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::hid::led;
 
+use crate::controller::{
+    self, Controller, MacroProvider, ControllerConfig, Deps, PermissionProblem, Permissions, Phase, Radio, ReceiverInfo,
+    ReceiverSource, ScanHit, UiState, banner,
+};
+use crate::controller::macros::MacroEntry;
 use crate::store::{KeyStore, dev_id_hex};
+use hidcast_macros::MacroSet;
 
 #[derive(clap::Args, Debug)]
 pub struct ScanArgs {
@@ -292,6 +296,7 @@ fn check_capture_permissions() -> Result<()> {
     })
 }
 
+/// `hidcast connect`: a text front-end over the [`Controller`].
 pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
     let p = pick(store, &a.sel)?;
     let hotkey = match &a.hotkey {
@@ -299,154 +304,221 @@ pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
         None => HotkeyConfig::default(),
     };
     check_capture_permissions()?;
-    if secure_input_active() {
-        eprintln!("warning: Secure Event Input is on (a password field or terminal setting); keys won't be captured");
-    }
+    let meta = store.find_by_dev_id(p.dev_id)?;
+    let rx = ReceiverInfo {
+        dev_id: p.dev_id,
+        psk: p.psk,
+        name: p.name.clone(),
+        layout: meta.as_ref().map(layout_for).unwrap_or_default(),
+    };
+    let backend = default_backend();
+    let backend_name = backend.name();
+    let deps = Deps {
+        backend: Some(backend),
+        permissions: Arc::new(DesktopPermissions),
+        radio: Arc::new(BleRadio),
+        receivers: Arc::new(FixedReceivers(vec![rx])),
+        macros: Arc::new(ConfigMacros { config_dir: None }),
+    };
+    let cfg = ControllerConfig {
+        router: RouterConfig { hotkey: hotkey.clone(), ..Default::default() },
+        initial: Some(p.dev_id),
+        ..Default::default()
+    };
+    let mut ctl = Controller::spawn(cfg, deps).context("starting the controller")?;
+    let mut notices = ctl.take_notices().expect("notices");
+    let mut state = ctl.subscribe();
 
-    let rt = runtime()?;
-    let (router, outputs) = Router::new(RouterConfig { hotkey: hotkey.clone(), ..Default::default() });
-    // Until the link is up, a grab auto-releases after the link-down timeout.
-    router.set_link_up(false);
-    let mouse: Arc<dyn MouseSource> = Arc::new(router.mouse());
-
-    let connector = rt.block_on(BleConnector::new(p.dev_id, p.psk)).map_err(ble_hint)?;
-    let link: LinkHandle;
-    let mut events;
-    {
-        let _g = rt.enter();
-        (link, events) = Link::spawn(connector, LinkConfig::new(p.dev_id, p.psk), Some(mouse));
-    }
-
-    let quit = Arc::new(AtomicBool::new(false));
-    {
-        let q = quit.clone();
-        rt.spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                q.store(true, Ordering::Release);
-            }
-        });
-    }
-    {
-        let r = router.clone();
-        let q = quit.clone();
-        let name = p.name.clone();
-        rt.spawn(async move {
-            let mut last_leds = None;
-            while let Some(e) = events.recv().await {
-                match e {
-                    LinkEvent::Connecting { attempt: 1 } => println!("[link] connecting to {name:?}..."),
-                    LinkEvent::Connecting { attempt } => log::info!("[link] connect attempt {attempt}"),
-                    LinkEvent::Active => {
-                        r.set_link_up(true);
-                        println!("[link] connected to {name:?}");
-                    }
-                    LinkEvent::Disconnected(why) => {
-                        r.set_link_up(false);
-                        println!("[link] disconnected: {why}");
-                    }
-                    LinkEvent::Leds(v) => {
-                        if last_leds != Some(v) {
-                            println!("[target] {}", leds(v));
-                            last_leds = Some(v);
-                        }
-                    }
-                    LinkEvent::Status(s) => log::info!("[target] {s:?}"),
-                    LinkEvent::SyncAck(_) => {}
-                    LinkEvent::Error(e) => println!("[link] error: {e}"),
-                    LinkEvent::Stopped => {
-                        r.set_link_up(false);
-                        q.store(true, Ordering::Release);
-                        break;
-                    }
-                }
-            }
-        });
-    }
-
-    let mut backend = default_backend();
-    backend
-        .start(router.clone() as Arc<dyn EventSink>)
-        .map_err(|e| anyhow!("capture backend {} failed to start: {e}", backend.name()))?;
-
-    println!("HIDCast control mode: target {:?} ({}), capture {}", p.name, dev_id_hex(p.dev_id), backend.name());
+    println!("HIDCast control mode: target {:?} ({}), capture {backend_name}", p.name, dev_id_hex(p.dev_id));
     println!("  {hotkey}            grab: keyboard and mouse go to the target");
     println!("  while grabbed, {hotkey} enters the command layer, then:");
     println!("    {hotkey} / Esc / wait 1.5 s   release");
     println!("    Del or Backspace         send Ctrl+Alt+Del");
     println!("    L                        send Win+L");
     println!("    1-9                      macro 1-9");
+    println!("  {}", hidcast_capture::Router::emergency_help());
     println!("  Ctrl+C (while released)    quit");
 
-    let handle = |o: Output, backend: &mut Box<dyn hidcast_capture::CaptureBackend>| match o {
-        Output::Engaged => {
-            if let Err(e) = backend.set_grab(true) {
-                eprintln!("grab failed: {e}");
-                router.force_release();
-            }
-            println!("== GRABBED: input goes to {:?} ==", p.name);
-            if !link.is_active() {
-                println!("   (link is down: input is dropped; releasing in 2 s unless it reconnects)");
-            }
-        }
-        Output::Released(why) => {
-            let _ = backend.set_grab(false);
-            let why = match why {
-                ReleaseReason::Hotkey | ReleaseReason::Escape => "hotkey".to_string(),
-                ReleaseReason::CommandTimeout => "command layer timed out".to_string(),
-                ReleaseReason::LinkDown => "link down".to_string(),
-                other => format!("{other:?}"),
-            };
-            println!("== RELEASED ({why}): input stays on this computer ==");
-        }
-        Output::Keyboard(r) => link.set_keyboard(r),
-        Output::MouseDirty => link.mouse_dirty(),
-        Output::Consumer(u) => link.set_consumer(u),
-        Output::System(u) => link.set_system(u),
-        Output::ReleaseAll => link.release_all(),
-        Output::Command(Command::SendChord(keys)) => {
-            let l = link.clone();
-            rt.spawn(async move {
-                match l.send_chord(&keys).await {
-                    Ok(()) => println!("[cmd] sent {keys:?}"),
-                    Err(e) => println!("[cmd] chord failed: {e}"),
+    let fatal = ctl.runtime().block_on(async {
+        let mut last_phase: Option<std::mem::Discriminant<Phase>> = None;
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => return None,
+                Some(n) = notices.recv() => {
+                    if n.warn { eprintln!("{}", n.text) } else { println!("{}", n.text) }
                 }
-            });
-        }
-        Output::Command(Command::RunMacro(n)) => println!("[cmd] macro {n}: macros not configured yet"),
-        Output::Command(Command::Cancel) => log::debug!("command layer: cancel"),
-        Output::CommandLayer(on) => {
-            if on {
-                println!("[cmd] command layer: Esc/hotkey release, Del = Ctrl+Alt+Del, L = Win+L, 1-9 macros");
+                r = state.changed() => {
+                    if r.is_err() {
+                        return None;
+                    }
+                    let s = state.borrow_and_update().clone();
+                    let d = std::mem::discriminant(&s.phase);
+                    if last_phase != Some(d) {
+                        last_phase = Some(d);
+                        if let Some(line) = status_line(&s) {
+                            println!("{line}");
+                        }
+                    }
+                    if s.link_stopped || s.stopped {
+                        return s.link_detail.clone();
+                    }
+                }
             }
         }
-    };
-
-    let tick = Duration::from_millis(50);
-    let mut last_tick = Instant::now();
-    while !quit.load(Ordering::Acquire) {
-        match outputs.recv_timeout(tick) {
-            Ok(o) => handle(o, &mut backend),
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-        }
-        if last_tick.elapsed() >= tick {
-            router.tick(Instant::now());
-            last_tick = Instant::now();
-        }
-    }
+    });
 
     println!("Shutting down: releasing everything on the target...");
-    router.force_release();
-    while let Ok(o) = outputs.try_recv() {
-        handle(o, &mut backend);
-    }
-    let _ = backend.set_grab(false);
-    backend.stop();
-    link.release_all();
-    rt.block_on(link.shutdown());
-    rt.shutdown_timeout(Duration::from_secs(1));
+    ctl.shutdown();
     println!("Bye.");
-    Ok(())
+    match fatal {
+        Some(why) => bail!("link stopped: {why}"),
+        None => Ok(()),
+    }
+}
+
+/// One `[status]` line per phase for the CLI (grab/release have their own
+/// `==` lines from the controller).
+fn status_line(s: &UiState) -> Option<String> {
+    let b = banner::banner(s);
+    match &s.phase {
+        Phase::Captured | Phase::CommandLayer => None,
+        Phase::AutoReleased { .. } => Some(format!("[status] {}: {}", b.headline, b.body)),
+        _ => Some(format!("[status] {}", b.headline)),
+    }
+}
+
+// ---------------------------------------------------- desktop controller deps ---
+
+/// BLE via btleplug.
+pub struct BleRadio;
+
+#[async_trait::async_trait]
+impl Radio for BleRadio {
+    async fn connector(&self, rx: &ReceiverInfo) -> Result<Box<dyn Connector>, String> {
+        let c = BleConnector::new(rx.dev_id, rx.psk).await.map_err(|e| format!("{:#}", ble_hint(e)))?;
+        Ok(Box::new(c))
+    }
+
+    async fn scan(&self, known: &[(u64, Psk)], dur: Duration) -> Result<Vec<ScanHit>, String> {
+        let found = ble::scan(known, dur).await.map_err(|e| format!("{:#}", ble_hint(e)))?;
+        Ok(found
+            .into_iter()
+            .map(|f| {
+                let name = f.local_name.clone().unwrap_or_else(|| "(no name)".into());
+                match f.kind {
+                    FoundKind::Known { dev_id } => ScanHit { dev_id: Some(dev_id), rssi: f.rssi, label: name },
+                    FoundKind::Unprovisioned => ScanHit { dev_id: None, rssi: f.rssi, label: format!("{name} (unprovisioned)") },
+                    FoundKind::Unknown { .. } => ScanHit { dev_id: None, rssi: f.rssi, label: format!("{name} (not in your key store)") },
+                }
+            })
+            .collect())
+    }
+}
+
+/// This OS's capture permission checks.
+pub struct DesktopPermissions;
+
+impl Permissions for DesktopPermissions {
+    fn check(&self) -> Vec<PermissionProblem> {
+        #[cfg(target_os = "macos")]
+        {
+            let p = hidcast_capture::mac_permissions();
+            let mut v = Vec::new();
+            if !p.input_monitoring {
+                v.push(PermissionProblem::InputMonitoring);
+            }
+            if !p.accessibility {
+                v.push(PermissionProblem::Accessibility);
+            }
+            v
+        }
+        #[cfg(not(target_os = "macos"))]
+        match check_permissions() {
+            Ok(()) => vec![],
+            Err(e) => vec![PermissionProblem::Other(format!(
+                "{e}{}",
+                if cfg!(target_os = "linux") {
+                    ". Add yourself to the `input` group (`sudo usermod -aG input $USER`, then log in again) \
+                     or install the HIDCast udev rule. Note this grants keylogger-level access."
+                } else {
+                    ""
+                }
+            ))],
+        }
+    }
+
+    fn request(&self) -> Vec<PermissionProblem> {
+        #[cfg(target_os = "macos")]
+        hidcast_capture::mac_request_permissions();
+        self.check()
+    }
+
+    fn secure_input_active(&self) -> bool {
+        secure_input_active()
+    }
+}
+
+/// A fixed receiver list.
+pub struct FixedReceivers(pub Vec<ReceiverInfo>);
+
+impl ReceiverSource for FixedReceivers {
+    fn list(&self) -> Result<Vec<ReceiverInfo>, String> {
+        Ok(self.0.clone())
+    }
+}
+
+/// The key store, re-read on every `list()` (so `Rescan` sees new receivers).
+pub struct StoreReceivers {
+    pub config_dir: Option<std::path::PathBuf>,
+    pub keystore_file: Option<std::path::PathBuf>,
+}
+
+impl ReceiverSource for StoreReceivers {
+    fn list(&self) -> Result<Vec<ReceiverInfo>, String> {
+        let load = || -> Result<Vec<ReceiverInfo>> {
+            let store = KeyStore::open(self.config_dir.clone(), self.keystore_file.clone())?;
+            load_receivers(&store)
+        };
+        load().map_err(|e| format!("{e:#}"))
+    }
+}
+
+/// Every receiver in the store that has a key.
+pub fn load_receivers(store: &KeyStore) -> Result<Vec<ReceiverInfo>> {
+    let mut v = Vec::new();
+    for m in store.list()? {
+        let dev_id = m.dev_id()?;
+        match store.psk(dev_id)? {
+            Some(psk) => v.push(ReceiverInfo { dev_id, psk, name: m.name.clone(), layout: layout_for(&m) }),
+            None => log::warn!("no key for {:?} ({}); skipping it", m.name, m.dev_id),
+        }
+    }
+    Ok(v)
+}
+
+/// The receiver's target keyboard layout.
+pub fn layout_for(meta: &crate::store::ReceiverMeta) -> Layout {
+    crate::store::effective_layout(meta)
+}
+
+/// Macros from `<config dir>/macros.toml` (built-in examples when missing),
+/// re-read whenever a receiver is selected.
+pub struct ConfigMacros {
+    pub config_dir: Option<std::path::PathBuf>,
+}
+
+impl MacroProvider for ConfigMacros {
+    fn for_target(&self, rx: &ReceiverInfo) -> Result<Vec<MacroEntry>, String> {
+        let set = match &self.config_dir {
+            Some(d) => {
+                let p = d.join("macros.toml");
+                if p.exists() { MacroSet::load(&p) } else { Ok(MacroSet::builtin()) }
+            }
+            None => MacroSet::load_default(),
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(controller::macros::for_target(&set, &rx.name))
+    }
 }
 
 #[cfg(test)]
