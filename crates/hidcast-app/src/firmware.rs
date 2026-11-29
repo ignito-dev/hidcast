@@ -8,12 +8,28 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use hidcast_flash::FlashImage;
 use hidcast_proto::board::BoardProfile;
+use hidcast_proto::usb::Flavor;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_firmware.rs"));
 
 /// Firmware embedded at build time for `board`, if any.
 pub fn embedded(board: &str) -> Option<&'static [u8]> {
     EMBEDDED.iter().find(|(b, _)| *b == board).map(|(_, d)| *d)
+}
+
+/// Build flavor of an image: the marker the firmware embeds, else the
+/// `hidcast-<board>.flavor` file that `firmware/build.sh` writes next to the
+/// `.bin` (or the embedded copy of it). `None` = can't tell.
+pub fn flavor(img: &FlashImage, source: &Source, board: &str) -> Option<Flavor> {
+    if let Some(f) = img.flavor() {
+        return Some(f);
+    }
+    match source {
+        Source::File(p) => std::fs::read_to_string(p.with_extension("flavor")).ok().and_then(|s| Flavor::parse(&s)),
+        Source::Embedded => {
+            EMBEDDED_FLAVOR.iter().find(|(b, _)| *b == board).and_then(|(_, f)| Flavor::parse(f))
+        }
+    }
 }
 
 /// `firmware/dist/hidcast-<board>.bin`, relative to the current directory

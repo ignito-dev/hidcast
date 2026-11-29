@@ -8,8 +8,9 @@
 #                                        # bootloader-anytime, panic -> reset
 #
 # Output: dist/hidcast-<board>.bin (raw image, starts at the board's app base
-# address printed below) and the ELF path. The host flasher wraps the .bin
-# into UF2 / DFU packages and appends the key page.
+# address printed below), the ELF, and dist/hidcast-<board>.flavor ("dev" or
+# "release", read by `hidcast flash` to warn about dev images). The host
+# flasher wraps the .bin into UF2 / DFU packages and appends the key page.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -19,10 +20,12 @@ extra=("$@")
 
 flavor="${FLAVOR:-dev}"
 case "${flavor}" in
-  # Dev: TEST_TYPE request, panic reboots into the UF2 bootloader, and the host
-  # may request the bootloader at any time (no 30 s window).
+  # Dev: TEST_TYPE request, panic reboots into the UF2 bootloader, and the USB
+  # ENTER_BOOTLOADER request works (so the target PC could reach the key page:
+  # never deploy a dev build).
   dev) features="board-${board},test-mode,panic-bootloader,bootloader-anytime" ;;
-  # Release: none of the above. ENTER_BOOTLOADER only within 30 s of plug-in.
+  # Release: none of the above. The bootloader is reachable only over an
+  # authenticated BLE session (`hidcast flash --update` does that) or RST x2.
   release) features="board-${board}" ;;
   *) echo "FLAVOR must be dev or release" >&2; exit 2 ;;
 esac
@@ -48,6 +51,7 @@ mkdir -p "${outdir}"
 bin="${outdir}/hidcast-${board}.bin"
 "${objcopy}" -O binary "${elf}" "${bin}"
 cp "${elf}" "${outdir}/hidcast-${board}.elf"
+printf '%s\n' "${flavor}" > "${outdir}/hidcast-${board}.flavor"
 
 base="$("${objcopy%objcopy}readobj" --sections "${elf}" 2>/dev/null \
   | awk '/Name: .vector_table/{f=1} f&&/Address:/{print $2; exit}')" || true

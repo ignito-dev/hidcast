@@ -6,6 +6,7 @@ use std::path::Path;
 
 use hidcast_proto::board::BoardProfile;
 use hidcast_proto::keypage::KeyPage;
+use hidcast_proto::usb::Flavor;
 use object::elf::PT_LOAD;
 use object::read::elf::{ElfFile32, ProgramHeader};
 use object::{Endianness, FileKind};
@@ -164,6 +165,13 @@ impl FlashImage {
             out.push(0xFF);
         }
         Some(out)
+    }
+
+    /// Build flavor from the marker the firmware embeds
+    /// ([`hidcast_proto::usb::FLAVOR_MARKER`]); `None` for images built
+    /// before the marker existed (or that aren't HIDCast firmware).
+    pub fn flavor(&self) -> Option<Flavor> {
+        self.segments.values().find_map(|d| Flavor::from_image_bytes(d))
     }
 
     /// Read one byte, if present.

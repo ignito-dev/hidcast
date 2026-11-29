@@ -1,6 +1,9 @@
 //! Pure report logic: per-interface pending queues (coalescing), wire
-//! encodings for boot vs report protocol, and the test-mode character map.
-//! No hardware access here, so it can be unit-tested on the host later.
+//! encodings for boot vs report protocol, the release epoch, and the
+//! test-mode character map. No hardware access here: host unit tests live in
+//! `crates/hidcast-proto/tests/firmware_report.rs` (which includes this file).
+
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use heapless::Deque;
 use hidcast_proto::hid::{KeyboardReport, MouseReport};
@@ -16,6 +19,37 @@ pub enum Protocol {
 impl Protocol {
     pub const fn from_u8(v: u8) -> Self {
         if v == 0 { Protocol::Boot } else { Protocol::Report }
+    }
+}
+
+// ------------------------------------------------------------ release epoch
+
+/// Orders "release everything" with the command stream.
+///
+/// Every command is tagged with the epoch current when its source accepted
+/// it (e.g. when a BLE frame was authenticated). Every release-all bumps the
+/// epoch *synchronously*, before clearing the queues, and the dispatcher only
+/// applies commands whose tag is still current. So once a release has
+/// happened (link lost, watchdog, USB reset), nothing accepted before it can
+/// reach USB, however the tasks involved get scheduled.
+pub struct Epoch(AtomicU32);
+
+impl Epoch {
+    pub const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    pub fn current(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Invalidate every tag handed out so far.
+    pub fn bump(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn is_current(&self, tag: u32) -> bool {
+        tag == self.current()
     }
 }
 

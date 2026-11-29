@@ -18,8 +18,10 @@ board-nicenano = []
 board-pca10059 = []
 test-mode = []
 panic-bootloader = []
-# DEV ONLY: accept ENTER_BOOTLOADER at any time, not just in the 30 s window
-# after plug-in. Remove from release builds.
+# DEV ONLY: accept the USB vendor ENTER_BOOTLOADER request (any time the
+# device is configured). Without it (release builds) the bootloader is only
+# reachable over an authenticated BLE session (HostMsg::EnterBootloader) or by
+# double-tapping RST: whoever is on USB could otherwise read the key page.
 bootloader-anytime = []
 usb-log = ["dep:embassy-usb-logger", "dep:log"]
 # Use the 32.768 kHz crystal as the low-frequency clock instead of the
@@ -50,6 +52,7 @@ nrf-mpsl = { version = "0.4.0", default-features = false, features = ["nrf52840"
 trouble-host = { version = "0.8.0", default-features = false, features = ["peripheral", "gatt", "derive", "default-packet-pool", "default-packet-pool-mtu-251"] }
 bt-hci = { version = "0.10", default-features = false }
 rand_core = { version = "0.9", default-features = false }
+critical-section = "1.2.0"
 
 [profile.release]
 opt-level = "s"

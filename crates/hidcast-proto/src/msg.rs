@@ -55,6 +55,13 @@ pub enum HostMsg {
     Sync(u32),
     /// Blink the LED so the user can find this receiver.
     Identify,
+    /// Reboot into the board's bootloader (UF2 drive / Nordic DFU) for a
+    /// firmware update. Only honoured inside an authenticated session, so
+    /// the target PC can't trigger it. The device answers
+    /// [`DeviceMsg::EnteringBootloader`], releases everything and resets.
+    /// The bootloader then mounts on whatever the dongle is plugged into, so
+    /// hosts only send this when the dongle is on their own USB port.
+    EnterBootloader,
 }
 
 /// Sealed, device → host.
@@ -65,6 +72,9 @@ pub enum DeviceMsg {
     Leds(u8),
     SyncAck(u32),
     Status(DeviceStatus),
+    /// Reply to [`HostMsg::EnterBootloader`]: the device resets into its
+    /// bootloader right after sending this.
+    EnteringBootloader,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,5 +119,15 @@ mod tests {
         let m = HostMsg::Sync(77);
         let s = postcard::to_slice(&m, &mut buf).unwrap();
         assert_eq!(postcard::from_bytes::<HostMsg>(s).unwrap(), m);
+    }
+
+    /// New variants are appended, so the encodings of existing ones (and
+    /// therefore older peers) are unchanged.
+    #[test]
+    fn appended_variants_keep_old_encodings() {
+        let mut buf = [0u8; 8];
+        assert_eq!(postcard::to_slice(&HostMsg::Identify, &mut buf).unwrap(), &[8]);
+        assert_eq!(postcard::to_slice(&HostMsg::EnterBootloader, &mut buf).unwrap(), &[9]);
+        assert_eq!(postcard::to_slice(&DeviceMsg::EnteringBootloader, &mut buf).unwrap(), &[4]);
     }
 }

@@ -15,14 +15,15 @@ pub mod descriptors;
 pub mod hid;
 pub mod vendor;
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_executor::Spawner;
 use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::HardwareVbusDetect;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, Instant, Timer};
+#[cfg(feature = "bootloader-anytime")]
+use embassy_time::{Duration, Timer};
 use embassy_usb::class::hid::{self as usb_hid, HidBootProtocol, HidSubclass, HidWriter};
 use embassy_usb::msos::{self, windows_version};
 use embassy_usb::{Builder, Handler, UsbDevice};
@@ -44,33 +45,17 @@ const EP_SIZE: u16 = 8;
 
 static CONFIGURED: AtomicBool = AtomicBool::new(false);
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
-/// Set once, by the first SET_CONFIGURATION after power-up.
-static EVER_CONFIGURED: AtomicBool = AtomicBool::new(false);
-/// `Instant::now().as_millis()` at the first configuration after power-up.
-/// Deliberately not refreshed on re-enumeration, so a target PC can't reopen
-/// the bootloader window by resetting the port.
-static CONFIGURED_AT_MS: AtomicU32 = AtomicU32::new(0);
 
+/// Dev builds: the vendor ENTER_BOOTLOADER request (see vendor.rs).
+#[cfg(feature = "bootloader-anytime")]
 pub(crate) static BOOTLOADER_REQUEST: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Signalled whenever [`status`] may have changed (configured, suspended,
 /// keyboard protocol). The BLE session forwards it as `DeviceMsg::Status`.
 pub static STATUS_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-fn now_ms() -> u32 {
-    Instant::now().as_millis() as u32
-}
-
-/// ENTER_BOOTLOADER is only honoured within ENTER_BOOTLOADER_WINDOW_MS of
-/// the first enumeration after power-up (i.e. after plugging in), so
-/// software on the target PC can't keep throwing the receiver into its
-/// bootloader.
-pub fn bootloader_window_open() -> bool {
-    if cfg!(feature = "bootloader-anytime") {
-        return CONFIGURED.load(Ordering::Relaxed);
-    }
+#[cfg_attr(not(feature = "bootloader-anytime"), allow(dead_code))]
+pub fn configured() -> bool {
     CONFIGURED.load(Ordering::Relaxed)
-        && EVER_CONFIGURED.load(Ordering::Relaxed)
-        && now_ms().wrapping_sub(CONFIGURED_AT_MS.load(Ordering::Relaxed)) <= ids::ENTER_BOOTLOADER_WINDOW_MS
 }
 
 /// USB state for `DeviceMsg::Status`.
@@ -102,9 +87,6 @@ impl Handler for DeviceHandler {
     }
 
     fn configured(&mut self, configured: bool) {
-        if configured && !EVER_CONFIGURED.swap(true, Ordering::Relaxed) {
-            CONFIGURED_AT_MS.store(now_ms(), Ordering::Relaxed);
-        }
         CONFIGURED.store(configured, Ordering::Relaxed);
         STATUS_CHANGED.signal(());
         crate::dlog!("usb configured={}", configured);
@@ -147,7 +129,8 @@ fn hid_config(
     }
 }
 
-/// Build the device and spawn the USB, HID-writer and bootloader tasks.
+/// Build the device and spawn the USB and HID-writer tasks (plus, in dev
+/// builds, the USB bootloader-request task).
 pub fn start(spawner: &Spawner, driver: UsbDriver) {
     let mut config = embassy_usb::Config::new(ids::VID, ids::PID);
     config.manufacturer = Some(ids::MANUFACTURER);
@@ -249,6 +232,7 @@ pub fn start(spawner: &Spawner, driver: UsbDriver) {
     spawner.spawn(hid::kb_writer(kb).unwrap());
     spawner.spawn(hid::mouse_writer(mouse).unwrap());
     spawner.spawn(hid::ctl_writer(ctl).unwrap());
+    #[cfg(feature = "bootloader-anytime")]
     spawner.spawn(bootloader_task().unwrap());
     #[cfg(feature = "usb-log")]
     spawner.spawn(log_task(logger_class).unwrap());
@@ -259,6 +243,7 @@ async fn usb_task(mut usb: UsbDevice<'static, UsbDriver>) -> ! {
     usb.run().await
 }
 
+#[cfg(feature = "bootloader-anytime")]
 #[embassy_executor::task]
 async fn bootloader_task() -> ! {
     BOOTLOADER_REQUEST.wait().await;

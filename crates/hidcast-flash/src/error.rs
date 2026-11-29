@@ -50,6 +50,11 @@ pub enum Error {
     #[error("device has no vendor (class 0xFF) management interface")]
     NoVendorInterface,
 
+    /// The receiver stalled the request: release firmware refuses
+    /// `ENTER_BOOTLOADER` over USB (use the authenticated BLE path).
+    #[error("the receiver refused {0} (release firmware only accepts it over an authenticated Bluetooth session)")]
+    Refused(&'static str),
+
     #[error("could not decode DeviceInfo from device: {0}")]
     BadDeviceInfo(String),
 

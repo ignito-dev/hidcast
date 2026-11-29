@@ -90,12 +90,15 @@ impl Receiver {
         decode_device_info(&data)
     }
 
-    /// Ask the firmware to reboot into its bootloader. The device usually
-    /// drops off the bus before acknowledging, so disconnect-type errors are
-    /// treated as success.
+    /// Ask the firmware to reboot into its bootloader. Only dev firmware
+    /// accepts this over USB; release firmware stalls it, which is returned
+    /// as [`Error::Refused`] (then use `LinkHandle::enter_bootloader` over
+    /// BLE). The device usually drops off the bus before acknowledging, so
+    /// disconnect-type errors are treated as success.
     pub fn enter_bootloader(&self) -> Result<()> {
         match self.out("ENTER_BOOTLOADER", request::ENTER_BOOTLOADER, 0) {
             Ok(()) => Ok(()),
+            Err(TransferError::Stall) => Err(Error::Refused("ENTER_BOOTLOADER")),
             Err(TransferError::Disconnected | TransferError::Fault | TransferError::Cancelled | TransferError::Unknown(_)) => {
                 Ok(())
             }
@@ -115,8 +118,9 @@ impl Receiver {
     }
 }
 
+/// Decode a `GET_INFO` reply (older firmware without `flavor` included).
 pub fn decode_device_info(data: &[u8]) -> Result<DeviceInfo> {
-    postcard::from_bytes::<DeviceInfo>(data).map_err(|e| Error::BadDeviceInfo(format!("{e} ({} bytes)", data.len())))
+    DeviceInfo::decode(data).map_err(|e| Error::BadDeviceInfo(format!("{e} ({} bytes)", data.len())))
 }
 
 #[cfg(test)]
@@ -131,6 +135,7 @@ mod tests {
             board: heapless::String::try_from("nicenano").unwrap(),
             dev_id: Some(0xABCD),
             last_reset: Default::default(),
+            flavor: Some(usb::Flavor::Release),
         };
         let mut buf = [0u8; DEVICE_INFO_MAX_LEN];
         let enc = postcard::to_slice(&info, &mut buf).unwrap();

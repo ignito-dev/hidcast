@@ -8,7 +8,7 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer};
 use hidcast_proto::hid::{KeyboardReport, MouseReport};
 
-use crate::cmd::{HID_CMDS, HidCommand};
+use crate::cmd::{self, HidCommand};
 use crate::report::ascii_to_key;
 
 const TEXT: &str = "HIDCast OK\n";
@@ -23,7 +23,7 @@ pub fn request(mode: u16) {
 }
 
 async fn send(c: HidCommand) {
-    HID_CMDS.send(c).await;
+    cmd::submit(cmd::epoch(), c).await;
 }
 
 async fn type_str(s: &str) {
