@@ -37,9 +37,9 @@ toml = "1.2.3"
 log = "0.4"
 env_logger = "0.11"
 # GUI: GPUI (Zed) through Longbridge's GPUI Kit (gpui-component + the
-# matching gpui-pre snapshot + Lucide icons). Pinned exactly: the stack is
-# pre-1.0 and moves weekly.
-gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets", "x11"] }
+# matching gpui-pre snapshot; our own few Lucide icons, see gui/assets.rs).
+# Pinned exactly: the stack is pre-1.0 and moves weekly.
+gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "x11"] }
 raw-window-handle = "0.6"
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
 tokio-util = "0.7.20"
