@@ -9,6 +9,7 @@ use cortex_m_rt::{ExceptionFrame, exception};
 use crate::board;
 
 fn die() -> ! {
+    crate::board::mark_panic();
     #[cfg(feature = "panic-bootloader")]
     {
         board::reset_to_bootloader()

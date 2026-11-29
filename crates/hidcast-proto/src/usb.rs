@@ -41,6 +41,47 @@ pub struct DeviceInfo {
     pub board: heapless::String<24>,
     /// `None` when the key page is blank.
     pub dev_id: Option<u64>,
+    /// Why the receiver last (re)started.
+    pub last_reset: ResetInfo,
+}
+
+/// Cause of the last reset, captured by the firmware at boot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetInfo {
+    /// Raw nRF52840 POWER.RESETREAS (0 = power-on reset). The bootloader runs
+    /// first and may already have cleared it, so 0 can also mean "unknown".
+    pub resetreas: u32,
+    /// The previous run ended in a panic or HardFault (marker kept in
+    /// GPREGRET2 across the soft reset).
+    pub panic: bool,
+}
+
+impl ResetInfo {
+    pub const RESETPIN: u32 = 1 << 0;
+    pub const DOG: u32 = 1 << 1;
+    pub const SREQ: u32 = 1 << 2;
+    pub const LOCKUP: u32 = 1 << 3;
+    pub const OFF: u32 = 1 << 16;
+    pub const VBUS: u32 = 1 << 20;
+
+    /// Short human-readable summary.
+    pub fn describe(&self) -> &'static str {
+        if self.panic {
+            "crash (panic/HardFault) — please report"
+        } else if self.resetreas & Self::DOG != 0 {
+            "watchdog (firmware hung) — please report"
+        } else if self.resetreas & Self::LOCKUP != 0 {
+            "CPU lockup — please report"
+        } else if self.resetreas & Self::SREQ != 0 {
+            "software reset (update / bootloader exit)"
+        } else if self.resetreas & Self::RESETPIN != 0 {
+            "reset pin"
+        } else if self.resetreas & (Self::OFF | Self::VBUS) != 0 {
+            "wake from off / USB power"
+        } else {
+            "power-on (plugged in)"
+        }
+    }
 }
 
 pub const DEVICE_INFO_MAX_LEN: usize = 64;

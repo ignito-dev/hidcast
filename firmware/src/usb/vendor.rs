@@ -52,7 +52,13 @@ pub const FW_VERSION: (u8, u8, u8) = (
 pub fn device_info() -> DeviceInfo {
     let mut board = heapless::String::new();
     let _ = board.push_str(PROFILE.name);
-    DeviceInfo { proto: hidcast_proto::PROTO_VERSION, fw_version: FW_VERSION, board, dev_id: keypage::dev_id() }
+    DeviceInfo {
+        proto: hidcast_proto::PROTO_VERSION,
+        fw_version: FW_VERSION,
+        board,
+        dev_id: keypage::dev_id(),
+        last_reset: crate::board::reset_info(),
+    }
 }
 
 impl Handler for VendorHandler {

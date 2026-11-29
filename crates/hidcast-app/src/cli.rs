@@ -553,6 +553,12 @@ fn info(s: &SelectArgs, store: &KeyStore) -> Result<()> {
     println!("proto:    {}", i.proto);
     println!("firmware: {}.{}.{}", i.fw_version.0, i.fw_version.1, i.fw_version.2);
     println!("board:    {}", i.board);
+    println!(
+        "reset:    {} (RESETREAS 0x{:08x}{})",
+        i.last_reset.describe(),
+        i.last_reset.resetreas,
+        if i.last_reset.panic { ", panic marker" } else { "" }
+    );
     match i.dev_id {
         Some(id) => {
             let name = store.find_by_dev_id(id).ok().flatten().map(|m| m.name);
