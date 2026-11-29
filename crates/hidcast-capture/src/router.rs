@@ -54,6 +54,9 @@ pub enum ReleaseReason {
     /// The hotkey was pressed again while waiting for keys to be released
     /// before grabbing (Linux).
     PendingCancelled,
+    /// Both Shift keys held for [`RouterConfig::emergency_hold`]
+    /// (independent of the hotkey; see [`Router::emergency_help`]).
+    Emergency,
 }
 
 /// Everything the link layer / app needs to act on.
@@ -108,6 +111,10 @@ pub struct RouterConfig {
     /// Double-tap hotkey: each press must be shorter than this (so holding
     /// AltGr to type never triggers). Default 250 ms.
     pub tap_max_hold: Duration,
+    /// Emergency release: while grabbed (or in the command layer), holding
+    /// both Shift keys this long releases the grab, whatever the hotkey.
+    /// Default 3 s.
+    pub emergency_hold: Duration,
 }
 
 impl Default for RouterConfig {
@@ -119,6 +126,7 @@ impl Default for RouterConfig {
             defer_grab_until_idle: cfg!(target_os = "linux"),
             max_grab: None,
             tap_max_hold: Duration::from_millis(250),
+            emergency_hold: Duration::from_secs(3),
         }
     }
 }
@@ -178,6 +186,8 @@ struct Inner {
     /// (up, since) once the app reports link state.
     link: Option<(bool, Instant)>,
     tap: Tap,
+    /// When both Shift keys became held while grabbed.
+    emergency_since: Option<Instant>,
 }
 
 /// Double-tap detector state.
@@ -229,6 +239,7 @@ impl Router {
                 scroll_rem: (0, 0),
                 link: None,
                 tap: Tap::Idle,
+                emergency_since: None,
             }),
             tx,
             mouse: Arc::new(MouseShared { acc: Mutex::new(MouseAccumulator::new()), notified: AtomicBool::new(false) }),
@@ -247,6 +258,11 @@ impl Router {
 
     pub fn is_grabbed(&self) -> bool {
         self.grabbed.load(Ordering::Acquire)
+    }
+
+    /// One line for the UI, shown in every state.
+    pub fn emergency_help() -> &'static str {
+        "Emergency release: hold both Shift keys for 3 seconds."
     }
 
     pub fn set_hotkey(&self, hotkey: HotkeyConfig) {
@@ -399,6 +415,12 @@ impl Cx<'_> {
         if !self.grabbed() {
             return;
         }
+        if let Some(t) = self.inner.emergency_since
+            && now.saturating_duration_since(t) >= self.inner.cfg.emergency_hold
+        {
+            self.release(ReleaseReason::Emergency);
+            return;
+        }
         let since = self.inner.grabbed_since.unwrap_or(now);
         if let Some(max) = self.inner.cfg.max_grab
             && now.saturating_duration_since(since) >= max {
@@ -475,6 +497,23 @@ impl Cx<'_> {
     }
 
     fn key(&mut self, code: OsKey, down: bool, repeat: bool, now: Instant) -> Verdict {
+        let v = self.key_inner(code, down, repeat, now);
+        self.update_emergency(now);
+        v
+    }
+
+    /// Start or stop the both-Shifts emergency timer (fires in `check_timeouts`).
+    fn update_emergency(&mut self, now: Instant) {
+        use hidcast_proto::hid::modifier::{LEFT_SHIFT, RIGHT_SHIFT};
+        const BOTH: u8 = LEFT_SHIFT | RIGHT_SHIFT;
+        if self.grabbed() && self.phys_mods() & BOTH == BOTH {
+            self.inner.emergency_since.get_or_insert(now);
+        } else {
+            self.inner.emergency_since = None;
+        }
+    }
+
+    fn key_inner(&mut self, code: OsKey, down: bool, repeat: bool, now: Instant) -> Verdict {
         let swallow_if_grabbed = if self.grabbed() { Verdict::Swallow } else { Verdict::Pass };
         // Windows' AltGr fake LCtrl: invisible to hotkeys and the target.
         if code.is_altgr_fake_ctrl() {
@@ -683,6 +722,8 @@ impl Cx<'_> {
         self.inner.grabbed_since = Some(now);
         self.router.grabbed.store(true, Ordering::Release);
         self.emit(Output::Engaged);
+        self.inner.emergency_since = None;
+        self.update_emergency(now);
     }
 
     fn maybe_finish_pending(&mut self, now: Instant) {
@@ -699,6 +740,7 @@ impl Cx<'_> {
         }
         self.inner.mode = Mode::Released;
         self.inner.grabbed_since = None;
+        self.inner.emergency_since = None;
         self.router.grabbed.store(false, Ordering::Release);
         self.inner.remote.clear();
         self.inner.consumer_held = 0;
@@ -1478,5 +1520,131 @@ mod tests {
         t.press(RALT, 50);
         assert_eq!(t.r.mode(), Mode::Grabbed);
         assert_eq!(t.out(), vec![Output::Engaged]);
+    }
+
+    // ------------------------------------------------- emergency release ---
+
+    const RSHIFT: u8 = usage::RIGHT_SHIFT;
+    const BOTH: u8 = modifier::LEFT_SHIFT | modifier::RIGHT_SHIFT;
+
+    impl T {
+        /// Double-tap Right Alt to grab; clears outputs.
+        fn engage_tap(&mut self) {
+            self.press(RALT, 50);
+            self.press(RALT, 50);
+            assert!(self.r.is_grabbed());
+            self.out();
+        }
+    }
+
+    #[test]
+    fn emergency_both_shifts_3s() {
+        let mut t = T::tap();
+        t.engage_tap();
+        assert_eq!(t.down(SHIFT), Swallow);
+        t.advance(100);
+        assert_eq!(t.down(RSHIFT), Swallow);
+        // Shift presses are forwarded normally.
+        assert_eq!(t.out(), vec![kb(modifier::LEFT_SHIFT, &[]), kb(BOTH, &[])]);
+        t.advance(2900);
+        assert!(t.r.is_grabbed(), "not yet at 2.9 s");
+        t.advance(99);
+        assert!(t.r.is_grabbed(), "not yet at 2.999 s");
+        assert!(t.out().is_empty());
+        t.advance(1);
+        assert!(!t.r.is_grabbed());
+        assert_eq!(t.out(), vec![Output::ReleaseAll, Output::Released(ReleaseReason::Emergency)]);
+        // The Shift key-ups were never seen locally as downs: swallowed.
+        assert_eq!(t.up(SHIFT), Swallow);
+        assert_eq!(t.up(RSHIFT), Swallow);
+        assert!(t.out().is_empty());
+        assert_eq!(t.down(A), Pass);
+    }
+
+    #[test]
+    fn emergency_not_with_one_shift() {
+        let mut t = T::tap();
+        t.engage_tap();
+        t.down(SHIFT);
+        t.advance(10_000);
+        assert!(t.r.is_grabbed());
+        t.up(SHIFT);
+        t.down(RSHIFT);
+        t.advance(10_000);
+        assert!(t.r.is_grabbed());
+    }
+
+    #[test]
+    fn emergency_cancelled_when_either_shift_released() {
+        for which in [SHIFT, RSHIFT] {
+            let mut t = T::tap();
+            t.engage_tap();
+            t.down(SHIFT);
+            t.down(RSHIFT);
+            t.advance(2000);
+            t.up(which);
+            t.advance(2000);
+            assert!(t.r.is_grabbed(), "released {which:#x} at 2 s");
+            // Pressing it again restarts the full 3 s.
+            t.down(which);
+            t.advance(2900);
+            assert!(t.r.is_grabbed());
+            t.advance(100);
+            assert!(!t.r.is_grabbed());
+        }
+    }
+
+    #[test]
+    fn emergency_fires_on_event_not_only_tick() {
+        let mut t = T::tap();
+        t.engage_tap();
+        t.down(SHIFT);
+        t.down(RSHIFT);
+        t.at(3000);
+        t.ev(RawEvent::MouseMove { dx: 1, dy: 0 });
+        assert_eq!(t.r.mode(), Mode::Released);
+    }
+
+    #[test]
+    fn emergency_works_in_command_layer() {
+        let mut t = T::with(RouterConfig {
+            defer_grab_until_idle: false,
+            command_timeout: Duration::from_secs(60),
+            ..Default::default()
+        });
+        tap_into_command(&mut t);
+        t.out();
+        assert_eq!(t.r.mode(), Mode::Command);
+        t.down(SHIFT);
+        t.down(RSHIFT);
+        assert_eq!(t.r.mode(), Mode::Command, "shifts are modifiers: still waiting");
+        t.advance(2900);
+        assert_eq!(t.r.mode(), Mode::Command);
+        t.advance(100);
+        assert_eq!(t.r.mode(), Mode::Released);
+        assert_eq!(t.out(), vec![Output::ReleaseAll, Output::Released(ReleaseReason::Emergency)]);
+    }
+
+    #[test]
+    fn emergency_needs_grab_and_is_configurable() {
+        let mut t = T::tap();
+        t.down(SHIFT);
+        t.down(RSHIFT);
+        t.advance(5000);
+        assert!(t.out().is_empty(), "nothing happens while released");
+        t.up(SHIFT);
+        t.up(RSHIFT);
+        let mut t = T::with(RouterConfig {
+            defer_grab_until_idle: false,
+            emergency_hold: Duration::from_millis(500),
+            ..Default::default()
+        });
+        t.engage_tap();
+        t.down(SHIFT);
+        t.down(RSHIFT);
+        t.advance(500);
+        assert!(!t.r.is_grabbed());
+        assert!(Router::emergency_help().contains("both Shift"));
+        assert_eq!(RouterConfig::default().emergency_hold, Duration::from_secs(3));
     }
 }

@@ -1,0 +1,21 @@
+[package]
+name = "hidcast-macros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HIDCast macros (TOML), soft keys and the macro runner"
+
+[dependencies]
+hidcast-proto = { path = "../hidcast-proto" }
+hidcast-capture = { path = "../hidcast-capture" }
+hidcast-link = { path = "../hidcast-link" }
+tokio = { version = "1.54.1", features = ["sync", "time", "macros"] }
+tokio-util = "0.7.20"
+serde = { version = "1", features = ["derive"] }
+toml = "1.2.3"
+thiserror = "2.0.12"
+directories = "6.0.0"
+log = "0.4.27"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["sync", "time", "rt", "rt-multi-thread", "macros", "test-util"] }

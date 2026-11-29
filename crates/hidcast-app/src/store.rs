@@ -3,14 +3,16 @@
 //! - **Secrets** (the 256-bit PSK) live in the OS keychain via `keyring`
 //!   (service `"hidcast"`, user = dev_id as 16 hex digits), or — for tests and
 //!   headless setups — in a plain JSON file (`--keystore-file`, insecure).
-//! - **Metadata** (dev_id, friendly name, board, creation time) lives in
-//!   `receivers.toml` under the platform config directory.
+//! - **Metadata** (dev_id, friendly name, board, creation time, target
+//!   keyboard layout) lives in `receivers.toml` under the platform config
+//!   directory.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
+use hidcast_link::Layout;
 use hidcast_proto::crypto::Psk;
 use serde::{Deserialize, Serialize};
 
@@ -147,6 +149,23 @@ pub struct ReceiverMeta {
     pub board: String,
     /// Unix seconds.
     pub created: u64,
+    /// Keyboard layout of the target PC (e.g. "en-GB"), used to type text.
+    /// `None` = en-US. Absent in files written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+}
+
+/// The layout to type with on `r`'s target: its `layout` setting, or en-US
+/// when unset (or unparseable, with a warning).
+pub fn effective_layout(r: &ReceiverMeta) -> Layout {
+    match r.layout.as_deref().map(str::parse::<Layout>) {
+        None => Layout::default(),
+        Some(Ok(l)) => l,
+        Some(Err(e)) => {
+            log::warn!("receiver {:?}: {e}; using {}", r.name, Layout::default());
+            Layout::default()
+        }
+    }
 }
 
 impl ReceiverMeta {
@@ -228,7 +247,7 @@ impl KeyStore {
         }
         self.secrets.set(dev_id, psk)?;
         let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let meta = ReceiverMeta { dev_id: hex, name: name.to_owned(), board: board.to_owned(), created };
+        let meta = ReceiverMeta { dev_id: hex, name: name.to_owned(), board: board.to_owned(), created, layout: None };
         m.receivers.push(meta.clone());
         if let Err(e) = self.save(&m) {
             let _ = self.secrets.delete(dev_id);
@@ -272,6 +291,18 @@ impl KeyStore {
         }
         let r = m.receivers.iter_mut().find(|r| r.dev_id == target.dev_id).ok_or_else(|| anyhow!("vanished"))?;
         r.name = new_name.to_owned();
+        let out = r.clone();
+        self.save(&m)?;
+        Ok(out)
+    }
+
+    /// Set the target keyboard layout used for typing (`"en-GB"`, `"uk"`, …;
+    /// stored by its canonical name).
+    pub fn set_layout(&self, sel: &str, layout: Layout) -> Result<ReceiverMeta> {
+        let target = self.find(sel)?;
+        let mut m = self.load()?;
+        let r = m.receivers.iter_mut().find(|r| r.dev_id == target.dev_id).ok_or_else(|| anyhow!("vanished"))?;
+        r.layout = Some(layout.name().to_owned());
         let out = r.clone();
         self.save(&m)?;
         Ok(out)
@@ -334,6 +365,33 @@ mod tests {
         let s2 = KeyStore::new(dir.clone(), Box::new(FileSecrets { path: dir.join("keys.json") }));
         assert_eq!(s2.list().unwrap()[0].name, "press-2");
         assert_eq!(s2.psk(0x0123_0000_0000_0001).unwrap(), Some([2; 32]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn old_receivers_toml_without_layout_loads() {
+        let (s, dir) = temp_store("compat");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(META_FILE),
+            "[[receiver]]\ndev_id = \"0123456789abcdef\"\nname = \"bench-1\"\nboard = \"nicenano\"\ncreated = 1700000000\n",
+        )
+        .unwrap();
+        let r = s.find("bench-1").unwrap();
+        assert_eq!(r.layout, None);
+        assert_eq!(effective_layout(&r), Layout::EnUs);
+        let r = s.set_layout("bench-1", "uk".parse().unwrap()).unwrap();
+        assert_eq!(r.layout.as_deref(), Some("en-GB"));
+        let r = s.find("bench-1").unwrap();
+        assert_eq!(effective_layout(&r), Layout::EnGb);
+        assert_eq!(r.created, 1_700_000_000);
+        assert!(std::fs::read_to_string(dir.join(META_FILE)).unwrap().contains("layout = \"en-GB\""));
+        // A new receiver has no layout set (en-US) and doesn't write the key.
+        s.add(0x99, &[1; 32], "new", "nicenano").unwrap();
+        assert_eq!(effective_layout(&s.find("new").unwrap()), Layout::EnUs);
+        let bad = ReceiverMeta { layout: Some("xx-XX".into()), ..s.find("new").unwrap() };
+        assert_eq!(effective_layout(&bad), Layout::EnUs);
+        assert!(s.set_layout("nope", Layout::EnGb).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

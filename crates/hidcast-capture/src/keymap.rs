@@ -232,6 +232,23 @@ pub fn parse_key_name(name: &str) -> Option<HidKey> {
     if named != 0 {
         return k(named);
     }
+    // Consumer (media) and System Control (power) keys.
+    let other = match lower.as_str() {
+        "volumeup" | "volup" | "audiovolumeup" => HidKey::Consumer(consumer::VOLUME_UP),
+        "volumedown" | "voldown" | "audiovolumedown" => HidKey::Consumer(consumer::VOLUME_DOWN),
+        "mute" | "volumemute" | "audiovolumemute" => HidKey::Consumer(consumer::MUTE),
+        "playpause" | "play" | "mediaplaypause" => HidKey::Consumer(consumer::PLAY_PAUSE),
+        "nexttrack" | "next" | "mediatracknext" => HidKey::Consumer(consumer::NEXT_TRACK),
+        "prevtrack" | "previoustrack" | "prev" | "mediatrackprevious" => HidKey::Consumer(consumer::PREV_TRACK),
+        "stop" | "mediastop" => HidKey::Consumer(consumer::STOP),
+        "power" | "systempower" | "powerdown" => HidKey::System(system::POWER_DOWN),
+        "sleep" | "systemsleep" => HidKey::System(system::SLEEP),
+        "wake" | "wakeup" | "systemwake" => HidKey::System(system::WAKE_UP),
+        _ => HidKey::Keyboard(0),
+    };
+    if other != HidKey::Keyboard(0) {
+        return Some(other);
+    }
     // W3C code names via the keycode table (case-sensitive there).
     n.parse::<keycode::KeyMappingCode>()
         .ok()
@@ -423,5 +440,16 @@ mod tests {
             Some(vec![Keyboard(usage::LEFT_CTRL), Keyboard(usage::LEFT_ALT), Keyboard(usage::DELETE)])
         );
         assert_eq!(parse_chord("Ctrl+Bogus"), None);
+    }
+
+    #[test]
+    fn media_and_power_names() {
+        assert_eq!(parse_key_name("VolumeUp"), Some(Consumer(consumer::VOLUME_UP)));
+        assert_eq!(parse_key_name("voldown"), Some(Consumer(consumer::VOLUME_DOWN)));
+        assert_eq!(parse_key_name("Mute"), Some(Consumer(consumer::MUTE)));
+        assert_eq!(parse_key_name("PlayPause"), Some(Consumer(consumer::PLAY_PAUSE)));
+        assert_eq!(parse_key_name("Power"), Some(System(system::POWER_DOWN)));
+        assert_eq!(parse_key_name("Sleep"), Some(System(system::SLEEP)));
+        assert_eq!(parse_key_name("Wake"), Some(System(system::WAKE_UP)));
     }
 }

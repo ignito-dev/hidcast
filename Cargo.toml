@@ -5,6 +5,7 @@ members = [
     "crates/hidcast-flash",
     "crates/hidcast-capture",
     "crates/hidcast-link",
+    "crates/hidcast-macros",
     "crates/hidcast-app",
 ]
 # Firmware is a separate workspace (thumbv7em-none-eabihf).
