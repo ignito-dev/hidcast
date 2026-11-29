@@ -890,6 +890,7 @@ fn update_uses_bluetooth_for_release_firmware() {
     usb.plug_running(Some(ID), Some(Flavor::Release));
     let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
     wait(&r.h, "released", |s| s.phase == Phase::Released);
+    wait(&r.h, "known", |s| s.local_device.is_some());
     r.h.send(UiCommand::UpdateLocal);
     job_done(&r).unwrap();
     assert_eq!(usb.calls(), ["wait-bootloader", "write-update", "wait-running"], "no USB request");
