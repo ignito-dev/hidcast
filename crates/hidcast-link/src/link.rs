@@ -24,7 +24,7 @@ use hidcast_capture::{HidKey, MouseHandle};
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::frame::{KIND_HANDSHAKE, MAX_FRAME_LEN};
 use hidcast_proto::hid::{KeyboardReport, KeyboardState, MouseAccumulator, MouseReport};
-use hidcast_proto::msg::{DeviceMsg, DeviceStatus, HEARTBEAT_INTERVAL_MS, HostMsg, NONCE_LEN, RejectReason};
+use hidcast_proto::msg::{DeviceMsg, DeviceStatus, HEARTBEAT_INTERVAL_MS, HostMsg, NONCE_LEN, RejectReason, TargetOs};
 use hidcast_proto::session::{HostEndpoint, SessionError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -145,6 +145,14 @@ pub enum LinkEvent {
     /// our packets. Only while a session is active; a fresh session starts
     /// without one until the receiver's first report.
     LinkQuality(i8),
+    /// The receiver's guess at the target PC's OS
+    /// ([`hidcast_proto::os_detect`]): once per session right after
+    /// [`LinkEvent::Active`] (possibly `Unknown`), then on every change
+    /// (re-enumeration: reboot into BIOS/UEFI, KVM switch, re-plug). Older
+    /// firmware never sends it, so "no event this session" means
+    /// "detection unsupported" rather than `Unknown`. A hint, not truth:
+    /// let the user override it per receiver.
+    TargetOs(TargetOs),
     /// Something worth showing the user that didn't end the session.
     Error(String),
     /// The actor exited (shutdown, or a rejection that retrying can't fix).
@@ -890,6 +898,7 @@ impl Core {
                     Some(DeviceMsg::Leds(l)) => self.emit(LinkEvent::Leds(l)),
                     Some(DeviceMsg::Status(s)) => self.emit(LinkEvent::Status(s)),
                     Some(DeviceMsg::LinkQuality { rssi }) => self.emit(LinkEvent::LinkQuality(rssi)),
+                    Some(DeviceMsg::TargetOs(os)) => self.emit(LinkEvent::TargetOs(os)),
                     Some(DeviceMsg::SyncAck(n)) => {
                         let (done, keep): (Vec<_>, Vec<_>) =
                             self.sync_awaiting.drain(..).partition(|(id, _)| seq_le(*id, n));

@@ -17,6 +17,7 @@ pub mod frame;
 pub mod hid;
 pub mod keypage;
 pub mod msg;
+pub mod os_detect;
 pub mod session;
 pub mod usb;
 

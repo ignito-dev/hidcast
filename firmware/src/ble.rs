@@ -772,17 +772,19 @@ async fn enter_bootloader(ctx: &Ctx<'_>) -> ! {
     board::reset_to_bootloader()
 }
 
-/// Device → host: LED state, USB status, SyncAck; plus the handshake
+/// Device → host: LED state, USB status, target OS, SyncAck; plus the handshake
 /// deadline and the disconnect grace period. Returns when the connection
 /// should be abandoned.
 async fn outbound(ctx: &Ctx<'_>) {
     loop {
         let tick = Timer::after_millis(250);
-        match select4(usb::hid::KB_LEDS_CHANGED.wait(), usb::STATUS_CHANGED.wait(), ctx.sync_q.receive(), select(ctx.activated.wait(), tick))
+        let usb_changed = select(usb::STATUS_CHANGED.wait(), usb::os::OS_CHANGED.wait());
+        match select4(usb::hid::KB_LEDS_CHANGED.wait(), usb_changed, ctx.sync_q.receive(), select(ctx.activated.wait(), tick))
             .await
         {
             Either4::First(leds) => ctx.send(DeviceMsg::Leds(leds)).await,
-            Either4::Second(()) => ctx.send(DeviceMsg::Status(usb::status())).await,
+            Either4::Second(Either::First(())) => ctx.send(DeviceMsg::Status(usb::status())).await,
+            Either4::Second(Either::Second(os)) => ctx.send(DeviceMsg::TargetOs(os)).await,
             Either4::Third(n) => {
                 // Best effort: everything received before Sync has left the
                 // command channel and the per-interface queues.
@@ -796,6 +798,7 @@ async fn outbound(ctx: &Ctx<'_>) {
             }
             Either4::Fourth(Either::First(())) => {
                 ctx.send(DeviceMsg::Status(usb::status())).await;
+                ctx.send(DeviceMsg::TargetOs(usb::os::target_os())).await;
                 ctx.send(DeviceMsg::Leds(usb::hid::KB_LEDS.load(core::sync::atomic::Ordering::Relaxed))).await;
             }
             Either4::Fourth(Either::Second(())) => {

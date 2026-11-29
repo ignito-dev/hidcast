@@ -28,6 +28,8 @@ pub mod transport;
 pub use layout::{Layout, LayoutError};
 pub use link::{DisconnectReason, Link, LinkConfig, LinkEvent, LinkHandle, MouseSource};
 pub use transport::{Connection, Connector, Transport};
+/// Re-exported: carried by [`LinkEvent::TargetOs`].
+pub use hidcast_proto::os_detect::TargetOs;
 
 use hidcast_proto::msg::RejectReason;
 use hidcast_proto::session::SessionError;

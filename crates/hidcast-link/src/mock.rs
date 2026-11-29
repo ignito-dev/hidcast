@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::frame::{KIND_HANDSHAKE, MAX_FRAME_LEN, encode_handshake};
 use hidcast_proto::keypage::KeyPage;
-use hidcast_proto::msg::{DeviceMsg, HandshakeD2H, HostMsg, RejectReason};
+use hidcast_proto::msg::{DeviceMsg, HandshakeD2H, HostMsg, RejectReason, TargetOs};
 use hidcast_proto::session::DeviceEndpoint;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -35,6 +35,7 @@ struct State {
     sessions: u32,
     bootloader_requests: u32,
     session_failures: u32,
+    target_os: Option<TargetOs>,
 }
 
 /// A fake receiver. Clones share state.
@@ -68,6 +69,7 @@ impl MockReceiver {
             sessions: 0,
             bootloader_requests: 0,
             session_failures: 0,
+            target_os: None,
         })))
     }
 
@@ -107,6 +109,21 @@ impl MockReceiver {
         let mut s = self.st();
         s.conn = None;
         s.device.reset();
+    }
+
+    /// Behave like firmware with OS detection: report `os` right after each
+    /// session becomes active, and now if one is (`None`: like older
+    /// firmware, never report). Sends only on a change, like the receiver.
+    pub fn set_target_os(&self, os: Option<TargetOs>) {
+        let changed = {
+            let mut s = self.st();
+            let changed = s.target_os != os;
+            s.target_os = os;
+            changed
+        };
+        if let (true, Some(os)) = (changed, os) {
+            self.notify(&DeviceMsg::TargetOs(os));
+        }
     }
 
     /// Push a raw frame to the host as if the receiver (or an impostor in
@@ -243,6 +260,9 @@ impl Transport for MockTransport {
                     }
                     if p.became_active {
                         s.sessions += 1;
+                        if let Some(os) = s.target_os {
+                            replies.push(s.device.seal(&DeviceMsg::TargetOs(os), &mut out).expect("active").to_vec());
+                        }
                     }
                     let mut reset = false;
                     if let Some(m) = p.msg {

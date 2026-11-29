@@ -8,11 +8,14 @@
 //! | 3  | vendor 0xFF               | management, WinUSB via MS OS 2.0           |
 //! | 4-5| CDC-ACM (feature usb-log) | debug log, off by default                  |
 //!
+//! Every SETUP packet also feeds the target-OS fingerprint ([`os`]).
+//!
 //! Device class is 0/0/0 (no IADs) in normal builds, the most conservative
 //! choice for BIOS USB stacks. Every endpoint polls at 1 ms.
 
 pub mod descriptors;
 pub mod hid;
+pub mod os;
 pub mod vendor;
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -33,11 +36,10 @@ use static_cell::StaticCell;
 
 use crate::{board, cmd};
 
-pub type UsbDriver = Driver<'static, HardwareVbusDetect>;
+/// The nRF driver, wrapped so [`os`] sees every SETUP packet.
+pub type UsbDriver = os::SniffDriver<Driver<'static, HardwareVbusDetect>>;
 
-/// bRequest Windows uses to fetch the MS OS 2.0 descriptor set (device
-/// recipient, wIndex 7). Distinct from our interface-recipient requests.
-const MSOS_VENDOR_CODE: u8 = 0x20;
+use ids::MSOS_VENDOR_CODE;
 const VENDOR_IFACE: u8 = 3;
 
 const POLL_MS: u8 = 1;
@@ -74,6 +76,7 @@ impl Handler for DeviceHandler {
     fn enabled(&mut self, enabled: bool) {
         if !enabled {
             CONFIGURED.store(false, Ordering::Relaxed);
+            os::power_removed();
             cmd::release_all();
             STATUS_CHANGED.signal(());
         }
@@ -81,6 +84,7 @@ impl Handler for DeviceHandler {
 
     fn reset(&mut self) {
         CONFIGURED.store(false, Ordering::Relaxed);
+        os::bus_reset();
         hid::reset_state();
         cmd::release_all();
         STATUS_CHANGED.signal(());
@@ -131,7 +135,8 @@ fn hid_config(
 
 /// Build the device and spawn the USB and HID-writer tasks (plus, in dev
 /// builds, the USB bootloader-request task).
-pub fn start(spawner: &Spawner, driver: UsbDriver) {
+pub fn start(spawner: &Spawner, driver: Driver<'static, HardwareVbusDetect>) {
+    let driver = os::SniffDriver(driver);
     let mut config = embassy_usb::Config::new(ids::VID, ids::PID);
     config.manufacturer = Some(ids::MANUFACTURER);
     config.product = Some(ids::PRODUCT);
@@ -159,7 +164,8 @@ pub fn start(spawner: &Spawner, driver: UsbDriver) {
     static CONFIG_DESC: StaticCell<[u8; 256]> = StaticCell::new();
     static BOS_DESC: StaticCell<[u8; 64]> = StaticCell::new();
     static MSOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
-    static CONTROL_BUF: StaticCell<[u8; 128]> = StaticCell::new();
+    // Also holds vendor IN replies (GET_OS_FINGERPRINT: up to 256 bytes).
+    static CONTROL_BUF: StaticCell<[u8; 256]> = StaticCell::new();
 
     let mut builder = Builder::new(
         driver,
@@ -167,7 +173,7 @@ pub fn start(spawner: &Spawner, driver: UsbDriver) {
         CONFIG_DESC.init([0; 256]),
         BOS_DESC.init([0; 64]),
         MSOS_DESC.init([0; 256]),
-        CONTROL_BUF.init([0; 128]),
+        CONTROL_BUF.init([0; 256]),
     );
 
     // MS OS 2.0 descriptor set header; the WinUSB function subset is added
@@ -229,6 +235,7 @@ pub fn start(spawner: &Spawner, driver: UsbDriver) {
     let usb = builder.build();
 
     spawner.spawn(usb_task(usb).unwrap());
+    spawner.spawn(os::settle_task().unwrap());
     spawner.spawn(hid::kb_writer(kb).unwrap());
     spawner.spawn(hid::mouse_writer(mouse).unwrap());
     spawner.spawn(hid::ctl_writer(ctl).unwrap());

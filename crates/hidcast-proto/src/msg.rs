@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::hid::{KeyboardReport, MouseReport};
+pub use crate::os_detect::TargetOs;
 
 pub const NONCE_LEN: usize = 32;
 
@@ -80,6 +81,13 @@ pub enum DeviceMsg {
     /// moves by at least [`LINK_QUALITY_DELTA_DB`], and at least every
     /// [`LINK_QUALITY_REFRESH_MS`].
     LinkQuality { rssi: i8 },
+    /// The receiver's guess at the target PC's OS from USB enumeration
+    /// ([`crate::os_detect`]). Sent once the session is active (also when
+    /// still `Unknown`, so the host knows the firmware supports detection),
+    /// then whenever the settled guess changes, e.g. after a re-enumeration
+    /// (reboot into BIOS, KVM switch). A separate variant rather than a
+    /// field in [`DeviceStatus`] so `Status` keeps its encoding.
+    TargetOs(TargetOs),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +150,12 @@ mod tests {
         assert_eq!(postcard::to_slice(&HostMsg::EnterBootloader, &mut buf).unwrap(), &[9]);
         assert_eq!(postcard::to_slice(&DeviceMsg::EnteringBootloader, &mut buf).unwrap(), &[4]);
         assert_eq!(postcard::to_slice(&DeviceMsg::LinkQuality { rssi: -58 }, &mut buf).unwrap(), &[5, (-58i8) as u8]);
+        assert_eq!(postcard::to_slice(&DeviceMsg::TargetOs(TargetOs::MacOs), &mut buf).unwrap(), &[6, 2]);
+        assert_eq!(postcard::to_slice(&DeviceMsg::Status(DeviceStatus::default()), &mut buf).unwrap(), &[3, 0, 0, 0]);
+        for os in TargetOs::ALL {
+            let m = DeviceMsg::TargetOs(os);
+            assert_eq!(postcard::from_bytes::<DeviceMsg>(postcard::to_slice(&m, &mut buf).unwrap()).unwrap(), m);
+        }
         let m = DeviceMsg::LinkQuality { rssi: -127 };
         assert_eq!(postcard::from_bytes::<DeviceMsg>(postcard::to_slice(&m, &mut buf).unwrap()).unwrap(), m);
     }
