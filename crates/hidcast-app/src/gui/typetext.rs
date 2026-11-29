@@ -81,8 +81,7 @@ impl HidcastView {
                     .mt(px(2.))
                     .text_size(px(size::SMALL))
                     .text_color(p.muted)
-                    .truncate()
-                    .child(format!("Sent as keystrokes with the {} layout. You can also drop a text file here.", s.layout.name())),
+                    .child(format!("Typed as keystrokes with the {} layout. You can also drop a file here.", s.layout.name())),
             )
             .child(div().mt(px(12.)).h(px(BODY_H)).flex_none().overflow_hidden().child(body))
     }

@@ -20,6 +20,10 @@ use crate::controller::editing::{self, HOTKEY_PRESETS, Mods};
 use crate::controller::{KeyBackend, UiCommand, UiState, copy};
 use hidcast_capture::HotkeyConfig;
 
+/// The sheet's height outside its scrolling body: window margins, padding,
+/// title and footer (px).
+const SHEET_CHROME: f32 = 176.;
+
 /// Recording a new hotkey.
 #[derive(Clone)]
 pub struct HotkeyRec {
@@ -36,7 +40,10 @@ impl HidcastView {
         window.open_dialog(cx, move |dialog, window, cx| {
             let Some(v) = view.upgrade() else { return dialog };
             let body = v.update(cx, |this, cx| this.settings_body(&p, window, cx));
-            let body = div().id("settings-scroll").max_h(px(470.)).overflow_y_scroll().child(body);
+            // Scroll inside the sheet when it is taller than the window: the
+            // body gets what is left after the title, footer and margins.
+            let room = (window.viewport_size().height - px(SHEET_CHROME)).max(px(120.));
+            let body = div().id("settings-scroll").max_h(room).overflow_y_scroll().child(body);
             let v2 = view.clone();
             dialog
                 .w(px(460.))

@@ -185,7 +185,7 @@ impl Shot<'_> {
 
 /// Phases also rendered at the window's minimum size (`<phase>-min-<tag>.png`).
 fn also_min(phase: &str) -> bool {
-    phase.starts_with("auto") || phase.starts_with("long-name") || matches!(phase, "released" | "captured" | "command")
+    phase.starts_with("auto") || phase.starts_with("long-name") || matches!(phase, "released" | "captured" | "command" | "type-text" | "settings")
 }
 
 #[cfg(feature = "gui-shots")]
@@ -220,6 +220,8 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
         cx.run_until_parked();
         Ok((img.width() as usize, img.height() as usize, img.into_raw()))
     };
+    // HIDCAST_SHOTS=released,settings: render only these (quicker checks).
+    let only: Option<Vec<String>> = std::env::var("HIDCAST_SHOTS").ok().map(|v| v.split(',').map(|s| s.trim().to_string()).collect());
     let mut problems = Vec::new();
     for dark in [false, true] {
         cx.update(|cx| theme::apply(dark, cx));
@@ -235,6 +237,9 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
         // (phase, size) -> the receiver view's intro hairline, physical px.
         let mut usb_lines: Vec<Geometry> = Vec::new();
         for phase in PHASES {
+            if only.as_ref().is_some_and(|o| !o.iter().any(|x| x == phase)) {
+                continue;
+            }
             let state = super::demo_state(phase, hotkey);
             let dialog = match *phase {
                 "clipboard" => Some("clipboard"),
