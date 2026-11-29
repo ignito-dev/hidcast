@@ -158,17 +158,20 @@ pub trait ReceiverSource: Send + Sync + 'static {
 }
 
 const READ_ONLY: &str = "the receiver list is read-only here";
+/// Providers without an editable library (canned states, tests). The
+/// desktop's macros.toml provider implements both methods.
+const MACROS_READ_ONLY: &str = "macros can't be edited here";
 
 /// Macros configured per target.
 pub trait MacroProvider: Send + Sync + 'static {
     fn for_target(&self, rx: &ReceiverInfo) -> Result<Vec<MacroEntry>, String>;
     /// Every macro, for the editor.
     fn library(&self) -> Result<MacroSet, String> {
-        Err(READ_ONLY.into())
+        Err(MACROS_READ_ONLY.into())
     }
     /// Replace every macro (the editor's Save).
     fn save_library(&self, _set: &MacroSet) -> Result<(), String> {
-        Err(READ_ONLY.into())
+        Err(MACROS_READ_ONLY.into())
     }
 }
 
