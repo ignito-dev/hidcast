@@ -13,6 +13,9 @@
 #   TARGET=…          Rust target triple, e.g. x86_64-apple-darwin for an
 #                     Intel build on Apple silicon (default: this Mac's)
 #   NOTARY_KEYCHAIN=… keychain holding NOTARY_PROFILE (default: the search list)
+#   NOTARY_KEY=… NOTARY_KEY_ID=… NOTARY_ISSUER=…
+#                     notarize with an App Store Connect API key (.p8 file)
+#                     instead of NOTARY_PROFILE (CI)
 #
 # Why sign with a stable identity: macOS ties the Input Monitoring /
 # Accessibility / Bluetooth grants to the code signature. Ad-hoc signatures
@@ -58,10 +61,17 @@ codesign --force --options runtime "$ts" \
 codesign --verify --deep --strict "$app"
 
 notarize() {
-  xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" \
-    ${NOTARY_KEYCHAIN:+--keychain "$NOTARY_KEYCHAIN"} --wait
+  if [[ -n "${NOTARY_KEY:-}" ]]; then
+    xcrun notarytool submit "$1" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" \
+      --issuer "$NOTARY_ISSUER" --wait
+  else
+    xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" \
+      ${NOTARY_KEYCHAIN:+--keychain "$NOTARY_KEYCHAIN"} --wait
+  fi
 }
-if [[ -n "${NOTARY_PROFILE:-}" && "$identity" != "-" ]]; then
+notarizing=""
+[[ "$identity" != "-" && -n "${NOTARY_KEY:-}${NOTARY_PROFILE:-}" ]] && notarizing=1
+if [[ -n "$notarizing" ]]; then
   echo "notarizing the app (this takes a few minutes)…"
   ( cd dist && rm -f notarize.zip && ditto -c -k --keepParent HIDCast.app notarize.zip )
   notarize dist/notarize.zip
@@ -78,10 +88,10 @@ rm -f "dist/$name.dmg"
 hdiutil create -volname HIDCast -srcfolder "$stage" -ov -format UDZO "dist/$name.dmg" >/dev/null
 rm -rf "$stage"
 if [[ "$identity" != "-" ]]; then
-  codesign --force --sign "$identity" "dist/$name.dmg"
-  if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+  codesign --force --timestamp --sign "$identity" "dist/$name.dmg"
+  if [[ -n "$notarizing" ]]; then
     notarize "dist/$name.dmg"
     xcrun stapler staple "dist/$name.dmg"
   fi
 fi
-echo "built $root/$app, dist/$name.zip, dist/$name.dmg (signed with: $identity${NOTARY_PROFILE:+, notarized})"
+echo "built $root/$app, dist/$name.zip, dist/$name.dmg (signed with: $identity${notarizing:+, notarized})"
