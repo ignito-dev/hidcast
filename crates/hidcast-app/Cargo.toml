@@ -13,6 +13,9 @@ path = "src/main.rs"
 default = []
 # Embed firmware/dist/hidcast-<board>.bin into the binary (files that exist at build time).
 embed-firmware = []
+# `--gui-shots DIR`: render every canned window state to PNG offscreen
+# (GPUI's headless renderer; no window is shown). Development only.
+gui-shots = ["gpui-kit/test-support"]
 
 [dependencies]
 hidcast-proto = { path = "../hidcast-proto" }
@@ -32,12 +35,25 @@ serde_json = "1.0.154"
 toml = "1.2.3"
 log = "0.4"
 env_logger = "0.11"
-# GUI (Track G)
-eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit"] }
+# GUI: GPUI (Zed) through Longbridge's GPUI Kit (gpui-component + the
+# matching gpui-pre snapshot + Lucide icons). Pinned exactly: the stack is
+# pre-1.0 and moves weekly.
+gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets", "x11"] }
+raw-window-handle = "0.6"
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
-arboard = { version = "3.7.0", default-features = false }
 tokio-util = "0.7.20"
 async-trait = "0.1.92"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Overlay click-through, reduced-motion setting, Dock icon (gui/native.rs).
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSData", "NSString"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSResponder", "NSView", "NSWindow"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
 [build-dependencies]
 hidcast-proto = { path = "../hidcast-proto" }
+# Windows: the app icon as resource 1 (GPUI loads it for every window).
+embed-resource = "3"

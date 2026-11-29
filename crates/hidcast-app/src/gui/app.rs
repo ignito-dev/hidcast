@@ -1,98 +1,167 @@
-//! The main window, the captured overlay and the dialogs.
+//! The main window: header, the route hero, the primary action, send keys,
+//! macros, type clipboard, footer; plus the permission and no-receiver
+//! screens and the dialogs.
 
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Instant;
 
-use eframe::egui::{
-    self, Align, Color32, CornerRadius, Id, LayerId, Layout, Margin, Order, RichText, Stroke, StrokeKind, Vec2,
-    ViewportBuilder, ViewportCommand, ViewportId,
-};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
 
-use super::Source;
+use super::assets;
 use super::audio::{Audio, Cue};
-use crate::controller::banner::{self, Rgb, Tone};
+use super::overlay;
+use super::route::{self, Route, RouteMode};
+use super::theme::{self, Palette, size};
+use super::widgets::{self, CapOn, CapSize, keycap, keycaps};
 use crate::controller::macros::{SoftKeyEntry, soft_key_groups, soft_keys};
-use crate::controller::{Notice, PermissionProblem, Phase, UiCommand, UiState, leds_text};
+use crate::controller::{ControllerHandle, KeyPlatform, MacroView, PermissionProblem, Phase, UiCommand, UiState, banner, copy};
 
-const OVERLAY_W: f32 = 760.0;
-const OVERLAY_H: f32 = 40.0;
-const PREVIEW_CHARS: usize = 80;
+const FLOW_MS: f32 = 380.;
+const PREVIEW_CHARS: usize = 240;
 
-fn c32(c: Rgb) -> Color32 {
-    Color32::from_rgb(c.0, c.1, c.2)
+/// Sends commands to the controller (a no-op for canned states).
+#[derive(Clone, Default)]
+pub struct Cmd(Option<Rc<RefCell<Option<ControllerHandle>>>>);
+
+impl Cmd {
+    pub fn live(h: Rc<RefCell<Option<ControllerHandle>>>) -> Self {
+        Cmd(Some(h))
+    }
+    pub fn send(&self, c: UiCommand) {
+        if let Some(h) = &self.0
+            && let Some(h) = h.borrow().as_ref()
+        {
+            h.send(c);
+        }
+    }
 }
 
-/// "Type clipboard" dialog contents.
-struct ClipDialog {
-    text: String,
-    error: Option<String>,
+/// How the view runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Real controller.
+    Live,
+    /// Canned state on screen (`--gui-smoke-test`).
+    Demo,
+    /// Canned state rendered offscreen to PNG: no overlay window, no motion.
+    Shot,
 }
 
-pub struct HidcastApp {
-    source: Source,
+/// The amber line's animation (0 = at this Mac, 1 = reaches the target).
+struct Flow {
+    from: f32,
+    to: f32,
+    at: Instant,
+}
+
+impl Flow {
+    fn value(&self, reduced: bool) -> f32 {
+        if reduced {
+            return self.to;
+        }
+        let k = (self.at.elapsed().as_secs_f32() * 1000. / FLOW_MS).clamp(0., 1.);
+        let e = 1. - (1. - k).powi(3); // ease-out
+        self.from + (self.to - self.from) * e
+    }
+    fn running(&self) -> bool {
+        self.from != self.to && self.at.elapsed().as_secs_f32() * 1000. < FLOW_MS
+    }
+}
+
+pub struct HidcastView {
+    cmd: Cmd,
+    mode: Mode,
+    pub state: UiState,
     audio: Option<Audio>,
     muted: bool,
     prev_phase: Option<Phase>,
     title: String,
     soft: Vec<SoftKeyEntry>,
     groups: Vec<String>,
-    confirm: Option<String>,
-    clip: Option<ClipDialog>,
-    log: VecDeque<Notice>,
-    notices: Option<tokio::sync::mpsc::UnboundedReceiver<Notice>>,
-    quit_at: Option<Instant>,
-    /// Smoke test: (directory, tag, sent) for self-screenshots.
-    shot: Option<(std::path::PathBuf, String, bool)>,
+    more_keys: bool,
+    flow: Flow,
     started: Instant,
+    reduced_motion: bool,
+    overlay: Option<WindowHandle<overlay::OverlayView>>,
+    overlay_pending: bool,
+    /// The macro whose confirmation dialog is open.
+    confirming: Option<String>,
+    /// Open this dialog on the first frame (shots).
+    pub demo_dialog: Option<&'static str>,
+    /// Shots: render the settings popover open.
+    settings_open: bool,
+    /// The window root (so Tab works before anything has focus).
+    focus: FocusHandle,
+    /// The primary button.
+    primary_focus: FocusHandle,
+    _subs: Vec<Subscription>,
 }
 
-impl HidcastApp {
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        source: Source,
-        quit_at: Option<Instant>,
-        shot: Option<(std::path::PathBuf, String)>,
-    ) -> Self {
-        let mut style = (*cc.egui_ctx.global_style()).clone();
-        style.spacing.button_padding = Vec2::new(10.0, 5.0);
-        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-        cc.egui_ctx.set_global_style(style);
-        add_symbol_font(&cc.egui_ctx);
-        let notices = match &source {
-            Source::Live(h) => h.take_notices(),
-            Source::Demo(_) => None,
-        };
-        let demo = matches!(source, Source::Demo(_));
-        Self {
-            source,
-            // No sound device in the smoke test.
-            audio: if demo { None } else { Some(Audio::new()) },
+impl HidcastView {
+    pub fn new(cmd: Cmd, state: UiState, mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut subs = Vec::new();
+        if mode != Mode::Shot {
+            subs.push(cx.observe_window_appearance(window, |_, window, cx| {
+                theme::apply(is_dark(window.appearance()), cx);
+            }));
+        }
+        let captured = banner::is_captured(&state.phase);
+        let f = if captured { 1. } else { 0. };
+        HidcastView {
+            cmd,
+            mode,
+            audio: if mode == Mode::Live { Some(Audio::new()) } else { None },
             muted: false,
             prev_phase: None,
             title: String::new(),
             soft: soft_keys(),
             groups: soft_key_groups(),
-            confirm: None,
-            clip: None,
-            log: VecDeque::new(),
-            notices,
-            quit_at,
-            shot: shot.map(|(d, t)| (d, t, false)),
+            more_keys: false,
+            flow: Flow { from: f, to: f, at: Instant::now() },
             started: Instant::now(),
+            reduced_motion: mode == Mode::Shot || cx.reduce_motion(),
+            overlay: None,
+            overlay_pending: false,
+            confirming: None,
+            demo_dialog: None,
+            focus: cx.focus_handle(),
+            settings_open: false,
+            primary_focus: cx.focus_handle(),
+            state,
+            _subs: subs,
         }
     }
 
-    fn state(&self) -> UiState {
-        match &self.source {
-            Source::Live(h) => h.state(),
-            Source::Demo(s) => (**s).clone(),
-        }
-    }
-
-    fn send(&self, c: UiCommand) {
-        if let Source::Live(h) = &self.source {
-            h.send(c);
-        }
+    /// Follow the controller's state (live mode).
+    pub fn watch(&mut self, mut rx: tokio::sync::watch::Receiver<UiState>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while rx.changed().await.is_ok() {
+                let s = rx.borrow_and_update().clone();
+                let stopped = s.stopped;
+                if this
+                    .update(cx, |v, cx| {
+                        v.state = s;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if stopped {
+                    cx.update(|cx| cx.quit());
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn cue(&self, c: Cue) {
@@ -103,568 +172,1025 @@ impl HidcastApp {
         }
     }
 
-    /// Sounds on phase transitions (runs even while the window is hidden).
-    fn transitions(&mut self, s: &UiState) {
-        let was = self.prev_phase.replace(s.phase.clone());
-        let Some(was) = was else { return };
-        let (a, b) = (banner::is_captured(&was), banner::is_captured(&s.phase));
-        if !a && b {
-            self.cue(Cue::Capture);
-        } else if a && !b {
-            self.cue(if matches!(s.phase, Phase::AutoReleased { .. }) { Cue::Warning } else { Cue::Release });
-        } else if !matches!(was, Phase::AutoReleased { .. }) && matches!(s.phase, Phase::AutoReleased { .. }) {
-            self.cue(Cue::Warning);
-        }
-    }
-}
-
-impl eframe::App for HidcastApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(rx) = self.notices.as_mut() {
-            while let Ok(n) = rx.try_recv() {
-                self.log.push_back(n);
-                if self.log.len() > 200 {
-                    self.log.pop_front();
-                }
+    /// Side effects of state changes: sounds, the line animation, the
+    /// overlay window, the title, controller-requested confirmations.
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let s = &self.state;
+        let now_cap = banner::is_captured(&s.phase);
+        if let Some(was) = self.prev_phase.replace(s.phase.clone()) {
+            let was_cap = banner::is_captured(&was);
+            let auto = matches!(s.phase, Phase::AutoReleased { .. });
+            if !was_cap && now_cap {
+                self.cue(Cue::Capture);
+            } else if was_cap && !now_cap {
+                self.cue(if auto { Cue::Warning } else { Cue::Release });
+            } else if auto && !matches!(was, Phase::AutoReleased { .. }) {
+                self.cue(Cue::Warning);
             }
         }
-        let s = self.state();
-        self.transitions(&s);
-        let title = banner::window_title(&s);
+        let target = if now_cap { 1. } else { 0. };
+        if self.flow.to != target {
+            let cur = self.flow.value(self.reduced_motion);
+            self.flow = Flow { from: cur, to: target, at: Instant::now() };
+        }
+
+        let title = copy::window_title(&self.state);
         if title != self.title {
-            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            window.set_window_title(&title);
             self.title = title;
         }
-        if banner::is_captured(&s.phase) {
-            // Keep the overlay alive even if this window is minimised.
-            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
-        }
-        if matches!(s.phase, Phase::AutoReleased { .. }) || s.scanning || s.macro_progress.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
-        if let Some(t) = self.quit_at {
-            if Instant::now() >= t {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            } else {
-                ctx.request_repaint_after(t - Instant::now());
+
+        if self.mode != Mode::Shot {
+            if now_cap && self.overlay.is_none() && !self.overlay_pending {
+                self.overlay_pending = true;
+                let main = cx.entity();
+                cx.defer(move |cx| {
+                    let h = overlay::open(main.clone(), cx);
+                    main.update(cx, |v, cx| {
+                        v.overlay_pending = false;
+                        v.overlay = h;
+                        // Released while it was opening?
+                        cx.notify();
+                    });
+                });
+            } else if !now_cap && let Some(h) = self.overlay.take() {
+                cx.defer(move |cx| {
+                    let _ = h.update(cx, |_, window, _| window.remove_window());
+                });
             }
         }
-        if s.stopped {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        }
-        if let Some((dir, tag, sent)) = &mut self.shot
-            && !*sent
-            && self.started.elapsed() > std::time::Duration::from_millis(1200)
+
+        if let Some(name) = self.state.confirm_request.clone()
+            && self.confirming.as_ref() != Some(&name)
         {
-            *sent = true;
-            let mut ids = vec![(ViewportId::ROOT, "main")];
-            if banner::is_captured(&s.phase) {
-                ids.push((overlay_id(), "overlay"));
+            self.open_confirm(name, true, window, cx);
+        }
+        if let Some(which) = self.demo_dialog.take() {
+            match which {
+                "clipboard" => self.open_clipboard(Some(DEMO_CLIP.to_string()), window, cx),
+                "confirm" => self.open_confirm("Login".into(), false, window, cx),
+                "focus" => self.primary_focus.focus(window, cx),
+                "more" => self.more_keys = true,
+                "settings" => self.settings_open = true,
+                _ => {}
             }
-            for (id, what) in ids {
-                let p = dir.join(format!("{what}-{tag}.png"));
-                ctx.send_viewport_cmd_to(
-                    id,
-                    ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| super::shot::save(&p, &img))),
-                );
-            }
-            ctx.request_repaint();
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let s = self.state();
-        let ctx = ui.ctx().clone();
-
-        egui::Panel::top("banner").frame(egui::Frame::NONE).show(ui, |ui| banner_ui(ui, &s));
-        egui::Panel::bottom("footer").show(ui, |ui| self.footer(ui, &s));
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.main_panel(ui, &s));
-        });
-
-        if banner::is_captured(&s.phase) {
-            // Orange border round the whole window while captured.
-            let rect = ctx.content_rect();
-            ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("captured-border"))).rect_stroke(
-                rect,
-                CornerRadius::ZERO,
-                Stroke::new(6.0, c32(Tone::Captured.colours().0)),
-                StrokeKind::Inside,
-            );
-            overlay(&ctx, &s);
+    fn animating(&mut self, cx: &App) -> bool {
+        if self.mode != Mode::Shot {
+            self.reduced_motion = cx.reduce_motion();
         }
-        self.dialogs(&ctx, &s);
-    }
-
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // Transparent so the overlay viewport has no background; the main
-        // window's panels paint their own.
-        [0.0, 0.0, 0.0, 0.0]
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Closing the window quits: release everything, disconnect.
-        if let Source::Live(h) = &mut self.source {
-            h.shutdown();
+        if self.reduced_motion {
+            return false;
         }
+        self.flow.running() || banner::is_captured(&self.state.phase) || self.state.phase == Phase::Searching
     }
 }
 
-/// The bundled fonts lack ⌥ ⇧ ⌘ ⌃ ⌫; add an OS symbol font as a fallback.
-fn add_symbol_font(ctx: &egui::Context) {
-    let candidates: &[&str] = if cfg!(target_os = "macos") {
-        &["/System/Library/Fonts/Apple Symbols.ttf", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"]
-    } else if cfg!(windows) {
-        &["C:\\Windows\\Fonts\\seguisym.ttf"]
-    } else {
-        &[
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
-        ]
-    };
-    let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else { return };
-    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
-    ctx.add_font(FontInsert {
-        name: "os-symbols".into(),
-        data: egui::FontData::from_owned(bytes),
-        families: [egui::FontFamily::Proportional, egui::FontFamily::Monospace]
-            .into_iter()
-            .map(|family| InsertFontFamily { family, priority: FontPriority::Lowest })
-            .collect(),
-    });
+pub fn is_dark(a: WindowAppearance) -> bool {
+    matches!(a, WindowAppearance::Dark | WindowAppearance::VibrantDark)
 }
 
-// ------------------------------------------------------------------ banner ---
+const DEMO_CLIP: &str = "operator\tLine 4 / Station 2\nsetpoint=72.5";
 
-fn banner_ui(ui: &mut egui::Ui, s: &UiState) {
-    let b = banner::banner(s);
-    let (bg, fg) = b.tone.colours();
-    let (bg, fg) = (c32(bg), c32(fg));
-    egui::Frame::NONE.fill(bg).inner_margin(Margin::symmetric(20, 16)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new(&b.headline).size(28.0).strong().color(fg));
-        ui.add_space(2.0);
-        ui.label(RichText::new(&b.body).size(17.0).color(fg));
-        if !b.keys.is_empty() {
-            ui.add_space(4.0);
-            egui::Grid::new("cmd-keys").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-                for (k, what) in &b.keys {
-                    ui.label(RichText::new(k).size(17.0).strong().monospace().color(fg));
-                    ui.label(RichText::new(what).size(16.0).color(fg));
-                    ui.end_row();
+impl Render for HidcastView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync(window, cx);
+        if self.animating(cx) {
+            window.request_animation_frame();
+        }
+        let p = Palette::get(cx);
+        let s = self.state.clone();
+        let captured = banner::is_captured(&s.phase);
+
+        let body: AnyElement = if !s.capture.permissions.is_empty() {
+            self.permissions(&s, &p, cx).into_any_element()
+        } else if s.phase == Phase::NoReceivers && s.receivers.is_empty() {
+            self.empty(&s, &p, cx).into_any_element()
+        } else {
+            self.main(&s, &p, window, cx).into_any_element()
+        };
+
+        if window.focused(cx).is_none() {
+            self.focus.focus(window, cx);
+        }
+        div()
+            .id("hidcast")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &super::FocusNext, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &super::FocusPrev, window, cx| window.focus_prev(cx)))
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(p.surface)
+            .text_color(p.text)
+            .text_size(px(size::BODY))
+            .child(self.header(&s, &p, cx))
+            .child(div().id("body").flex_1().min_h_0().overflow_y_scroll().child(body))
+            .child(self.footer(&s, &p))
+            // Captured: a 3 px amber frame round the whole window.
+            .when(captured, |d| d.child(div().absolute().inset_0().border(px(3.)).border_color(theme::amber())))
+    }
+}
+
+// ------------------------------------------------------------------ header ---
+
+impl HidcastView {
+    fn header(&self, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let cmd = self.cmd.clone();
+        let receivers = s.receivers.clone();
+        let others = s.others_in_range.clone();
+        let scanning = s.scanning;
+        let name = s.target.clone().unwrap_or_else(|| "Choose a receiver".into());
+        let linked = s.link_up;
+        let pp = *p;
+
+        let picker = Button::new("receiver")
+            .ghost()
+            .dropdown_caret(true)
+            .accessibility_label("Receiver")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child(name))
+                    .when(s.target.is_some(), |d| d.child(widgets::dot(if linked { theme::green() } else { p.cap_edge }, 7.))),
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                for r in &receivers {
+                    let c = cmd.clone();
+                    let id = r.dev_id;
+                    let (name, range, layout) = (r.name.clone(), r.in_range, r.layout.name().to_string());
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w(px(200.))
+                                .child(div().flex_1().child(name.clone()))
+                                .child(div().text_color(pp.muted).text_size(px(size::SMALL)).child(if range {
+                                    "In range".to_string()
+                                } else {
+                                    layout.clone()
+                                }))
+                                .child(widgets::dot(if range { theme::green() } else { pp.cap_edge }, 7.))
+                        })
+                        .checked(r.selected)
+                        .on_click(move |_, _, _| c.send(UiCommand::SelectReceiver(id))),
+                    );
                 }
+                if !others.is_empty() {
+                    menu = menu.separator().label(format!("Nearby, not set up: {}", others.join(", ")));
+                }
+                let c = cmd.clone();
+                menu.separator().item(
+                    PopupMenuItem::new(if scanning { "Searching…" } else { "Search again" })
+                        .disabled(scanning)
+                        .on_click(move |_, _, _| c.send(UiCommand::Rescan)),
+                )
             });
+
+        let bars = copy::signal_bars(s.rssi);
+        let sig_tip = match s.rssi {
+            Some(r) => format!("Signal {r} dBm at the last scan"),
+            None => "Signal strength not known yet".into(),
+        };
+        let cmd = self.cmd.clone();
+        let identify = Button::new("identify")
+            .ghost()
+            .icon(Icon::empty().path(assets::ICON_IDENTIFY))
+            .tooltip("Identify: blink the receiver's light")
+            .accessibility_label("Identify receiver")
+            .disabled(!s.link_up)
+            .on_click(move |_, _, _| cmd.send(UiCommand::Identify));
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .h(px(52.))
+            .pl(px(16.))
+            .pr(px(12.))
+            .when(!s.receivers.is_empty(), |d| d.child(picker))
+            .child(div().flex_1())
+            .when(s.target.is_some(), |d| {
+                d.child(
+                    div()
+                        .id("signal")
+                        .px(px(8.))
+                        .py(px(6.))
+                        .when(!s.link_up, |d| d.opacity(0.45))
+                        .child(widgets::signal_bars(bars, p))
+                        .tooltip(move |window, cx| Tooltip::new(sig_tip.clone()).build(window, cx)),
+                )
+                .child(identify)
+            })
+            .child(self.settings(s, p, cx))
+    }
+
+    fn settings(&self, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let muted = self.muted;
+        let caps = s.hotkey_caps.keys.clone();
+        let layout = s.layout.name().to_string();
+        let target = s.target.clone();
+        let pp = *p;
+        Popover::new("settings")
+            .anchor(Anchor::TopRight)
+            .default_open(self.settings_open)
+            .trigger(Button::new("settings-btn").ghost().icon(IconName::Settings).tooltip("Settings").accessibility_label("Settings"))
+            .content(move |_, _, _| {
+                let v = view.clone();
+                let row = |label: &'static str, right: AnyElement| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(16.))
+                        .min_h(px(32.))
+                        .child(div().text_color(pp.text).child(label))
+                        .child(right)
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .w(px(300.))
+                    .p(px(4.))
+                    .child(row("Take or return control", keycaps(&caps, CapSize::Small, CapOn::Surface, &pp).into_any_element()))
+                    .child(
+                        row(
+                            "Sounds",
+                            Switch::new("sounds")
+                                .checked(!muted)
+                                .accessibility_label("Play sounds")
+                                .on_click(move |on, _, cx| {
+                                    let _ = v.update(cx, |this, cx| {
+                                        this.muted = !*on;
+                                        cx.notify();
+                                    });
+                                })
+                                .into_any_element(),
+                        ),
+                    )
+                    .when_some(target.clone(), |d, t| {
+                        d.child(row("Keyboard layout", div().text_color(pp.muted).child(format!("{layout} on {t}")).into_any_element()))
+                    })
+                    .child(widgets::hairline(&pp))
+                    .child(
+                        div()
+                            .text_size(px(size::SMALL))
+                            .text_color(pp.muted)
+                            .child("Change the shortcut with --hotkey, and the layout with hidcast receivers set-layout."),
+                    )
+            })
+    }
+}
+
+// -------------------------------------------------------------------- main ---
+
+impl HidcastView {
+    fn main(&mut self, s: &UiState, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .px(px(24.))
+            .pb(px(20.))
+            .child(self.hero(s, p))
+            .child(self.notices(s, p))
+            .child(div().mt(px(20.)).child(widgets::hairline(p)))
+            .child(self.send_keys(s, p, cx))
+            .child(widgets::hairline(p))
+            .child(self.macros(s, p, window, cx))
+    }
+
+    fn hero(&self, s: &UiState, p: &Palette) -> impl IntoElement {
+        let captured = banner::is_captured(&s.phase);
+        let mode = match s.phase {
+            Phase::Captured | Phase::CommandLayer => RouteMode::Captured,
+            Phase::Released | Phase::AutoReleased { .. } if s.link_up => RouteMode::Released,
+            _ => RouteMode::Searching,
+        };
+        let r = Route {
+            mode,
+            flow: self.flow.value(self.reduced_motion),
+            t: self.started.elapsed().as_secs_f32(),
+            reduced_motion: self.reduced_motion,
+            link_ok: s.link_up,
+        };
+        let target = s.target.clone().unwrap_or_else(|| "Receiver".into());
+        let link_lost = captured && !s.link_up;
+
+        let auto = match &s.phase {
+            Phase::AutoReleased { reason, .. } => Some(copy::auto_release_text(reason, s.platform)),
+            _ => None,
+        };
+
+        let mut col = div().flex().flex_col().pt(px(12.));
+        if let Some(text) = auto {
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .mb(px(16.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(theme::red())
+                    .text_color(hsla(0., 0., 1., 1.))
+                    .child(Icon::new(IconName::TriangleAlert).size(px(16.)).text_color(hsla(0., 0., 1., 1.)))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(text)),
+            );
         }
-        if !b.emergency.is_empty() {
-            ui.add_space(4.0);
-            ui.label(RichText::new(&b.emergency).size(13.0).color(fg.gamma_multiply(0.85)));
+        col = col.child(route::route(r, copy::host_title(s.platform), &target, p));
+        col = col.child(
+            div()
+                .mt(px(18.))
+                .text_size(px(size::TITLE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(relative(1.2))
+                .child(copy::input_location(s)),
+        );
+        if let Some(line) = copy::link_line(s) {
+            col = col.child(div().mt(px(4.)).text_color(if link_lost { theme::red() } else { p.muted }).child(line));
         }
-    });
-}
 
-fn overlay_id() -> ViewportId {
-    ViewportId::from_hash_of("hidcast-overlay")
-}
+        // Captured: the way back, large. Command layer: the keys.
+        if s.phase == Phase::Captured {
+            let mut keys = s.hotkey_caps.keys.clone();
+            if keys.is_empty() {
+                keys = vec![s.hotkey_short.clone()];
+            }
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .mt(px(18.))
+                    .child(div().text_color(p.muted).child(format!("{}:", copy::RETURN_CONTROL)))
+                    .child(keycaps(&keys, CapSize::Large, CapOn::Surface, p))
+                    .child(div().text_color(p.muted).child("then"))
+                    .child(keycap("Esc", CapSize::Large, CapOn::Surface, p)),
+            );
+        } else if s.phase == Phase::CommandLayer {
+            col = col.child(div().flex().flex_wrap().gap_x(px(20.)).gap_y(px(10.)).mt(px(16.)).children(
+                copy::command_keys(s).into_iter().map(|(k, what)| {
+                    div().flex().items_center().gap(px(8.)).child(keycap(k, CapSize::Large, CapOn::Surface, p)).child(what)
+                }),
+            ));
+        }
 
-/// Always-on-top, click-through strip at the top centre of the screen.
-fn overlay(ctx: &egui::Context, s: &UiState) {
-    let Some(text) = banner::overlay_text(s) else { return };
-    let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1440.0, 900.0));
-    let x = ((monitor.x - OVERLAY_W) / 2.0).max(0.0);
-    let top = if cfg!(target_os = "macos") { 34.0 } else { 6.0 };
-    let tone = if s.phase == Phase::CommandLayer { Tone::Command } else { Tone::Captured };
-    let builder = ViewportBuilder::default()
-        .with_title("HIDCast: input captured")
-        .with_decorations(false)
-        .with_transparent(true)
-        .with_always_on_top()
-        .with_mouse_passthrough(true)
-        .with_active(false)
-        .with_taskbar(false)
-        .with_resizable(false)
-        .with_has_shadow(false)
-        .with_inner_size([OVERLAY_W, OVERLAY_H])
-        .with_position([x, top]);
-    ctx.show_viewport_immediate(overlay_id(), builder, move |ui, _class| {
-        let rect = ui.max_rect();
-        let (bg, fg) = tone.colours();
-        let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(10), c32(bg).gamma_multiply(0.94));
-        p.text(rect.center(), egui::Align2::CENTER_CENTER, &text, egui::FontId::proportional(16.0), c32(fg));
-    });
-}
+        // The one primary action.
+        let cmd = self.cmd.clone();
+        let can_take = s.capture.running && s.link_up && !captured;
+        let label = if captured { copy::RETURN_CONTROL } else { copy::TAKE_CONTROL };
+        let disabled_why = if captured || can_take {
+            None
+        } else if !s.capture.running {
+            Some("Input capture is off on this computer.")
+        } else {
+            Some("Not connected to the receiver yet.")
+        };
+        let btn = Button::new("primary")
+            .track_focus(&self.primary_focus)
+            .primary()
+            .large()
+            .label(label)
+            .min_w(px(160.))
+            .disabled(!(captured || can_take))
+            .when_some(disabled_why, |b, why| b.tooltip(why))
+            .on_click(move |_, _, _| cmd.send(if captured { UiCommand::Release } else { UiCommand::Capture }));
+        col = col.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.))
+                .mt(px(20.))
+                .child(btn)
+                .when(!captured, |d| d.child(keycaps(&s.hotkey_caps.keys, CapSize::Small, CapOn::Surface, p))),
+        );
+        let shift = copy::shift_cap(s.platform);
+        col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .mt(px(12.))
+                .text_size(px(size::SMALL))
+                .text_color(p.muted)
+                .child("Emergency: hold")
+                .child(div().flex().items_center().gap(px(3.)).child(keycap(shift, CapSize::Small, CapOn::Surface, p)).child("+").child(keycap(shift, CapSize::Small, CapOn::Surface, p)))
+                .child("for 3 s"),
+        )
+    }
 
-// -------------------------------------------------------------- main panel ---
-
-fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(6.0);
-    ui.label(RichText::new(title).size(15.0).strong());
-}
-
-fn led(ui: &mut egui::Ui, name: &str, on: Option<bool>) {
-    let (fill, txt) = match on {
-        Some(true) => (Color32::from_rgb(70, 190, 90), Color32::BLACK),
-        Some(false) => (ui.visuals().faint_bg_color, ui.visuals().weak_text_color()),
-        None => (ui.visuals().faint_bg_color, ui.visuals().weak_text_color()),
-    };
-    egui::Frame::NONE.fill(fill).corner_radius(4).inner_margin(Margin::symmetric(8, 3)).show(ui, |ui| {
-        ui.label(RichText::new(name).color(txt).small().strong());
-    });
-}
-
-impl HidcastApp {
-    fn main_panel(&mut self, ui: &mut egui::Ui, s: &UiState) {
-        if !s.capture.permissions.is_empty() {
-            permissions_ui(ui, s, |c| self.send(c));
-            ui.separator();
-        } else if let Some(e) = &s.capture.error {
-            ui.colored_label(ui.visuals().error_fg_color, format!("Input capture is off: {e}"));
+    /// Quiet problems: capture off, secure input, a controller error.
+    fn notices(&self, s: &UiState, p: &Palette) -> impl IntoElement {
+        let mut lines: Vec<(String, bool)> = Vec::new();
+        if let Some(e) = &s.capture.error {
+            lines.push((format!("Input capture is off: {e}. Restart HIDCast to try again."), false));
         }
         if s.capture.secure_input {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                "Secure Event Input is on (a password field or a terminal setting): keys won't be captured.",
+            lines.push((
+                "A password field or a terminal setting is hiding keys from HIDCast (Secure Input). Close it to take control.".into(),
+                false,
+            ));
+        }
+        if let Some(e) = &s.last_error {
+            lines.push((e.clone(), true));
+        }
+        let cmd = self.cmd.clone();
+        div().flex().flex_col().gap(px(8.)).when(!lines.is_empty(), |d| d.mt(px(16.))).children(lines.into_iter().enumerate().map(
+            move |(i, (text, dismiss))| {
+                let c = cmd.clone();
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(div().pt(px(1.)).child(Icon::new(IconName::CircleAlert).size(px(15.)).text_color(theme::red())))
+                    .child(div().flex_1().text_color(p.text).child(text))
+                    .when(dismiss, |d| {
+                        d.child(
+                            Button::new(("dismiss", i))
+                                .ghost()
+                                .xsmall()
+                                .label("Dismiss")
+                                .on_click(move |_, _, _| c.send(UiCommand::ClearError)),
+                        )
+                    })
+            },
+        ))
+    }
+
+    fn soft_button(&self, id: impl Into<ElementId>, label: &str, chord: &SoftKeyEntry, enabled: bool) -> Button {
+        let cmd = self.cmd.clone();
+        let keys = chord.chord.clone();
+        Button::new(id)
+            .outline()
+            .small()
+            .label(label.to_string())
+            .disabled(!enabled)
+            .on_click(move |_, _, _| cmd.send(UiCommand::SendSoftKey(keys.clone())))
+    }
+
+    fn send_keys(&self, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = s.link_up;
+        let primary: Vec<(String, &SoftKeyEntry)> = copy::PRIMARY_SOFT_KEYS
+            .iter()
+            .filter_map(|(lbl, shown)| self.soft.iter().find(|k| k.label == *lbl).map(|k| (shown.to_string(), k)))
+            .collect();
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .py(px(20.))
+            .child(widgets::heading("Send keys", p))
+            .child(
+                div()
+                    .mt(px(2.))
+                    .text_size(px(size::SMALL))
+                    .text_color(p.muted)
+                    .child("Sends a key combination once, without taking control."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .mt(px(12.))
+                    .children(primary.iter().map(|(shown, k)| self.soft_button(SharedString::from(format!("sk-{}", k.label)), shown, k, on))),
+            );
+        let open = self.more_keys;
+        col = col.child(
+            div().flex().mt(px(10.)).ml(px(-8.)).child(
+                Button::new("more-keys")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }))
+                    .label("More keys")
+                    .aria_expanded(open)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.more_keys = !this.more_keys;
+                        cx.notify();
+                    })),
+            ),
+        );
+        if open {
+            let shown: Vec<&str> = copy::PRIMARY_SOFT_KEYS.iter().map(|(l, _)| *l).collect();
+            for g in &self.groups {
+                let keys: Vec<&SoftKeyEntry> =
+                    self.soft.iter().filter(|k| &k.group == g && !shown.contains(&k.label.as_str())).collect();
+                if keys.is_empty() {
+                    continue;
+                }
+                let title = if g == "System" { "More system keys".to_string() } else { g.clone() };
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .mt(px(14.))
+                        .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(title))
+                        .child(div().flex().flex_wrap().gap(px(6.)).children(keys.into_iter().map(|k| {
+                            self.soft_button(SharedString::from(format!("sk-{}", k.label)), &k.label, k, on)
+                        }))),
+                );
+            }
+        }
+        col
+    }
+
+    fn macros(&mut self, s: &UiState, p: &Palette, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let target = s.target.clone().unwrap_or_else(|| "this receiver".into());
+        let busy = s.macro_progress.is_some();
+        let mut col = div().flex().flex_col().pt(px(20.)).child(widgets::heading("Macros", p));
+        if s.macros.is_empty() {
+            col = col.child(
+                div()
+                    .mt(px(6.))
+                    .text_color(p.muted)
+                    .child(format!("No macros for {target}. Add them to macros.toml in the config folder.")),
             );
         }
+        let mut list = div().flex().flex_col().mt(px(8.));
+        for (i, m) in s.macros.iter().enumerate() {
+            if i > 0 {
+                list = list.child(div().h(px(1.)).bg(p.hairline));
+            }
+            list = list.child(self.macro_row(i, m, s, p, cx));
+        }
+        col = col.child(list);
 
-        // Receiver row.
-        section(ui, "Receiver");
-        ui.horizontal_wrapped(|ui| {
-            let current = s.target.clone().unwrap_or_else(|| "choose…".into());
-            egui::ComboBox::from_id_salt("receiver").selected_text(current).width(220.0).show_ui(ui, |ui| {
-                for r in &s.receivers {
-                    let range = match (r.in_range, r.rssi) {
-                        (true, Some(v)) => format!("  ● in range ({v} dBm)"),
-                        (true, None) => "  ● in range".into(),
-                        (false, _) => String::new(),
-                    };
-                    let label = format!("{}  [{}]{range}", r.name, r.layout.name());
-                    if ui.selectable_label(r.selected, label).clicked() {
-                        self.send(UiCommand::SelectReceiver(r.dev_id));
-                    }
-                }
-                if s.receivers.is_empty() {
-                    ui.label("No receivers. Provision one with `hidcast flash`.");
-                }
-            });
-            if ui.add_enabled(!s.scanning, egui::Button::new("Rescan")).clicked() {
-                self.send(UiCommand::Rescan);
-            }
-            if s.scanning {
-                ui.spinner();
-            }
-            if ui.add_enabled(s.link_up, egui::Button::new("Identify")).on_hover_text("Blink the receiver's LED").clicked() {
-                self.send(UiCommand::Identify);
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let link = if s.link_up {
-                "Link: connected".to_string()
-            } else if s.target.is_some() {
-                match &s.link_detail {
-                    Some(d) => format!("Link: down ({d})"),
-                    None => "Link: connecting…".into(),
-                }
-            } else {
-                "Link: —".into()
-            };
-            ui.label(link);
-            if let Some(r) = s.rssi {
-                ui.label(format!("· signal {r} dBm (last scan)"));
-            }
-            ui.label(format!("· layout {}", s.layout.name()));
-        });
-        ui.horizontal(|ui| {
-            use hidcast_proto::hid::led as l;
-            ui.label("Target LEDs:");
-            let bit = |b: u8| s.leds.map(|v| v & b != 0);
-            led(ui, "Caps", bit(l::CAPS_LOCK));
-            led(ui, "Num", bit(l::NUM_LOCK));
-            led(ui, "Scroll", bit(l::SCROLL_LOCK));
-            if let Some(u) = s.usb {
-                let mut v = Vec::new();
-                if !u.usb_configured {
-                    v.push("USB not configured");
-                }
-                if u.usb_suspended {
-                    v.push("target asleep (USB suspended)");
-                }
-                if u.boot_protocol {
-                    v.push("boot protocol (BIOS)");
-                }
-                if !v.is_empty() {
-                    ui.label(RichText::new(v.join(" · ")).color(ui.visuals().warn_fg_color));
-                }
-            }
-            if let Some(v) = s.leds {
-                ui.label(RichText::new(leds_text(v)).weak().small());
-            }
-        });
-        if !s.others_in_range.is_empty() {
-            ui.label(RichText::new(format!("Other receivers nearby: {}", s.others_in_range.join(", "))).weak());
-        }
+        let view = cx.entity().downgrade();
+        col.child(
+            div().mt(px(14.)).flex().items_center().gap(px(12.)).child(
+                Button::new("type-clipboard")
+                    .outline()
+                    .small()
+                    .label("Type clipboard…")
+                    .disabled(!s.link_up || busy)
+                    .tooltip("Type this computer's clipboard text on the target, as keystrokes")
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| this.open_clipboard(None, window, cx));
+                    }),
+            ),
+        )
+    }
 
-        // The big button.
-        ui.add_space(8.0);
-        let target = s.target.clone().unwrap_or_else(|| "target".into());
-        let captured = banner::is_captured(&s.phase);
-        let can_capture = s.capture.running && s.link_up && !captured;
-        let (label, fill) = if captured {
-            ("Release (back to this computer)".to_string(), c32(Tone::Released.colours().0))
-        } else {
-            (format!("Control {target}"), c32(Tone::Captured.colours().0))
-        };
-        let btn = egui::Button::new(RichText::new(label).size(20.0).strong().color(Color32::WHITE))
-            .fill(fill)
-            .min_size(Vec2::new(ui.available_width().min(460.0), 48.0));
-        let r = ui.add_enabled(captured || can_capture, btn);
-        let r = if captured || can_capture {
-            r.on_hover_text(format!("Same as {}", s.hotkey_text))
-        } else if !s.capture.running {
-            r.on_disabled_hover_text("Input capture isn't available (see permissions above)")
-        } else {
-            r.on_disabled_hover_text("Not connected to the receiver")
-        };
-        if r.clicked() {
-            self.send(if captured { UiCommand::Release } else { UiCommand::Capture });
-        }
-        ui.label(RichText::new(format!("Hotkey: {} · emergency: {}", s.hotkey_text, s.emergency_text)).weak());
-
-        // Soft keys.
-        section(ui, "Soft keys");
-        ui.label(RichText::new("Send a key combination to the target without capturing (for keys this computer keeps for itself).").weak());
-        for g in &self.groups {
-            let g = g.as_str();
-            let open = g == "System";
-            egui::CollapsingHeader::new(g).default_open(open).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for k in self.soft.iter().filter(|k| k.group == g) {
-                        if ui.add_enabled(s.link_up, egui::Button::new(&k.label)).clicked() {
-                            self.send(UiCommand::SendSoftKey(k.chord.clone()));
-                        }
-                    }
-                });
-            });
-        }
-
-        // Macros + clipboard.
-        section(ui, &format!("Macros for {target}"));
-        if let Some(p) = &s.macro_progress {
-            ui.horizontal(|ui| {
-                let f = if p.total == 0 { 0.0 } else { p.done as f32 / p.total as f32 };
-                ui.add(egui::ProgressBar::new(f).desired_width(300.0).text(format!("{} {}/{}", p.name, p.done, p.total)));
-                if ui.button("Cancel").clicked() {
-                    self.send(UiCommand::CancelMacro);
-                }
-            });
-        }
-        if s.macros.is_empty() {
-            ui.label(RichText::new("No macros configured for this target.").weak());
-        }
+    fn macro_row(&self, i: usize, m: &MacroView, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = s.macro_progress.as_ref().filter(|pr| pr.name == m.name);
         let busy = s.macro_progress.is_some();
-        egui::Grid::new("macros").num_columns(3).striped(true).show(ui, |ui| {
-            for m in &s.macros {
-                let slot = m.slot.map(|n| format!("cmd {n}")).unwrap_or_default();
-                ui.label(&m.name).on_hover_text(m.description.join("\n"));
-                ui.label(RichText::new(slot).weak());
-                let hover = match &m.problem {
-                    Some(p) => format!("Can't run on this target: {p}"),
-                    None => m.description.join("\n"),
-                };
-                let ok = s.link_up && !busy && m.problem.is_none();
-                if ui.add_enabled(ok, egui::Button::new("Run")).on_hover_text(&hover).on_disabled_hover_text(&hover).clicked() {
-                    if m.needs_confirm {
-                        self.confirm = Some(m.name.clone());
-                    } else {
-                        self.send(UiCommand::RunMacro(m.name.clone()));
-                    }
-                }
-                ui.end_row();
-            }
-        });
-        ui.add_space(4.0);
-        if ui
-            .add_enabled(s.link_up && !busy, egui::Button::new("Type clipboard…"))
-            .on_hover_text("Type this computer's clipboard text on the target as keystrokes")
-            .clicked()
-        {
-            let text = arboard::Clipboard::new().and_then(|mut c| c.get_text());
-            self.clip = Some(match text {
-                Ok(t) => {
-                    let error = s.layout.strokes(&t).err().map(|e| {
-                        format!("Can't type this on a {} keyboard: {e}. Nothing will be sent.", s.layout.name())
-                    });
-                    ClipDialog { text: t, error }
-                }
-                Err(e) => ClipDialog { text: String::new(), error: Some(format!("No text on the clipboard ({e}).")) },
+        let compact = s.hotkey_caps.compact();
+        let mut row = div()
+            .id(("macro", i))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .min_h(px(44.))
+            .child(div().flex_1().min_w_0().truncate().child(m.name.clone()))
+            .when_some(m.slot, |d, n| {
+                d.child(
+                    div()
+                        .id(("slot", i))
+                        .flex()
+                        .gap(px(3.))
+                        .child(keycap(compact.clone(), CapSize::Small, CapOn::Surface, p))
+                        .child(keycap(n.to_string(), CapSize::Small, CapOn::Surface, p))
+                        .tooltip(move |window, cx| Tooltip::new(format!("Command layer: the shortcut, then {n}")).build(window, cx)),
+                )
             });
-        }
-    }
-
-    fn footer(&mut self, ui: &mut egui::Ui, s: &UiState) {
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.muted, "Mute sounds");
-            ui.separator();
-            ui.label(RichText::new(format!("capture: {}", if s.capture.running { s.capture.backend.as_str() } else { "off" })).weak());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("Closing this window quits HIDCast and releases everything.").weak().small());
-            });
-        });
-        if let Some(e) = &s.last_error {
-            ui.horizontal(|ui| {
-                ui.colored_label(ui.visuals().error_fg_color, e);
-                if ui.small_button("Dismiss").clicked() {
-                    self.send(UiCommand::ClearError);
-                }
-            });
-        }
-        egui::CollapsingHeader::new("Activity").default_open(false).show(ui, |ui| {
-            egui::ScrollArea::vertical().max_height(140.0).stick_to_bottom(true).show(ui, |ui| {
-                for n in &self.log {
-                    if n.warn {
-                        ui.colored_label(ui.visuals().warn_fg_color, &n.text);
-                    } else {
-                        ui.label(RichText::new(&n.text).monospace().small());
-                    }
-                }
-            });
-        });
-    }
-
-    fn dialogs(&mut self, ctx: &egui::Context, s: &UiState) {
-        // A command-layer macro asked for confirmation.
-        if self.confirm.is_none()
-            && let Some(n) = &s.confirm_request
-        {
-            self.confirm = Some(n.clone());
-        }
-        if let Some(name) = self.confirm.clone() {
-            let desc = s.macros.iter().find(|m| m.name == name).map(|m| m.description.clone()).unwrap_or_default();
-            let mut open = true;
-            let mut decided = None;
-            egui::Window::new(format!("Run “{name}”?"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.label(format!("This sends to {}:", s.target.as_deref().unwrap_or("the target")));
-                    for d in &desc {
-                        ui.label(RichText::new(format!("  {d}")).monospace());
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button(RichText::new("Run").strong()).clicked() {
-                            decided = Some(true);
+        if let Some(pr) = running {
+            let f = if pr.total == 0 { 0. } else { pr.done as f32 / pr.total as f32 };
+            let cmd = self.cmd.clone();
+            row = row
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .w(px(96.))
+                        .child(div().flex_1().h(px(4.)).rounded_full().bg(p.hairline).child(div().h_full().rounded_full().bg(p.text).w(relative(f))))
+                        .child(div().text_size(px(size::SMALL)).text_color(p.muted).font_features(theme::tabular()).child(format!("{}/{}", pr.done, pr.total))),
+                )
+                .child(Button::new(("cancel", i)).outline().small().label("Cancel").on_click(move |_, _, _| cmd.send(UiCommand::CancelMacro)));
+        } else {
+            let tip = match &m.problem {
+                Some(pr) => format!("Can't run on this target: {pr}"),
+                None => m.description.join("\n"),
+            };
+            let ok = s.link_up && !busy && m.problem.is_none();
+            let name = m.name.clone();
+            let confirm = m.needs_confirm;
+            let view = cx.entity().downgrade();
+            let cmd = self.cmd.clone();
+            row = row.child(
+                Button::new(("run", i))
+                    .outline()
+                    .small()
+                    .label("Run")
+                    .disabled(!ok)
+                    .tooltip(tip)
+                    .on_click(move |_, window, cx| {
+                        if confirm {
+                            let n = name.clone();
+                            let _ = view.update(cx, |this, cx| this.open_confirm(n, false, window, cx));
+                        } else {
+                            cmd.send(UiCommand::RunMacro(name.clone()));
                         }
-                        if ui.button("Cancel").clicked() {
-                            decided = Some(false);
-                        }
-                    });
-                });
-            if !open {
-                decided = Some(false);
-            }
-            if let Some(run) = decided {
-                if run {
-                    self.send(UiCommand::RunMacro(name));
-                } else {
-                    self.send(UiCommand::DismissConfirm);
-                }
-                self.confirm = None;
-            }
+                    }),
+            );
         }
-
-        if let Some(clip) = &self.clip {
-            let mut open = true;
-            let mut send = false;
-            let mut close = false;
-            egui::Window::new("Type clipboard")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    let n = clip.text.chars().count();
-                    let preview: String = clip.text.chars().take(PREVIEW_CHARS).collect();
-                    let preview = preview.replace('\n', "⏎").replace('\t', "⇥");
-                    ui.label(format!("{n} character(s) on the clipboard:"));
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.label(RichText::new(format!("{preview}{}", if n > PREVIEW_CHARS { "…" } else { "" })).monospace());
-                    });
-                    ui.label(format!("Target layout: {}.", s.layout.name()));
-                    if let Some(e) = &clip.error {
-                        ui.colored_label(ui.visuals().error_fg_color, e);
-                    }
-                    ui.horizontal(|ui| {
-                        let ok = clip.error.is_none() && n > 0;
-                        if ui.add_enabled(ok, egui::Button::new(RichText::new("Type it on the target").strong())).clicked() {
-                            send = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            if send {
-                self.send(UiCommand::TypeClipboard(clip.text.clone()));
-            }
-            if send || close || !open {
-                self.clip = None;
-            }
-        }
+        row
     }
 }
 
-// ------------------------------------------------------------- permissions ---
+// ----------------------------------------------------------------- dialogs ---
+
+impl HidcastView {
+    /// "Run “Login” on bench-1?" `from_controller`: the command layer asked.
+    fn open_confirm(&mut self, name: String, from_controller: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirming = Some(name.clone());
+        let s = &self.state;
+        let steps = s.macros.iter().find(|m| m.name == name).map(|m| m.description.clone()).unwrap_or_default();
+        let target = s.target.clone().unwrap_or_else(|| "the target".into());
+        let p = Palette::get(cx);
+        let cmd = self.cmd.clone();
+        let view = cx.entity().downgrade();
+        let decided = Rc::new(std::cell::Cell::new(false));
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (c1, c2, c3) = (cmd.clone(), cmd.clone(), cmd.clone());
+            let (v1, v2, v3) = (view.clone(), view.clone(), view.clone());
+            let (n1, d1, d2, d3) = (name.clone(), decided.clone(), decided.clone(), decided.clone());
+            dialog
+                .w(px(420.))
+                .bg(p.raised)
+                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child(format!("Run “{name}” on {target}?")))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(div().text_color(p.muted).child("It sends these steps, in order:"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .p(px(12.))
+                                .rounded(px(8.))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.hairline)
+                                .font_family(mono_font())
+                                .text_size(px(size::SMALL))
+                                .children(steps.iter().map(|st| div().child(st.clone()))),
+                        ),
+                )
+                .on_close(move |_, _, cx| {
+                    if !d3.get() && from_controller {
+                        c3.send(UiCommand::DismissConfirm);
+                    }
+                    let _ = v3.update(cx, |this, _| this.confirming = None);
+                })
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(Button::new("confirm-cancel").label("Cancel").on_click(move |_, window, cx| {
+                            d1.set(true);
+                            if from_controller {
+                                c1.send(UiCommand::DismissConfirm);
+                            }
+                            let _ = v1.update(cx, |this, _| this.confirming = None);
+                            window.close_dialog(cx);
+                        }))
+                        .child(Button::new("confirm-run").primary().label("Run").on_click(move |_, window, cx| {
+                            d2.set(true);
+                            c2.send(UiCommand::RunMacro(n1.clone()));
+                            let _ = v2.update(cx, |this, _| this.confirming = None);
+                            window.close_dialog(cx);
+                        })),
+                )
+        });
+    }
+
+    /// "Type clipboard…": preview, layout, character count. `text` = canned (shots).
+    fn open_clipboard(&mut self, text: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.or_else(|| cx.read_from_clipboard().and_then(|i| i.text()));
+        let s = &self.state;
+        let layout = s.layout;
+        let target = s.target.clone().unwrap_or_else(|| "the target".into());
+        let (text, error) = match text {
+            Some(t) if !t.is_empty() => {
+                let err = layout.strokes(&t).err().map(|e| {
+                    format!("Can't type this with the {} layout: {e}. Nothing will be sent.", layout.name())
+                });
+                (t, err)
+            }
+            _ => (String::new(), Some("The clipboard has no text. Copy some text, then try again.".to_string())),
+        };
+        let n = text.chars().count();
+        let mut preview: String = text.chars().take(PREVIEW_CHARS).collect();
+        if n > PREVIEW_CHARS {
+            preview.push('…');
+        }
+        let preview = preview.replace('\t', "⇥ ").replace('\n', "⏎\n");
+        let p = Palette::get(cx);
+        let cmd = self.cmd.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let c = cmd.clone();
+            let t = text.clone();
+            let ok = error.is_none() && n > 0;
+            dialog
+                .w(px(440.))
+                .bg(p.raised)
+                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child(format!("Type clipboard on {target}")))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .when(n > 0, |d| {
+                            d.child(
+                                div()
+                                    .id("clip-preview")
+                                    .max_h(px(160.))
+                                    .overflow_y_scroll()
+                                    .p(px(12.))
+                                    .rounded(px(8.))
+                                    .bg(p.surface)
+                                    .border_1()
+                                    .border_color(p.hairline)
+                                    .font_family(mono_font())
+                                    .text_size(px(size::SMALL))
+                                    .child(preview.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_color(p.muted)
+                                .font_features(theme::tabular())
+                                .child(format!("{n} characters, typed with the {} layout.", layout.name())),
+                        )
+                        .when_some(error.clone(), |d, e| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.))
+                                    .child(Icon::new(IconName::CircleAlert).size(px(15.)).text_color(theme::red()))
+                                    .child(div().flex_1().child(e)),
+                            )
+                        }),
+                )
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(Button::new("clip-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("clip-type").primary().label(format!("Type on {target}")).disabled(!ok).on_click(move |_, window, cx| {
+                            c.send(UiCommand::TypeClipboard(t.clone()));
+                            window.close_dialog(cx);
+                        })),
+                )
+        });
+    }
+}
+
+fn mono_font() -> SharedString {
+    if cfg!(target_os = "macos") {
+        "Menlo".into()
+    } else if cfg!(windows) {
+        "Consolas".into()
+    } else {
+        "DejaVu Sans Mono".into()
+    }
+}
+
+// ------------------------------------------------------------ other screens ---
 
 const PREFS_LISTEN: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent";
 const PREFS_AX: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
-fn open_url(url: &str) {
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(not(target_os = "macos"))]
-    let _ = url;
+impl HidcastView {
+    fn permissions(&self, s: &UiState, p: &Palette, _cx: &mut Context<Self>) -> impl IntoElement {
+        let mac = s.platform == KeyPlatform::Mac;
+        // (title, body, optional (button label, settings URL))
+        type Step = (String, String, Option<(&'static str, &'static str)>);
+        let mut steps: Vec<Step> = Vec::new();
+        let who = "Switch on HIDCast, or the terminal app you started it from.";
+        if s.capture.permissions.contains(&PermissionProblem::InputMonitoring) {
+            steps.push(("Allow Input Monitoring".into(), who.into(), Some(("Open Input Monitoring settings", PREFS_LISTEN))));
+        }
+        if s.capture.permissions.contains(&PermissionProblem::Accessibility) {
+            steps.push(("Allow Accessibility".into(), who.into(), Some(("Open Accessibility settings", PREFS_AX))));
+        }
+        for pr in &s.capture.permissions {
+            if let PermissionProblem::Other(t) = pr {
+                steps.push(("Give HIDCast access to input devices".into(), t.clone(), None));
+            }
+        }
+        let n = steps.len() + 1;
+        let cmd = self.cmd.clone();
+        let host = copy::host(s.platform);
+        let num = |i: usize| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(24.))
+                .rounded_full()
+                .border_1()
+                .border_color(p.cap_edge)
+                .text_size(px(size::SMALL))
+                .font_weight(FontWeight::SEMIBOLD)
+                .font_features(theme::tabular())
+                .child(i.to_string())
+        };
+        let mut list = div().flex().flex_col().gap(px(20.)).mt(px(24.));
+        for (i, (title, body, action)) in steps.into_iter().enumerate() {
+            list = list.child(
+                div().flex().gap(px(14.)).child(num(i + 1)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(size::HEADING)).child(title))
+                        .child(div().text_color(p.muted).child(body))
+                        .when_some(action, |d, (label, url)| {
+                            d.child(div().flex().mt(px(8.)).child(
+                                Button::new(SharedString::from(label)).outline().small().label(label).on_click(move |_, _, cx| cx.open_url(url)),
+                            ))
+                        }),
+                ),
+            );
+        }
+        list = list.child(
+            div().flex().gap(px(14.)).child(num(n)).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(size::HEADING)).child("Check again"))
+                    .child(div().text_color(p.muted).child(if mac {
+                        "If HIDCast still can't see the keyboard, quit and reopen it. macOS applies some changes only after a restart."
+                    } else {
+                        "If it still fails, quit and reopen HIDCast."
+                    }))
+                    .child(div().flex().mt(px(8.)).child(
+                        Button::new("recheck").primary().label("Check again").on_click(move |_, _, _| cmd.send(UiCommand::RecheckPermissions)),
+                    )),
+            ),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .px(px(28.))
+            .pt(px(20.))
+            .pb(px(24.))
+            .child(div().text_size(px(size::TITLE)).font_weight(FontWeight::SEMIBOLD).line_height(relative(1.2)).child("Allow HIDCast to use the keyboard and mouse"))
+            .child(div().mt(px(6.)).text_color(p.muted).child(format!(
+                "To send your keyboard and mouse to a receiver, HIDCast needs these permissions. Until then, they stay with {host}."
+            )))
+            .child(list)
+    }
+
+    fn empty(&self, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let host = copy::host(s.platform);
+        let view = cx.entity().downgrade();
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .px(px(40.))
+            .pt(px(72.))
+            .pb(px(24.))
+            .child(img(assets::mark(p.dark)).size(px(56.)))
+            .child(div().mt(px(20.)).text_size(px(size::TITLE)).font_weight(FontWeight::SEMIBOLD).child("No receivers yet"))
+            .child(
+                div()
+                    .mt(px(8.))
+                    .max_w(px(360.))
+                    .text_center()
+                    .text_color(p.muted)
+                    .child(format!("A receiver is the HIDCast USB dongle. Plug it into {host} and run hidcast flash to set it up, then plug it into the computer you want to control.")),
+            )
+            .child(div().flex().mt(px(24.)).child(Button::new("setup").primary().large().label("Set up a receiver").on_click(move |_, window, cx| {
+                let _ = view.update(cx, |this, cx| this.open_setup(window, cx));
+            })))
+    }
+
+    fn open_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let p = Palette::get(cx);
+        let cmd = self.cmd.clone();
+        let host = copy::host(self.state.platform);
+        window.open_dialog(cx, move |dialog, _, _| {
+            let c = cmd.clone();
+            let step = |n: &'static str, body: AnyElement| {
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(div().w(px(16.)).flex_none().text_color(p.muted).font_features(theme::tabular()).child(n))
+                    .child(div().flex_1().child(body))
+            };
+            dialog
+                .w(px(440.))
+                .bg(p.raised)
+                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("Set up a receiver"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(step("1", div().child(format!("Plug the receiver into a USB port on {host}.")).into_any_element()))
+                        .child(step(
+                            "2",
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child("In a terminal, run:")
+                                .child(
+                                    div()
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded(px(6.))
+                                        .bg(p.surface)
+                                        .border_1()
+                                        .border_color(p.hairline)
+                                        .font_family(mono_font())
+                                        .child("hidcast flash"),
+                                )
+                                .into_any_element(),
+                        ))
+                        .child(step("3", div().child("Move it to the computer you want to control. It appears here.").into_any_element())),
+                )
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(Button::new("copy-cmd").label("Copy command").on_click(|_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string("hidcast flash".into()))
+                        }))
+                        .child(Button::new("setup-done").primary().label("Search again").on_click(move |_, window, cx| {
+                            c.send(UiCommand::Rescan);
+                            window.close_dialog(cx);
+                        })),
+                )
+        });
+    }
 }
 
-fn permissions_ui(ui: &mut egui::Ui, s: &UiState, mut send: impl FnMut(UiCommand)) {
-    egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new("HIDCast needs permission to capture your keyboard and mouse").size(18.0).strong());
-        ui.label("Until then, capture is off: the hotkey and the Control button do nothing. Soft keys still work.");
-        let mac = s.capture.permissions.iter().any(|p| matches!(p, PermissionProblem::InputMonitoring | PermissionProblem::Accessibility));
-        if mac {
-            let who = "this app (or the terminal you started it from, e.g. Terminal or iTerm)";
-            ui.label("1. Open System Settings → Privacy & Security.");
-            let mut step = 2;
-            if s.capture.permissions.contains(&PermissionProblem::InputMonitoring) {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("{step}. Under Input Monitoring, switch on {who}."));
-                    if ui.button("Open Input Monitoring").clicked() {
-                        open_url(PREFS_LISTEN);
-                    }
-                });
-                step += 1;
-            }
-            if s.capture.permissions.contains(&PermissionProblem::Accessibility) {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("{step}. Under Accessibility, switch on {who}."));
-                    if ui.button("Open Accessibility").clicked() {
-                        open_url(PREFS_AX);
-                    }
-                });
-                step += 1;
-            }
-            ui.label(format!("{step}. Click Re-check. If it still fails, quit HIDCast and start it again (macOS applies some grants only on restart)."));
-        }
-        for p in &s.capture.permissions {
-            if let PermissionProblem::Other(t) = p {
-                ui.label(t);
+// ------------------------------------------------------------------ footer ---
+
+impl HidcastView {
+    fn footer(&self, s: &UiState, p: &Palette) -> impl IntoElement {
+        use hidcast_proto::hid::led as l;
+        let bit = |b: u8| s.leds.map(|v| v & b != 0);
+        let mut usb = Vec::new();
+        if let Some(u) = s.usb {
+            if !u.usb_configured {
+                usb.push("Target not ready");
+            } else if u.usb_suspended {
+                usb.push("Target asleep");
+            } else if u.boot_protocol {
+                usb.push("BIOS mode");
             }
         }
-        if ui.button(RichText::new("Re-check").strong()).clicked() {
-            send(UiCommand::RecheckPermissions);
-        }
-    });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(14.))
+            .h(px(34.))
+            .px(px(16.))
+            .border_t_1()
+            .border_color(p.hairline)
+            .text_size(px(size::SMALL))
+            .text_color(p.muted)
+            .when(s.target.is_some(), |d| {
+                d.child(widgets::lamp("Caps", bit(l::CAPS_LOCK), p))
+                    .child(widgets::lamp("Num", bit(l::NUM_LOCK), p))
+                    .child(widgets::lamp("Scroll", bit(l::SCROLL_LOCK), p))
+                    .children(usb.into_iter().map(|t| div().child(t)))
+            })
+            .child(div().flex_1())
+            .when(s.target.is_some(), |d| d.child(div().child(s.layout.name().to_string())))
+            .child(div().font_features(theme::tabular()).child(format!("HIDCast {}", env!("CARGO_PKG_VERSION"))))
+    }
 }

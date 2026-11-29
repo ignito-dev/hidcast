@@ -1,0 +1,220 @@
+//! Words for the app window (and later the mobile apps): plain, active,
+//! from the user's side. No UI toolkit types. [`super::banner`] keeps the
+//! older banner wording that the CLI front-end uses.
+//!
+//! Vocabulary: "receiver" (the dongle), "this Mac" / "this computer" (the
+//! host), "control" (where the keyboard and mouse go). The same two verbs
+//! everywhere: "Take control" and "Return control".
+
+use hidcast_capture::HotkeyConfig;
+
+use super::{KeyPlatform, Phase, UiState, banner};
+
+pub const TAKE_CONTROL: &str = "Take control";
+pub const RETURN_CONTROL: &str = "Return control";
+
+/// The grab toggle as keycaps: `["Right ⌥", "Right ⌥"]` for a double tap,
+/// `["Ctrl", "Alt", "Space"]` for a chord.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct HotkeyCaps {
+    pub keys: Vec<String>,
+    /// Press the (single) key twice; `keys` then holds it twice.
+    pub double_tap: bool,
+}
+
+impl HotkeyCaps {
+    /// One compact cap for tight spots (macro slots): "⌥⌥", "Alt Alt", "Ctrl+Alt+Space".
+    pub fn compact(&self) -> String {
+        if self.double_tap {
+            let k = self.keys.first().map(String::as_str).unwrap_or("");
+            let sym = k.strip_prefix("Right ").or_else(|| k.strip_prefix("Left ")).unwrap_or(k);
+            if sym.chars().count() == 1 { format!("{sym}{sym}") } else { format!("{sym} {sym}") }
+        } else {
+            self.keys.join("+")
+        }
+    }
+}
+
+/// One key name as printed on a keycap.
+pub fn cap_label(token: &str, p: KeyPlatform) -> String {
+    let long = banner::key_label(token, p);
+    if p == KeyPlatform::Mac {
+        for word in [" Option", " Control", " Command", " Shift"] {
+            if let Some(s) = long.strip_suffix(word) {
+                return s.to_string();
+            }
+        }
+    }
+    long
+}
+
+pub fn hotkey_caps(h: &HotkeyConfig, p: KeyPlatform) -> HotkeyCaps {
+    let raw = h.to_string();
+    match raw.strip_prefix("double-tap ") {
+        Some(key) => {
+            let k = cap_label(key, p);
+            HotkeyCaps { keys: vec![k.clone(), k], double_tap: true }
+        }
+        None => HotkeyCaps { keys: raw.split('+').map(|t| cap_label(t, p)).collect(), double_tap: false },
+    }
+}
+
+/// "this Mac" / "this computer" (lower case, for the middle of a sentence).
+pub fn host(p: KeyPlatform) -> &'static str {
+    if p == KeyPlatform::Mac { "this Mac" } else { "this computer" }
+}
+
+/// "This Mac" / "This computer" (route diagram node).
+pub fn host_title(p: KeyPlatform) -> &'static str {
+    if p == KeyPlatform::Mac { "This Mac" } else { "This computer" }
+}
+
+/// The Shift key cap ("⇧" / "Shift").
+pub fn shift_cap(p: KeyPlatform) -> &'static str {
+    if p == KeyPlatform::Mac { "⇧" } else { "Shift" }
+}
+
+fn target(s: &UiState) -> &str {
+    s.target.as_deref().unwrap_or("the receiver")
+}
+
+/// The hero line: where the keyboard and mouse go right now.
+pub fn input_location(s: &UiState) -> String {
+    let at = if banner::is_captured(&s.phase) { target(s) } else { host(s.platform) };
+    format!("Keyboard and mouse: {at}")
+}
+
+/// The quiet line under the hero, or `None`.
+pub fn link_line(s: &UiState) -> Option<String> {
+    let t = target(s);
+    Some(match &s.phase {
+        Phase::NoReceivers if s.receivers.is_empty() => return None,
+        Phase::NoReceivers => "Choose a receiver to control.".into(),
+        Phase::Searching => match &s.link_detail {
+            Some(d) => format!("Looking for {t}. Last try: {d}."),
+            None => format!("Looking for {t}. Check that it is plugged in and nearby."),
+        },
+        Phase::Connecting => format!("Connecting to {t}…"),
+        Phase::Released | Phase::AutoReleased { .. } => format!("Connected to {t}."),
+        Phase::Captured | Phase::CommandLayer if !s.link_up => {
+            format!("Bluetooth link lost. Control returns to {} in 2 s unless it reconnects.", host(s.platform))
+        }
+        Phase::Captured => format!("Everything you type goes to {t}."),
+        Phase::CommandLayer => "Command layer: press one key.".into(),
+    })
+}
+
+/// Why the grab ended on its own, as a full sentence.
+pub fn auto_release_text(reason: &str, p: KeyPlatform) -> String {
+    let what = match reason {
+        "the link to the receiver was lost" => "Bluetooth link lost".to_string(),
+        "maximum capture time reached" => "The time limit for control ran out".to_string(),
+        "the OS turned input capture off" => {
+            if p == KeyPlatform::Mac { "macOS turned input capture off".into() } else { "The system turned input capture off".into() }
+        }
+        r if r.starts_with("emergency release") => "Emergency release (both Shift keys held)".to_string(),
+        r if r.starts_with("released by HIDCast") => "HIDCast stopped control (screen locked, an error, or quitting)".into(),
+        r => {
+            let mut c = r.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+        }
+    };
+    format!("{what}, so control returned to {}.", host(p))
+}
+
+/// Window title: "HIDCast" or "HIDCast: controlling bench-1".
+pub fn window_title(s: &UiState) -> String {
+    if banner::is_captured(&s.phase) { format!("HIDCast: controlling {}", target(s)) } else { "HIDCast".into() }
+}
+
+/// Command-layer keys: (cap, what it does).
+pub fn command_keys(s: &UiState) -> Vec<(String, String)> {
+    let del = if s.platform == KeyPlatform::Mac { "⌫" } else { "Del" };
+    vec![
+        (del.to_string(), "Ctrl+Alt+Del".to_string()),
+        ("L".to_string(), "Lock".to_string()),
+        ("1–9".to_string(), "Run a macro".to_string()),
+        ("Esc".to_string(), RETURN_CONTROL.to_string()),
+    ]
+}
+
+/// Overlay pill: the words before the keycaps.
+pub fn overlay_lead(s: &UiState) -> Option<String> {
+    match s.phase {
+        Phase::Captured => Some(format!("Controlling {}. {RETURN_CONTROL}:", target(s))),
+        Phase::CommandLayer => Some(format!("{}: press one key", target(s))),
+        _ => None,
+    }
+}
+
+/// Soft keys shown without opening "More keys", by panel label, with the
+/// label to show.
+pub const PRIMARY_SOFT_KEYS: [(&str, &str); 5] = [
+    ("Ctrl+Alt+Del", "Ctrl+Alt+Del"),
+    ("Win+L", "Win+L"),
+    ("Win+R", "Win+R"),
+    ("Ctrl+Shift+Esc", "Task Manager"),
+    ("Alt+Tab", "Alt+Tab"),
+];
+
+/// Signal strength 0–4 from a scan RSSI (`None` = unknown).
+pub fn signal_bars(rssi: Option<i16>) -> Option<u8> {
+    rssi.map(|r| match r {
+        r if r >= -60 => 4,
+        r if r >= -70 => 3,
+        r if r >= -80 => 2,
+        _ => 1,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn st(phase: Phase, p: KeyPlatform) -> UiState {
+        UiState { phase, target: Some("bench-1".into()), link_up: true, platform: p, ..UiState::default() }
+    }
+
+    #[test]
+    fn caps() {
+        let h = HotkeyConfig::default();
+        let m = hotkey_caps(&h, KeyPlatform::Mac);
+        assert_eq!(m.keys, ["Right ⌥", "Right ⌥"]);
+        assert!(m.double_tap);
+        assert_eq!(m.compact(), "⌥⌥");
+        let o = hotkey_caps(&h, KeyPlatform::Other);
+        assert_eq!(o.keys, ["Right Alt", "Right Alt"]);
+        assert_eq!(o.compact(), "Alt Alt");
+        let c = hotkey_caps(&HotkeyConfig::parse("Ctrl+Alt+Space").unwrap(), KeyPlatform::Mac);
+        assert_eq!(c.keys, ["⌃", "⌥", "Space"]);
+        assert_eq!(c.compact(), "⌃+⌥+Space");
+    }
+
+    #[test]
+    fn sentences() {
+        let r = st(Phase::Released, KeyPlatform::Mac);
+        assert_eq!(input_location(&r), "Keyboard and mouse: this Mac");
+        assert_eq!(window_title(&r), "HIDCast");
+        let c = st(Phase::Captured, KeyPlatform::Other);
+        assert_eq!(input_location(&c), "Keyboard and mouse: bench-1");
+        assert_eq!(window_title(&c), "HIDCast: controlling bench-1");
+        assert_eq!(overlay_lead(&c).unwrap(), "Controlling bench-1. Return control:");
+        assert!(overlay_lead(&r).is_none());
+        assert_eq!(
+            auto_release_text("the link to the receiver was lost", KeyPlatform::Mac),
+            "Bluetooth link lost, so control returned to this Mac."
+        );
+        assert!(auto_release_text("something new", KeyPlatform::Other).starts_with("Something new, so"));
+        let mut down = c.clone();
+        down.link_up = false;
+        assert!(link_line(&down).unwrap().contains("link lost"));
+    }
+
+    #[test]
+    fn bars() {
+        assert_eq!(signal_bars(Some(-58)), Some(4));
+        assert_eq!(signal_bars(Some(-75)), Some(2));
+        assert_eq!(signal_bars(Some(-95)), Some(1));
+        assert_eq!(signal_bars(None), None);
+    }
+}

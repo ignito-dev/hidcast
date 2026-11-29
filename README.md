@@ -33,7 +33,10 @@ Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC
 ```sh
 # 0. Prerequisites: Rust stable, plus
 rustup target add thumbv7em-none-eabihf && rustup component add llvm-tools
-#    (Linux: libdbus-1-dev pkg-config; firmware builds need libclang)
+#    (Linux: libdbus-1-dev pkg-config libasound2-dev, and for the window (GPUI):
+#     libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev
+#     libfontconfig-dev libfreetype-dev, plus a Vulkan driver (libvulkan1 + mesa-vulkan-drivers).
+#     Firmware builds need libclang.)
 
 # 1. Build the firmware
 ./firmware/build.sh nicenano            # dev build (test helpers on; never deploy, see Security)
@@ -119,6 +122,24 @@ hidcast send --text "hello\n"            # uses the receiver's layout (en-US, en
 - No forward secrecy: anyone who obtains the key could decrypt recorded traffic.
 
 Details are in PLAN.md §4.
+
+### The app window
+
+Built with [GPUI](https://github.com/zed-industries/zed) through Longbridge's
+[GPUI Kit](https://github.com/longbridge/gpui-kit) (`gpui-kit` = `gpui-component` plus the matching
+`gpui-pre` snapshot of GPUI; pinned exactly in `crates/hidcast-app/Cargo.toml`, because the stack
+moves weekly).
+
+- `cargo run -p hidcast-app -- --gui-smoke-test=captured` shows a canned state for 2 s (no
+  Bluetooth, no capture). States: `released`, `captured`, `command`, `auto`, `searching`,
+  `permissions`, `empty`, `macro`.
+- `cargo run -p hidcast-app --features gui-shots -- --gui-shots DIR` renders every state, light and
+  dark (plus the overlay and the dialogs), to PNGs offscreen with GPUI's headless renderer. No window
+  appears. macOS and Linux only (GPUI has no headless renderer on Windows).
+- Cross-checking Windows from macOS: `cargo check --target x86_64-pc-windows-msvc` runs
+  `embed-resource` (GPUI's manifest and the app icon), which needs `llvm-rc` on `PATH`
+  (`brew install llvm`, then add `$(brew --prefix llvm)/bin`). A Linux cross-check from macOS
+  needs the packages above for the target (pkg-config), so it is done in CI instead.
 
 ## Layout
 

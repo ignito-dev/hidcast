@@ -16,8 +16,12 @@
 //! Front-ends read one [`UiState`] snapshot (a `watch` channel, plus an
 //! optional repaint callback) and send [`UiCommand`]s.
 
+// The banner wording (and its colours) predate the GPUI window, which uses
+// `copy`; kept for the CLI front-end and as tested reference.
+#[allow(dead_code)]
 pub mod banner;
 pub mod capture_ext;
+pub mod copy;
 pub mod macros;
 #[cfg(test)]
 mod tests;
@@ -259,6 +263,8 @@ pub struct UiState {
     pub hotkey_short: String,
     /// "hold both Shift keys 3 s".
     pub emergency_text: String,
+    /// The grab toggle as keycaps (see [`copy::hotkey_caps`]).
+    pub hotkey_caps: copy::HotkeyCaps,
     /// The link actor gave up (fatal rejection); a new selection restarts it.
     pub link_stopped: bool,
     /// The controller has shut down.
@@ -396,6 +402,7 @@ impl Controller {
             platform: cfg.platform,
             hotkey_text: banner::hotkey_text(&cfg.router.hotkey, cfg.platform),
             hotkey_short: banner::hotkey_short(&cfg.router.hotkey, cfg.platform),
+            hotkey_caps: copy::hotkey_caps(&cfg.router.hotkey, cfg.platform),
             emergency_text: capture_ext::emergency_help(),
             capture: CaptureView { backend: backend_name, ..Default::default() },
             ..Default::default()
@@ -566,6 +573,9 @@ struct DynConnector(Box<dyn Connector>);
 impl Connector for DynConnector {
     async fn connect(&mut self) -> hidcast_link::Result<Connection> {
         self.0.connect().await
+    }
+    fn session_failed(&mut self) {
+        self.0.session_failed()
     }
 }
 

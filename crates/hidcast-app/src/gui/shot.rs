@@ -1,6 +1,9 @@
-//! Development aid for `--gui-smoke-test`: save this app's own window
-//! contents (egui screenshot) as PNG, so layout can be checked without
-//! screen-recording permissions. Minimal uncompressed PNG writer.
+//! Development aid: `--gui-shots DIR` (feature `gui-shots`) renders every
+//! canned state, light and dark, to PNG with GPUI's headless renderer. No
+//! window is ever shown, and no screen-recording permission is needed.
+//! Minimal uncompressed PNG writer below.
+
+#![cfg_attr(not(feature = "gui-shots"), allow(dead_code))]
 
 use std::path::Path;
 
@@ -57,12 +60,80 @@ pub fn png(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn save(path: &Path, img: &eframe::egui::ColorImage) {
-    let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-    match std::fs::write(path, png(img.size[0], img.size[1], &rgba)) {
+pub fn save(path: &Path, width: u32, height: u32, rgba: &[u8]) {
+    match std::fs::write(path, png(width as usize, height as usize, rgba)) {
         Ok(()) => eprintln!("screenshot: {}", path.display()),
         Err(e) => eprintln!("screenshot {}: {e}", path.display()),
     }
+}
+
+/// Canned states rendered by `--gui-shots`.
+pub const PHASES: &[&str] =
+    &["released", "captured", "command", "auto", "searching", "permissions", "empty", "macro", "clipboard", "confirm", "focus", "more", "settings"];
+
+#[cfg(feature = "gui-shots")]
+pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    use gpui_kit::*;
+
+    use super::app::{Cmd, HidcastView, Mode};
+    use super::overlay::{self, OverlayView};
+    use super::theme;
+
+    std::fs::create_dir_all(dir)?;
+    let ts = gpui_kit::platform::current_platform(true).text_system();
+    let mut cx = HeadlessAppContext::with_platform(ts, Arc::new(super::assets::HidcastAssets), || {
+        gpui_kit::platform::current_headless_renderer()
+    });
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        // Final frames, not entrance animations.
+        cx.set_reduce_motion(true);
+    });
+    let shoot = |cx: &mut HeadlessAppContext, win: AnyWindowHandle, name: String| -> anyhow::Result<()> {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            let _ = cx.update_window(win, |_, window, _| window.refresh());
+        }
+        cx.run_until_parked();
+        let img = cx.capture_screenshot(win)?;
+        save(&dir.join(name), img.width(), img.height(), img.as_raw());
+        let _ = cx.update_window(win, |_, window, _| window.remove_window());
+        cx.run_until_parked();
+        Ok(())
+    };
+    for dark in [false, true] {
+        cx.update(|cx| theme::apply(dark, cx));
+        let tag = if dark { "dark" } else { "light" };
+        for phase in PHASES {
+            let state = super::demo_state(phase, hotkey);
+            let dialog = match *phase {
+                "clipboard" => Some("clipboard"),
+                "confirm" => Some("confirm"),
+                "focus" => Some("focus"),
+                "more" => Some("more"),
+                "settings" => Some("settings"),
+                _ => None,
+            };
+            let st = state.clone();
+            let w = cx.open_window(size(px(520.), px(660.)), move |window, cx| {
+                let v = cx.new(|cx| {
+                    let mut v = HidcastView::new(Cmd::default(), st, Mode::Shot, window, cx);
+                    v.demo_dialog = dialog;
+                    v
+                });
+                cx.new(|cx| gpui_kit::base::Root::new(v, window, cx))
+            })?;
+            shoot(&mut cx, w.into(), format!("{phase}-{tag}.png"))?;
+            if crate::controller::banner::is_captured(&state.phase) {
+                let st = state.clone();
+                let w = cx.open_window(size(px(overlay::W), px(overlay::H)), move |_, cx| cx.new(|_| OverlayView::canned(st)))?;
+                shoot(&mut cx, w.into(), format!("overlay-{phase}-{tag}.png"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
