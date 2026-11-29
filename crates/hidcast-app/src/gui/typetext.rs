@@ -11,7 +11,6 @@ use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, WindowExt as _};
 use gpui_kit::base::Selectable as _;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::app::{HidcastView, mono_font};
@@ -21,7 +20,8 @@ use crate::controller::typing::{self, Size, Speed, TypeOptions};
 use crate::controller::{UiCommand, UiState, copy};
 
 /// The section's height below its heading (px).
-pub const BODY_H: f32 = 98.;
+/// Height of the Type text row (buttons, or progress while typing).
+pub const ROW_H: f32 = 32.;
 /// Lines and characters shown in the preview.
 const PREVIEW_LINES: usize = 12;
 const PREVIEW_CHARS: usize = 900;
@@ -64,41 +64,28 @@ impl HidcastView {
         self.snippet.clone().expect("set")
     }
 
-    /// The section: heading, note, snippet field and the source buttons, or
-    /// the progress while typing.
+    /// One compact row under the hero: the three ways to type text, or the
+    /// progress with Stop while typing. Fixed height, so nothing below moves.
     pub(super) fn type_text(&mut self, s: &UiState, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let body = match &s.typing {
-            Some(t) => self.typing_progress(t, p).into_any_element(),
-            None => self.type_sources(s, p, window, cx).into_any_element(),
+        let row = match &s.typing {
+            Some(t) => self.typing_progress(t, p),
+            None => self.type_sources(s, p, window, cx),
         };
-        div()
-            .flex()
-            .flex_col()
-            .py(px(20.))
-            .child(widgets::heading("Type text", p))
-            .child(
-                div()
-                    .mt(px(2.))
-                    .text_size(px(size::SMALL))
-                    .text_color(p.muted)
-                    .child(format!("Typed as keystrokes with the {} layout. You can also drop a file here.", s.layout.name())),
-            )
-            .child(div().mt(px(12.)).h(px(BODY_H)).flex_none().overflow_hidden().child(body))
+        div().flex().flex_col().py(px(14.)).child(div().h(px(ROW_H)).flex_none().flex().items_center().gap(px(10.)).child(row))
     }
 
-    fn type_sources(&mut self, s: &UiState, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn type_sources(&mut self, s: &UiState, _p: &Palette, _window: &mut Window, cx: &mut Context<Self>) -> Div {
         let on = s.link_up && s.macro_progress.is_none();
         let why = (!on).then_some(if s.link_up { "Wait for the macro to finish." } else { "Not connected to the receiver yet." });
-        let field = self.snippet_field(window, cx);
-        let has_snippet = !field.read(cx).value().is_empty();
+        let tip = format!("Typed as keystrokes with the {} layout. You can also drop a text file on the window.", s.layout.name());
         let view = cx.entity().downgrade();
         let clip = Button::new("type-clipboard")
             .outline()
             .small()
             .icon(Icon::new(IconName::Copy))
-            .label("Type clipboard")
+            .label("Clipboard")
             .disabled(!on)
-            .when_some(why, |b, w| b.tooltip(w))
+            .tooltip(why.map(str::to_string).unwrap_or_else(|| tip.clone()))
             .on_click(move |_, window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     let t = cx.read_from_clipboard().and_then(|i| i.text()).unwrap_or_default();
@@ -106,27 +93,69 @@ impl HidcastView {
                 });
             });
         let view = cx.entity().downgrade();
-        let file = Button::new("type-file").outline().small().icon(Icon::new(IconName::File)).label("Type a file…").disabled(!on).on_click(move |_, window, cx| {
-            let _ = view.update(cx, |this, cx| this.pick_file(window, cx));
-        });
+        let file = Button::new("type-file")
+            .outline()
+            .small()
+            .icon(Icon::new(IconName::File))
+            .label("File…")
+            .disabled(!on)
+            .tooltip(why.map(str::to_string).unwrap_or_else(|| tip.clone()))
+            .on_click(move |_, window, cx| {
+                let _ = view.update(cx, |this, cx| this.pick_file(window, cx));
+            });
         let view = cx.entity().downgrade();
-        let f2 = field.clone();
-        let snippet = Button::new("type-snippet").outline().small().label("Type this").disabled(!on || !has_snippet).on_click(move |_, window, cx| {
-            let t = f2.read(cx).value().to_string();
-            let _ = view.update(cx, |this, cx| this.open_type_preview(t, Source::Snippet, window, cx));
-        });
+        let text = Button::new("type-snippet")
+            .outline()
+            .small()
+            .label("Text…")
+            .disabled(!on)
+            .tooltip(why.map(str::to_string).unwrap_or(tip))
+            .on_click(move |_, window, cx| {
+                let _ = view.update(cx, |this, cx| this.open_snippet_dialog(window, cx));
+            });
         div()
             .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(
-                Textarea::new(&field)
-                    .h(px(58.))
-                    .border_color(p.cap_edge)
-                    .text_size(px(size::SMALL))
-                    .aria_label("Text to type"),
-            )
-            .child(div().flex().items_center().gap(px(8.)).child(clip).child(file).child(div().flex_1()).child(snippet))
+            .flex_1()
+            .items_center()
+            .gap(px(8.))
+            .child(div().mr(px(4.)).font_weight(FontWeight::SEMIBOLD).child("Type text"))
+            .child(clip)
+            .child(file)
+            .child(text)
+    }
+
+    /// "Text…": a box to type or paste into, then the usual preview.
+    fn open_snippet_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let field = self.snippet_field(window, cx);
+        let view = cx.entity().downgrade();
+        let p = Palette::get(cx);
+        window.open_dialog(cx, move |dialog, _, _| {
+            let f = field.clone();
+            let v = view.clone();
+            dialog
+                .w(px(480.))
+                .bg(p.raised)
+                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("Type text"))
+                .child(
+                    Textarea::new(&field)
+                        .h(px(160.))
+                        .border_color(p.cap_edge)
+                        .text_size(px(size::SMALL))
+                        .aria_label("Text to type"),
+                )
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(Button::new("snippet-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("snippet-next").primary().label("Next").on_click(move |_, window, cx| {
+                            let t = f.read(cx).value().to_string();
+                            window.close_dialog(cx);
+                            let _ = v.update(cx, |this, cx| this.open_type_preview(t, Source::Snippet, window, cx));
+                        })),
+                )
+        });
     }
 
     fn typing_progress(&self, t: &typing::TypingProgress, p: &Palette) -> Div {
@@ -135,30 +164,25 @@ impl HidcastView {
         let left = typing::duration_text(t.time_left());
         div()
             .flex()
-            .flex_col()
-            .gap(px(10.))
-            .pt(px(8.))
+            .flex_1()
+            .items_center()
+            .gap(px(12.))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Typing…"))
-            .child(div().h(px(6.)).rounded_full().bg(p.hairline).child(div().h_full().rounded_full().bg(p.text).w(relative(f))))
+            .child(div().flex_1().h(px(6.)).rounded_full().bg(p.hairline).child(div().h_full().rounded_full().bg(p.text).w(relative(f))))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(p.muted)
-                            .font_features(theme::tabular())
-                            .child(format!("{} of {} characters · {left} left", typing::group(t.done), typing::group(t.total))),
-                    )
-                    .child(
-                        Button::new("type-stop")
-                            .danger()
-                            .label("Stop")
-                            .tooltip("Stop typing now and let go of every key")
-                            .on_click(move |_, _, _| cmd.send(UiCommand::CancelMacro)),
-                    ),
+                    .text_size(px(size::SMALL))
+                    .text_color(p.muted)
+                    .font_features(theme::tabular())
+                    .child(format!("{} / {} · {left} left", typing::group(t.done), typing::group(t.total))),
+            )
+            .child(
+                Button::new("type-stop")
+                    .danger()
+                    .small()
+                    .label("Stop")
+                    .tooltip("Stop typing now and let go of every key")
+                    .on_click(move |_, _, _| cmd.send(UiCommand::CancelMacro)),
             )
     }
 
