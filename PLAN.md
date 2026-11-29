@@ -335,6 +335,27 @@ app and releases everything. The user must never wonder "why isn't my keyboard w
 
 ---
 
+## 6a. Target OS detection (step 4, queued)
+
+The receiver fingerprints the target's OS from USB enumeration behaviour:
+- descriptor request order and lengths (e.g. Linux asks for strings with wLength 255)
+- Windows‑only MS OS 2.0 descriptor requests
+- boot‑protocol use means BIOS/UEFI
+
+It reports the result over the sealed session.
+- **It's a hint, not truth.** Hubs, KVMs and VMs can confuse it, so the user can override it per
+  receiver. It can't detect the keyboard *layout*; that stays manual.
+- **Uses:**
+  - Show "Windows PC / Mac / Linux PC (detected)" and "in BIOS/UEFI".
+  - OS‑aware soft keys. Lock: Win+L / Ctrl+⌘+Q. Task Manager ↔ Force Quit (⌥⌘Esc).
+  - OS‑scoped macros.
+  - **Optional Cmd↔Ctrl swap** when the controlling OS and the target OS differ (Mac → Windows/Linux:
+    ⌘C sends Ctrl+C). It's a pure modifier remap of keyboard snapshots: LGUI↔LCTRL, RGUI↔RCTRL.
+    Per‑receiver setting, default **on** for Mac→PC. Never applied to the hotkey or the emergency
+    release.
+
+---
+
 ## 6b. Future: iOS and Android apps
 
 The dongle and protocol don't change. The phone or tablet is just another BLE central holding a
