@@ -6,14 +6,16 @@
 //!   list exactly what it sends (for confirmation dialogs).
 //! - [`run`]: play a macro over a [`LinkHandle`], cancellable through a
 //!   [`CancellationToken`].
-//! - [`soft_keys`]: the built-in soft-key panel (chords the host OS would
-//!   otherwise intercept: Ctrl+Alt+Del, Win+L, …).
+//! - [`soft_keys`]: the built-in soft-key panel per target OS (chords the
+//!   host OS would otherwise intercept: Ctrl+Alt+Del, Win+L, ⌘Space, …),
+//!   and the command layer's [`lock_key`] / [`del_key`].
 //!
 //! ```toml
 //! [[macro]]
 //! name = "Login"
 //! slot = 1                 # command layer: hotkey prefix, then 1
 //! targets = ["bench-1"]    # receiver names; omit for all
+//! os = ["windows"]         # target OS (windows, mac, linux, ios, bios); omit for all
 //! confirm = true           # always ask before running
 //! steps = [{ chord = "Ctrl+Alt+Del" }, { delay_ms = 800 }, { type = "operator" }, { chord = "Tab" }]
 //! ```
@@ -36,7 +38,8 @@ pub use tokio_util::sync::CancellationToken;
 pub use names::{chord_name, chord_keys, key_name};
 pub use parse::TEMPLATE;
 pub use runner::run;
-pub use softkeys::{SoftKey, soft_key_groups, soft_keys};
+pub use hidcast_proto::os_detect::TargetOs;
+pub use softkeys::{CommandKey, KeySet, SoftKey, del_key, lock_key, soft_key_groups, soft_keys};
 
 /// Longest single `delay_ms` step accepted (60 s).
 pub const MAX_DELAY: Duration = Duration::from_secs(60);
@@ -66,12 +69,35 @@ pub struct Macro {
     pub targets: Option<Vec<String>>,
     /// Always ask before running (in addition to any first-use confirmation the UI shows).
     pub confirm: bool,
+    /// Target operating systems this macro is offered for (`os = ["windows"]`);
+    /// `None` = every OS. Never contains [`TargetOs::Unknown`].
+    pub os: Option<Vec<TargetOs>>,
 }
 
 impl Macro {
     /// Offered for receiver `name`?
     pub fn applies_to(&self, name: &str) -> bool {
         self.targets.as_ref().is_none_or(|t| t.iter().any(|n| n == name))
+    }
+
+    /// Offered for a target running `os`? An unknown OS counts as Windows,
+    /// like the soft keys ([`KeySet::for_os`]).
+    pub fn applies_to_os(&self, os: TargetOs) -> bool {
+        let os = if os == TargetOs::Unknown { TargetOs::Windows } else { os };
+        self.os.as_ref().is_none_or(|l| l.contains(&os))
+    }
+}
+
+/// Parse an `os = [...]` entry: `windows`, `mac` / `macos`, `linux`, `ios`
+/// (iPhone / iPad), `bios` (BIOS / UEFI).
+pub fn parse_os(s: &str) -> Option<TargetOs> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "windows" | "win" => Some(TargetOs::Windows),
+        "mac" | "macos" | "osx" => Some(TargetOs::MacOs),
+        "linux" => Some(TargetOs::Linux),
+        "ios" | "ipados" | "ipad" | "iphone" => Some(TargetOs::Ios),
+        "bios" | "uefi" => Some(TargetOs::Bios),
+        _ => None,
     }
 }
 
@@ -133,9 +159,14 @@ impl MacroSet {
         parse::parse(TEMPLATE, "<built-in>").expect("built-in template parses")
     }
 
-    /// Macros offered for receiver `name`, in file order.
+    /// Macros offered for receiver `name`, in file order (any OS).
     pub fn for_target(&self, name: &str) -> Vec<&Macro> {
         self.macros.iter().filter(|m| m.applies_to(name)).collect()
+    }
+
+    /// Macros offered for receiver `name` when its target runs `os`.
+    pub fn for_target_os(&self, name: &str, os: TargetOs) -> Vec<&Macro> {
+        self.macros.iter().filter(|m| m.applies_to(name) && m.applies_to_os(os)).collect()
     }
 
     /// The macro bound to command-layer key `slot` for receiver `target`.
@@ -273,7 +304,7 @@ mod tests {
     use hidcast_proto::hid::usage;
 
     fn m(steps: Vec<Step>) -> Macro {
-        Macro { name: "t".into(), slot: None, steps, targets: None, confirm: false }
+        Macro { name: "t".into(), slot: None, steps, targets: None, confirm: false, os: None }
     }
     const SHIFT: HidKey = HidKey::Keyboard(usage::LEFT_SHIFT);
 
@@ -352,6 +383,45 @@ steps = [{ type = "x" }]
         assert_eq!(set.find("1", Some("bench-2")).unwrap().name, "B");
         assert!(set.find("A", Some("bench-2")).is_err());
         assert!(matches!(set.find("nope", None), Err(MacroError::NotFound(_))));
+    }
+
+    #[test]
+    fn os_scoped_macros() {
+        let set = MacroSet::from_toml(
+            r#"
+[[macro]]
+name = "Lock (Windows)"
+slot = 1
+os = ["windows", "linux"]
+steps = [{ chord = "Win+L" }]
+[[macro]]
+name = "Lock (Mac)"
+slot = 1
+os = ["mac"]
+steps = [{ chord = "Ctrl+Cmd+Q" }]
+[[macro]]
+name = "Any"
+steps = [{ type = "x" }]
+"#,
+            "t",
+        )
+        .unwrap();
+        let names = |os| set.for_target_os("bench", os).iter().map(|m| m.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names(TargetOs::Windows), ["Lock (Windows)", "Any"]);
+        assert_eq!(names(TargetOs::Unknown), ["Lock (Windows)", "Any"], "unknown counts as Windows");
+        assert_eq!(names(TargetOs::Linux), ["Lock (Windows)", "Any"]);
+        assert_eq!(names(TargetOs::MacOs), ["Lock (Mac)", "Any"]);
+        assert_eq!(names(TargetOs::Bios), ["Any"]);
+        assert_eq!(set.for_target("bench").len(), 3);
+        assert_eq!(set.macros[1].os, Some(vec![TargetOs::MacOs]));
+        // Same slot on overlapping OS lists is still an error; bad names too.
+        let dup = "[[macro]]\nname = \"a\"\nslot = 1\nos = [\"mac\"]\nsteps = [{ chord = \"A\" }]\n[[macro]]\nname = \"b\"\nslot = 1\nsteps = [{ chord = \"B\" }]\n";
+        assert!(MacroSet::from_toml(dup, "t").unwrap_err().to_string().contains("slot 1"));
+        let bad = "[[macro]]\nname = \"a\"\nos = [\"amiga\"]\nsteps = [{ chord = \"A\" }]\n";
+        let e = MacroSet::from_toml(bad, "t").unwrap_err().to_string();
+        assert!(e.contains("amiga") && e.contains("t:3:"), "{e}");
+        assert_eq!(parse_os("macOS"), Some(TargetOs::MacOs));
+        assert_eq!(parse_os("unknown"), None);
     }
 
     #[test]

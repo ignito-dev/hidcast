@@ -127,8 +127,14 @@ pub(crate) fn cap_first(s: &str) -> String {
 pub fn command_keys(s: &UiState) -> Vec<(String, String)> {
     let mac = s.platform == KeyPlatform::Mac;
     let mut v = vec![
-        (if mac { "Del / ⌫" } else { "Del / Backspace" }.to_string(), "Ctrl+Alt+Del on the target".to_string()),
-        ("L".to_string(), "Win+L (lock the target)".to_string()),
+        (
+            if mac { "Del / ⌫" } else { "Del / Backspace" }.to_string(),
+            format!("{} on the target", hidcast_macros::del_key(s.effective_os).label),
+        ),
+        (
+            "L".to_string(),
+            format!("{} (lock the target)", hidcast_macros::chord_name(&hidcast_macros::lock_key(s.effective_os).keys)),
+        ),
         ("1–9".to_string(), "run macro 1–9".to_string()),
         ("Esc".to_string(), "release: input back to THIS computer".to_string()),
     ];

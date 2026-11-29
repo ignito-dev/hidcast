@@ -33,7 +33,7 @@ use crate::control::{BleRadio, ConfigMacros, DesktopPermissions, StoreReceivers}
 use crate::controller::local::{self, BootloaderKind, BundledInfo, Detected, FwInfo, LocalJobKind, LocalJobView};
 use crate::controller::{
     CaptureView, Controller, ControllerConfig, Deps, KeyBackend, KeyPlatform, KeyStoreView, MacroProgress, MacroView, Phase,
-    PermissionProblem, ReceiverInfo, ReceiverView, UiState, banner, capture_ext, copy,
+    PermissionProblem, ReceiverInfo, ReceiverView, SwapSetting, TargetOs, UiState, banner, capture_ext, copy, target,
 };
 use hidcast_proto::usb::{Flavor, ResetInfo};
 use crate::store::KeyStore;
@@ -203,6 +203,16 @@ pub fn run(a: GuiArgs) -> Result<()> {
     Ok(())
 }
 
+/// What the receiver detected and the user set, with the derived fields
+/// computed the way the controller does.
+fn with_os(s: &mut UiState, detected: Option<TargetOs>, set: Option<TargetOs>, swap: SwapSetting) {
+    s.target_os = detected;
+    s.os_override = set;
+    s.swap_setting = swap;
+    s.effective_os = target::effective_os(set, detected);
+    s.swap_active = target::swap_active(swap, s.platform, s.effective_os);
+}
+
 fn auto(reason: &str) -> Phase {
     Phase::AutoReleased { reason: reason.into(), until: Instant::now() + Duration::from_secs(3600) }
 }
@@ -264,7 +274,7 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
     let receivers: Vec<ReceiverInfo> = s
         .receivers
         .iter()
-        .map(|r| ReceiverInfo { dev_id: r.dev_id, psk: [0; 32], name: r.name.clone(), layout: r.layout })
+        .map(|r| ReceiverInfo { dev_id: r.dev_id, psk: [0; 32], name: r.name.clone(), layout: r.layout, ..Default::default() })
         .collect();
     let plugged = |d: Detected, bundled: Option<BundledInfo>| {
         local::resolve(&[d], &receivers, Some(0xA1B2_C3D4_E5F6_0718), &move |_: &str| bundled.clone(), p)
@@ -328,6 +338,8 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
         "local-is-target" => {
             s.local_device = plugged(running(0xA1B2_C3D4_E5F6_0718, (0, 2, 0), Flavor::Release, ResetInfo::default()), release.clone());
             s.control_blocked = Some(local::loop_reason(p));
+            // Plugged in here, so the receiver sees this Mac.
+            with_os(&mut s, Some(TargetOs::MacOs), None, SwapSetting::Auto);
         }
         "flashing" => {
             s.local_job = Some(job("Writing firmware…", Some(42), None));
@@ -354,6 +366,18 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             s.macros.clear();
         }
         "macro" => s.macro_progress = Some(MacroProgress { name: "Login".into(), done: 1, total: 3 }),
+        // Detected target OS (a Mac controlling a Windows PC swaps ⌘/Ctrl by default).
+        "released-windows" => with_os(&mut s, Some(TargetOs::Windows), None, SwapSetting::Auto),
+        "released-mac" => with_os(&mut s, Some(TargetOs::MacOs), None, SwapSetting::Auto),
+        "released-bios" => {
+            with_os(&mut s, Some(TargetOs::Bios), None, SwapSetting::Auto);
+            s.usb = Some(hidcast_proto::msg::DeviceStatus { usb_configured: true, usb_suspended: false, boot_protocol: true });
+        }
+        "swap-active" => {
+            with_os(&mut s, Some(TargetOs::Linux), None, SwapSetting::On);
+            s.phase = Phase::Captured;
+        }
+        "settings-target" => with_os(&mut s, Some(TargetOs::Windows), None, SwapSetting::Auto),
         _ => {}
     }
     s

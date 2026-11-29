@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hidcast_link::Layout;
 
-use super::app::HidcastView;
+use super::app::{HidcastView, TargetSettings};
 use super::theme::{self, Palette, size};
 use super::widgets;
 use crate::controller::local::{self, LocalDevice, LocalJobView, LocalKind, UpdatePath};
@@ -256,21 +256,12 @@ impl HidcastView {
             let n = n4.clone();
             let _ = view.update(cx, |v, cx| v.confirm_forget(n, window, cx));
         });
-        let status = if d.is_target {
-            format!("{} It is the receiver selected above.", d.summary)
-        } else {
-            d.summary.clone()
-        };
-        let _ = s;
-        col.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).truncate().child(copy::target_label(&name))),
-        )
-        .child(div().text_color(p.muted).child(status))
+        // The section heading says where it is; the hero explains when it
+        // is the selected target. So: its name, then the facts.
+        let settings = d.dev_id().map(|id| TargetSettings::stored(&self.cmd, id, d.os_override, d.swap, s.platform));
+        col.child(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).truncate().child(name.clone()))
         .child(self.fw_rows(d, p).child(row("Target keyboard", div().flex().child(layout), p)))
+        .when_some(settings, |c, t| c.child(div().mt(px(4.)).child(t.render(p))))
         .when(d.update_recommended && can_update, |c| {
             c.child(note(IconName::Info, p.muted, format!("The app bundles firmware {}. Update to use it.", d.bundled_text()), p))
         })

@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use hidcast_link::Layout;
 use hidcast_proto::crypto::Psk;
+use hidcast_proto::os_detect::TargetOs;
 use serde::{Deserialize, Serialize};
 
 pub const KEYRING_SERVICE: &str = "hidcast";
@@ -349,6 +350,14 @@ pub struct ReceiverMeta {
     /// `None` = en-US. Absent in files written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
+    /// The user's answer to "Target computer" ("windows", "macos", "linux";
+    /// `TargetOs::id`). `None` = automatic: use what the receiver detects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_os_override: Option<String>,
+    /// "Swap ⌘ and Ctrl": `None` = automatic (on for a Mac controlling a
+    /// Windows or Linux PC), else on / off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_cmd_ctrl: Option<bool>,
 }
 
 /// The layout to type with on `r`'s target: its `layout` setting, or en-US
@@ -362,6 +371,11 @@ pub fn effective_layout(r: &ReceiverMeta) -> Layout {
             Layout::default()
         }
     }
+}
+
+/// `r`'s target OS override, if set (unparseable values are ignored).
+pub fn os_override(r: &ReceiverMeta) -> Option<TargetOs> {
+    r.target_os_override.as_deref().and_then(TargetOs::from_id).filter(|o| *o != TargetOs::Unknown)
 }
 
 impl ReceiverMeta {
@@ -448,7 +462,15 @@ impl KeyStore {
         }
         self.secrets.set(dev_id, psk)?;
         let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let meta = ReceiverMeta { dev_id: hex, name: name.to_owned(), board: board.to_owned(), created, layout: None };
+        let meta = ReceiverMeta {
+            dev_id: hex,
+            name: name.to_owned(),
+            board: board.to_owned(),
+            created,
+            layout: None,
+            target_os_override: None,
+            swap_cmd_ctrl: None,
+        };
         m.receivers.push(meta.clone());
         if let Err(e) = self.save(&m) {
             let _ = self.secrets.delete(dev_id);
@@ -500,10 +522,24 @@ impl KeyStore {
     /// Set the target keyboard layout used for typing (`"en-GB"`, `"uk"`, …;
     /// stored by its canonical name).
     pub fn set_layout(&self, sel: &str, layout: Layout) -> Result<ReceiverMeta> {
+        self.update(sel, |r| r.layout = Some(layout.name().to_owned()))
+    }
+
+    /// Set (or with `None` clear) the target OS override.
+    pub fn set_target_os(&self, sel: &str, os: Option<TargetOs>) -> Result<ReceiverMeta> {
+        self.update(sel, |r| r.target_os_override = os.filter(|o| *o != TargetOs::Unknown).map(|o| o.id().to_owned()))
+    }
+
+    /// Set the Cmd↔Ctrl swap: `None` = automatic.
+    pub fn set_swap(&self, sel: &str, swap: Option<bool>) -> Result<ReceiverMeta> {
+        self.update(sel, |r| r.swap_cmd_ctrl = swap)
+    }
+
+    fn update(&self, sel: &str, f: impl FnOnce(&mut ReceiverMeta)) -> Result<ReceiverMeta> {
         let target = self.find(sel)?;
         let mut m = self.load()?;
         let r = m.receivers.iter_mut().find(|r| r.dev_id == target.dev_id).ok_or_else(|| anyhow!("vanished"))?;
-        r.layout = Some(layout.name().to_owned());
+        f(r);
         let out = r.clone();
         self.save(&m)?;
         Ok(out)
@@ -598,6 +634,35 @@ mod tests {
         let s2 = KeyStore::new(dir.clone(), Box::new(FileSecrets { path: dir.join("keys.json") }));
         assert_eq!(s2.list().unwrap()[0].name, "press-2");
         assert_eq!(s2.psk(0x0123_0000_0000_0001).unwrap(), Some([2; 32]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn target_os_and_swap_settings_round_trip() {
+        let (s, dir) = temp_store("os");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A file from before these fields: automatic for both.
+        std::fs::write(
+            dir.join(META_FILE),
+            "[[receiver]]\ndev_id = \"0123456789abcdef\"\nname = \"bench-1\"\nboard = \"nicenano\"\ncreated = 1\nlayout = \"en-GB\"\n",
+        )
+        .unwrap();
+        let r = s.find("bench-1").unwrap();
+        assert_eq!((os_override(&r), r.swap_cmd_ctrl), (None, None));
+        let r = s.set_target_os("bench-1", Some(TargetOs::Linux)).unwrap();
+        assert_eq!(r.target_os_override.as_deref(), Some("linux"));
+        s.set_swap("bench-1", Some(false)).unwrap();
+        let text = std::fs::read_to_string(dir.join(META_FILE)).unwrap();
+        assert!(text.contains("target_os_override = \"linux\"") && text.contains("swap_cmd_ctrl = false"), "{text}");
+        let r = s.find("bench-1").unwrap();
+        assert_eq!((os_override(&r), r.swap_cmd_ctrl, effective_layout(&r)), (Some(TargetOs::Linux), Some(false), Layout::EnGb));
+        // Back to automatic: the keys disappear again.
+        s.set_target_os("bench-1", None).unwrap();
+        s.set_swap("bench-1", None).unwrap();
+        let text = std::fs::read_to_string(dir.join(META_FILE)).unwrap();
+        assert!(!text.contains("target_os_override") && !text.contains("swap_cmd_ctrl"), "{text}");
+        let junk = ReceiverMeta { target_os_override: Some("beos".into()), ..s.find("bench-1").unwrap() };
+        assert_eq!(os_override(&junk), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 

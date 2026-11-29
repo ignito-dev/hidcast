@@ -19,6 +19,9 @@ pub const TEMPLATE: &str = r#"# HIDCast macros.
 #   slot     optional 1..9: run it while captured with the hotkey prefix
 #            (double-tap Right Alt) followed by that digit
 #   targets  optional list of receiver names; omit to offer it for every receiver
+#   os       optional list of target operating systems: "windows", "mac", "linux",
+#            "ios", "bios". HIDCast detects the target's OS from USB (an unknown
+#            one counts as Windows); omit to offer it everywhere
 #   confirm  true = always ask before running (default false)
 #   steps    run in order; each step is one of
 #              { chord = "Ctrl+Alt+Del" }   press the keys in order, then release all
@@ -30,7 +33,8 @@ pub const TEMPLATE: &str = r#"# HIDCast macros.
 #
 # Key names: letters, digits, F1..F24, Enter, Esc, Tab, Space, Backspace, Del,
 # Insert, Home, End, PageUp, PageDown, Up/Down/Left/Right, PrintScreen, Menu,
-# Ctrl/Shift/Alt/Win (left side) or RCtrl/RShift/AltGr/RWin, KP0..KP9,
+# Ctrl/Shift/Alt/Win (left side; Cmd = Super = Win, Option = Alt) or
+# RCtrl/RShift/AltGr/RWin, KP0..KP9,
 # VolumeUp, VolumeDown, Mute, PlayPause, Power, Sleep, Wake, or a raw HID
 # keyboard usage such as 0x46.
 #
@@ -39,16 +43,25 @@ pub const TEMPLATE: &str = r#"# HIDCast macros.
 [[macro]]
 name = "Lock screen"
 slot = 1
+os = ["windows", "linux"]
 steps = [{ chord = "Win+L" }]
+
+[[macro]]
+name = "Lock screen (Mac)"
+slot = 1
+os = ["mac"]
+steps = [{ chord = "Ctrl+Cmd+Q" }]
 
 [[macro]]
 name = "Task Manager"
 slot = 2
+os = ["windows"]
 steps = [{ chord = "Ctrl+Shift+Esc" }]
 
 [[macro]]
 name = "Open Notepad"
 slot = 3
+os = ["windows"]
 confirm = true
 steps = [
     { chord = "Win+R" },
@@ -88,6 +101,8 @@ struct RawMacro {
     targets: Option<Vec<String>>,
     #[serde(default)]
     confirm: bool,
+    #[serde(default)]
+    os: Option<Spanned<Vec<String>>>,
     steps: Spanned<Vec<Spanned<RawStep>>>,
 }
 
@@ -169,7 +184,25 @@ pub(crate) fn parse(src: &str, file: &str) -> Result<MacroSet> {
             });
         }
         let targets = rm.targets.map(|t| t.into_iter().map(|s| s.trim().to_string()).collect::<Vec<_>>());
-        let m = Macro { name, slot, steps, targets, confirm: rm.confirm };
+        let os = match rm.os {
+            None => None,
+            Some(list) => {
+                let mut v = Vec::new();
+                for o in list.get_ref() {
+                    let Some(t) = crate::parse_os(o) else {
+                        return Err(err_at(
+                            Some(list.span()),
+                            format!("unknown os {o:?} (use \"windows\", \"mac\", \"linux\", \"ios\" or \"bios\")"),
+                        ));
+                    };
+                    if !v.contains(&t) {
+                        v.push(t);
+                    }
+                }
+                Some(v)
+            }
+        };
+        let m = Macro { name, slot, steps, targets, confirm: rm.confirm, os };
         if let Some(s) = m.slot
             && let Some(other) = out.iter().find(|o| o.slot == Some(s) && targets_overlap(o, &m))
         {
@@ -183,11 +216,18 @@ pub(crate) fn parse(src: &str, file: &str) -> Result<MacroSet> {
     Ok(MacroSet { macros: out })
 }
 
+/// Could both macros be offered on the same receiver at once (same
+/// receiver and same target OS)?
 fn targets_overlap(a: &Macro, b: &Macro) -> bool {
-    match (&a.targets, &b.targets) {
+    let rx = match (&a.targets, &b.targets) {
         (Some(x), Some(y)) => x.iter().any(|n| y.contains(n)),
         _ => true,
-    }
+    };
+    let os = match (&a.os, &b.os) {
+        (Some(x), Some(y)) => x.iter().any(|o| y.contains(o)),
+        _ => true,
+    };
+    rx && os
 }
 
 #[cfg(test)]

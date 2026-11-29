@@ -181,6 +181,10 @@ pub struct LocalDevice {
     /// Its name in the key store (Known).
     pub name: Option<String>,
     pub layout: Option<Layout>,
+    /// Its "Target computer" setting (Known).
+    pub os_override: Option<super::TargetOs>,
+    /// Its "Swap ⌘ and Ctrl" setting (Known).
+    pub swap: super::SwapSetting,
     /// It is the receiver selected for control: taking control would loop.
     pub is_target: bool,
     /// One line: what is plugged in.
@@ -281,6 +285,8 @@ pub fn resolve(
                     fw: None,
                     name: None,
                     layout: None,
+                    os_override: None,
+                    swap: Default::default(),
                     is_target: false,
                     summary: format!("{label} is plugged into {host}, ready to be set up."),
                     bundled: bundled(b),
@@ -297,6 +303,8 @@ pub fn resolve(
                     fw: None,
                     name: None,
                     layout: None,
+                    os_override: None,
+                    swap: Default::default(),
                     is_target: false,
                     summary: format!("{label} in update mode is plugged into {host}, but HIDCast doesn't support this board."),
                     bundled: None,
@@ -315,6 +323,8 @@ pub fn resolve(
             fw: None,
             name: None,
             layout: None,
+            os_override: None,
+            swap: Default::default(),
             is_target: false,
             summary: format!("A HIDCast receiver is plugged into {host}, but it can't be read: {e}"),
             bundled: None,
@@ -348,6 +358,8 @@ pub fn resolve(
                 fw: Some(i.clone()),
                 name: known.map(|k| k.name.clone()),
                 layout: known.map(|k| k.layout),
+                os_override: known.and_then(|k| k.os_override),
+                swap: known.map(|k| k.swap).unwrap_or_default(),
                 is_target: known.is_some() && i.dev_id == selected,
                 summary,
                 bundled: b,
@@ -514,7 +526,7 @@ async fn ensure_bootloader(ctx: &JobCtx, req: &JobRequest) -> Result<Detected, S
 }
 
 async fn ble_enter_bootloader(ctx: &JobCtx, dev_id: u64, psk: Psk, tweak: Option<super::LinkTweak>) -> Result<(), String> {
-    let rx = ReceiverInfo { dev_id, psk, name: String::new(), layout: Layout::default() };
+    let rx = ReceiverInfo { dev_id, psk, ..Default::default() };
     let c = ctx.radio.connector(&rx).await?;
     let mut cfg = LinkConfig::new(dev_id, psk);
     cfg.reconnect = false;
@@ -552,12 +564,24 @@ impl Rollback {
             log::warn!("rollback: could not remove the unused key {:016x}: {e}", self.new_id);
         }
         if let Some((o, board)) = &self.old {
-            let r = self.store.add(o, board).and_then(|()| self.store.set_layout(o.dev_id, o.layout));
+            let r = self.store.add(o, board).and_then(|()| save_prefs(&*self.store, o));
             if let Err(e) = r {
                 log::warn!("rollback: could not restore {:?}: {e}", o.name);
             }
         }
     }
+}
+
+/// Store `rx`'s layout, and its target OS and swap settings when not automatic.
+fn save_prefs(store: &dyn ReceiverSource, rx: &ReceiverInfo) -> Result<(), String> {
+    store.set_layout(rx.dev_id, rx.layout)?;
+    if rx.os_override.is_some() {
+        store.set_target_os(rx.dev_id, rx.os_override)?;
+    }
+    if rx.swap != super::SwapSetting::Auto {
+        store.set_swap(rx.dev_id, rx.swap)?;
+    }
+    Ok(())
 }
 
 impl Drop for Rollback {
@@ -603,8 +627,17 @@ pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
             if let Some(o) = &req.old {
                 ctx.store.forget(o.dev_id).map_err(|e| format!("Could not replace the old key: {e}"))?;
             }
-            let rx = ReceiverInfo { dev_id: k.dev_id, psk: k.psk, name: name.to_string(), layout: req.layout };
-            let saved = ctx.store.add(&rx, &req.board).and_then(|()| ctx.store.set_layout(rx.dev_id, rx.layout));
+            // A new key for a known receiver keeps its target settings.
+            let old = req.old.as_ref();
+            let rx = ReceiverInfo {
+                dev_id: k.dev_id,
+                psk: k.psk,
+                name: name.to_string(),
+                layout: req.layout,
+                os_override: old.and_then(|o| o.os_override),
+                swap: old.map(|o| o.swap).unwrap_or_default(),
+            };
+            let saved = ctx.store.add(&rx, &req.board).and_then(|()| save_prefs(&*ctx.store, &rx));
             if let Err(e) = saved {
                 rb.run();
                 return Err(format!("Could not save the key: {e}"));
@@ -660,7 +693,7 @@ mod tests {
     use super::*;
 
     fn rx(id: u64, name: &str) -> ReceiverInfo {
-        ReceiverInfo { dev_id: id, psk: [1; 32], name: name.into(), layout: Layout::EnGb }
+        ReceiverInfo { dev_id: id, psk: [1; 32], name: name.into(), layout: Layout::EnGb, ..Default::default() }
     }
     fn running(id: Option<u64>, flavor: Flavor, v: (u8, u8, u8)) -> Detected {
         Detected::Running {

@@ -28,7 +28,7 @@ async fn start() -> (MockReceiver, LinkHandle) {
 }
 
 fn mac(steps: Vec<Step>) -> Macro {
-    Macro { name: "test".into(), slot: None, steps, targets: None, confirm: false }
+    Macro { name: "test".into(), slot: None, steps, targets: None, confirm: false, os: None }
 }
 
 fn chord(s: &str) -> Step {

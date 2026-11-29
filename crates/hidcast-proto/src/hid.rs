@@ -70,6 +70,30 @@ impl KeyboardReport {
     pub fn is_empty(&self) -> bool {
         *self == Self::EMPTY
     }
+
+    /// The same snapshot with Ctrl and GUI (⌘ / Win / Super) swapped on each
+    /// side: LCTRL↔LGUI, RCTRL↔RGUI, in the modifier byte and in any key
+    /// slot that holds a modifier usage (0xE0/0xE3/0xE4/0xE7). The
+    /// Cmd↔Ctrl swap (PLAN.md §6a). Its own inverse.
+    pub fn swap_ctrl_gui(&self) -> Self {
+        use modifier as m;
+        let b = self.modifiers;
+        let keep = b & !(m::LEFT_CTRL | m::LEFT_GUI | m::RIGHT_CTRL | m::RIGHT_GUI);
+        let mv = |from: u8, to: u8| if b & from != 0 { to } else { 0 };
+        let modifiers = keep
+            | mv(m::LEFT_CTRL, m::LEFT_GUI)
+            | mv(m::LEFT_GUI, m::LEFT_CTRL)
+            | mv(m::RIGHT_CTRL, m::RIGHT_GUI)
+            | mv(m::RIGHT_GUI, m::RIGHT_CTRL);
+        let keys = self.keys.map(|k| match k {
+            usage::LEFT_CTRL => usage::LEFT_GUI,
+            usage::LEFT_GUI => usage::LEFT_CTRL,
+            usage::RIGHT_CTRL => usage::RIGHT_GUI,
+            usage::RIGHT_GUI => usage::RIGHT_CTRL,
+            k => k,
+        });
+        Self { modifiers, keys }
+    }
 }
 
 /// Tracks pressed keyboard usages and produces snapshot reports.
@@ -293,6 +317,31 @@ impl MouseAccumulator {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn swap_ctrl_gui() {
+        use modifier as m;
+        let r = |modifiers, keys| KeyboardReport { modifiers, keys };
+        // ⌘C → Ctrl+C, and the other way round; Shift/Alt untouched.
+        let cmd_c = r(m::LEFT_GUI, [0x06, 0, 0, 0, 0, 0]);
+        assert_eq!(cmd_c.swap_ctrl_gui(), r(m::LEFT_CTRL, [0x06, 0, 0, 0, 0, 0]));
+        let all = r(m::LEFT_CTRL | m::LEFT_SHIFT | m::RIGHT_GUI | m::RIGHT_ALT, [0; 6]);
+        assert_eq!(all.swap_ctrl_gui(), r(m::LEFT_GUI | m::LEFT_SHIFT | m::RIGHT_CTRL | m::RIGHT_ALT, [0; 6]));
+        let both = r(m::LEFT_CTRL | m::LEFT_GUI, [0; 6]);
+        assert_eq!(both.swap_ctrl_gui(), both);
+        // Modifier usages in the key array follow too.
+        let ks = r(0, [usage::LEFT_CTRL, usage::LEFT_GUI, usage::RIGHT_CTRL, usage::RIGHT_GUI, usage::LEFT_ALT, 0x04]);
+        assert_eq!(ks.swap_ctrl_gui().keys, [usage::LEFT_GUI, usage::LEFT_CTRL, usage::RIGHT_GUI, usage::RIGHT_CTRL, usage::LEFT_ALT, 0x04]);
+        // Involution; rollover and empty pass through.
+        for b in 0..=255u8 {
+            let x = r(b, [0x04, usage::LEFT_GUI, 0, 0, 0, 0]);
+            assert_eq!(x.swap_ctrl_gui().swap_ctrl_gui(), x);
+            assert_eq!(x.swap_ctrl_gui().modifiers.count_ones(), b.count_ones());
+        }
+        assert_eq!(KeyboardReport::EMPTY.swap_ctrl_gui(), KeyboardReport::EMPTY);
+        let roll = r(0, [usage::ERROR_ROLLOVER; 6]);
+        assert_eq!(roll.swap_ctrl_gui(), roll);
+    }
+
     use super::*;
 
     #[test]

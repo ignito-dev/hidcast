@@ -14,7 +14,7 @@ use hidcast_proto::hid::led;
 
 use crate::controller::{
     self, Controller, MacroProvider, ControllerConfig, Deps, PermissionProblem, Permissions, Phase, Radio, ReceiverInfo,
-    ReceiverSource, ScanHit, UiState, banner,
+    ReceiverSource, ScanHit, SwapSetting, TargetOs, UiState, banner,
 };
 use crate::controller::macros::MacroEntry;
 use crate::store::{KeyStore, dev_id_hex};
@@ -376,6 +376,8 @@ pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
         psk: p.psk,
         name: p.name.clone(),
         layout: meta.as_ref().map(layout_for).unwrap_or_default(),
+        os_override: meta.as_ref().and_then(crate::store::os_override),
+        swap: SwapSetting::from_stored(meta.as_ref().and_then(|m| m.swap_cmd_ctrl)),
     };
     let backend = default_backend();
     let backend_name = backend.name();
@@ -401,8 +403,8 @@ pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
     println!("  {hotkey}            grab: keyboard and mouse go to the target");
     println!("  while grabbed, {hotkey} enters the command layer, then:");
     println!("    {hotkey} / Esc / wait 1.5 s   release");
-    println!("    Del or Backspace         send Ctrl+Alt+Del");
-    println!("    L                        send Win+L");
+    println!("    Del or Backspace         send Ctrl+Alt+Del (Force Quit on a Mac target)");
+    println!("    L                        lock the target (Win+L, or Ctrl+Cmd+Q on a Mac)");
     println!("    1-9                      macro 1-9");
     println!("  {}", hidcast_capture::Router::emergency_help());
     println!("  Ctrl+C (while released)    quit");
@@ -569,6 +571,12 @@ impl ReceiverSource for StoreReceivers {
     fn set_layout(&self, dev_id: u64, layout: Layout) -> Result<(), String> {
         self.with(|s| s.set_layout(&dev_id_hex(dev_id), layout).map(|_| ()))
     }
+    fn set_target_os(&self, dev_id: u64, os: Option<TargetOs>) -> Result<(), String> {
+        self.with(|s| s.set_target_os(&dev_id_hex(dev_id), os).map(|_| ()))
+    }
+    fn set_swap(&self, dev_id: u64, swap: SwapSetting) -> Result<(), String> {
+        self.with(|s| s.set_swap(&dev_id_hex(dev_id), swap.to_stored()).map(|_| ()))
+    }
     fn board(&self, dev_id: u64) -> Option<String> {
         self.with(|s| s.find_by_dev_id(dev_id)).ok().flatten().map(|m| m.board)
     }
@@ -618,7 +626,14 @@ pub fn load_receivers(store: &KeyStore) -> Result<Vec<ReceiverInfo>> {
     for m in store.list()? {
         let dev_id = m.dev_id()?;
         match store.psk(dev_id)? {
-            Some(psk) => v.push(ReceiverInfo { dev_id, psk, name: m.name.clone(), layout: layout_for(&m) }),
+            Some(psk) => v.push(ReceiverInfo {
+                dev_id,
+                psk,
+                name: m.name.clone(),
+                layout: layout_for(&m),
+                os_override: crate::store::os_override(&m),
+                swap: SwapSetting::from_stored(m.swap_cmd_ctrl),
+            }),
             None => log::warn!("no key for {:?} ({}); skipping it", m.name, m.dev_id),
         }
     }

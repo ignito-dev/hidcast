@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use hidcast_proto::os_detect::{OsFingerprint, FINGERPRINT_MAX_LEN};
 use hidcast_proto::usb::{self, request, DeviceInfo, DEVICE_INFO_MAX_LEN};
 use nusb::transfer::{ControlIn, ControlOut, ControlType, Recipient, TransferError};
 use nusb::MaybeFuture;
@@ -104,6 +105,32 @@ impl Receiver {
             }
             Err(source) => Err(Error::Transfer { op: "ENTER_BOOTLOADER", source }),
         }
+    }
+
+    /// Dev firmware only: the OS fingerprint of the current USB enumeration
+    /// ([`request::GET_OS_FINGERPRINT`]). Release firmware stalls it
+    /// ([`Error::Refused`]).
+    pub fn get_os_fingerprint(&self) -> Result<OsFingerprint> {
+        let r = self
+            .interface
+            .control_in(
+                ControlIn {
+                    control_type: ControlType::Vendor,
+                    recipient: Recipient::Interface,
+                    request: request::GET_OS_FINGERPRINT,
+                    value: 0,
+                    index: self.iface_num as u16,
+                    length: FINGERPRINT_MAX_LEN as u16,
+                },
+                TIMEOUT,
+            )
+            .wait();
+        let data = match r {
+            Ok(d) => d,
+            Err(TransferError::Stall) => return Err(Error::Refused("GET_OS_FINGERPRINT")),
+            Err(source) => return Err(Error::Transfer { op: "GET_OS_FINGERPRINT", source }),
+        };
+        postcard::from_bytes(&data).map_err(|e| Error::BadDeviceInfo(format!("OS fingerprint: {e} ({} bytes)", data.len())))
     }
 
     pub fn identify(&self) -> Result<()> {
