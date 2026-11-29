@@ -75,6 +75,11 @@ pub enum DeviceMsg {
     /// Reply to [`HostMsg::EnterBootloader`]: the device resets into its
     /// bootloader right after sending this.
     EnteringBootloader,
+    /// Smoothed RSSI (dBm) the receiver measures on the host's packets for
+    /// this connection. Sent once the session is active, then whenever it
+    /// moves by at least [`LINK_QUALITY_DELTA_DB`], and at least every
+    /// [`LINK_QUALITY_REFRESH_MS`].
+    LinkQuality { rssi: i8 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +96,13 @@ pub struct DeviceStatus {
 pub const HEARTBEAT_INTERVAL_MS: u32 = 50;
 /// Device releases everything after this long without a valid frame.
 pub const LINK_TIMEOUT_MS: u32 = 150;
+
+/// The receiver samples the connection RSSI this often.
+pub const LINK_QUALITY_SAMPLE_MS: u32 = 2_000;
+/// ...and reports a change of at least this many dB right away.
+pub const LINK_QUALITY_DELTA_DB: u8 = 2;
+/// ...and repeats an unchanged value at least this often.
+pub const LINK_QUALITY_REFRESH_MS: u32 = 10_000;
 
 /// Largest serialized message (generous). Frames add [`crate::frame::SEALED_OVERHEAD`].
 pub const MAX_MSG_LEN: usize = 48;
@@ -129,5 +141,8 @@ mod tests {
         assert_eq!(postcard::to_slice(&HostMsg::Identify, &mut buf).unwrap(), &[8]);
         assert_eq!(postcard::to_slice(&HostMsg::EnterBootloader, &mut buf).unwrap(), &[9]);
         assert_eq!(postcard::to_slice(&DeviceMsg::EnteringBootloader, &mut buf).unwrap(), &[4]);
+        assert_eq!(postcard::to_slice(&DeviceMsg::LinkQuality { rssi: -58 }, &mut buf).unwrap(), &[5, (-58i8) as u8]);
+        let m = DeviceMsg::LinkQuality { rssi: -127 };
+        assert_eq!(postcard::from_bytes::<DeviceMsg>(postcard::to_slice(&m, &mut buf).unwrap()).unwrap(), m);
     }
 }

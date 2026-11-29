@@ -141,6 +141,10 @@ pub enum LinkEvent {
     Leds(u8),
     Status(DeviceStatus),
     SyncAck(u32),
+    /// Live link quality: smoothed RSSI in dBm that the receiver measures on
+    /// our packets. Only while a session is active; a fresh session starts
+    /// without one until the receiver's first report.
+    LinkQuality(i8),
     /// Something worth showing the user that didn't end the session.
     Error(String),
     /// The actor exited (shutdown, or a rejection that retrying can't fix).
@@ -885,6 +889,7 @@ impl Core {
                 match p.msg {
                     Some(DeviceMsg::Leds(l)) => self.emit(LinkEvent::Leds(l)),
                     Some(DeviceMsg::Status(s)) => self.emit(LinkEvent::Status(s)),
+                    Some(DeviceMsg::LinkQuality { rssi }) => self.emit(LinkEvent::LinkQuality(rssi)),
                     Some(DeviceMsg::SyncAck(n)) => {
                         let (done, keep): (Vec<_>, Vec<_>) =
                             self.sync_awaiting.drain(..).partition(|(id, _)| seq_le(*id, n));

@@ -256,6 +256,72 @@ pub fn send(a: &SendArgs, store: &KeyStore) -> Result<()> {
     })
 }
 
+#[derive(clap::Args, Debug)]
+pub struct LinkTestArgs {
+    #[command(flatten)]
+    pub sel: ReceiverArg,
+    /// Stay connected this many seconds.
+    #[arg(long, default_value_t = 10)]
+    pub seconds: u64,
+    /// Give up connecting after this many seconds.
+    #[arg(long, default_value_t = 30)]
+    pub connect_timeout: u64,
+}
+
+/// `link-test`: connect, print the receiver's link-quality (RSSI) reports
+/// and status for a while, disconnect. Sends nothing but the handshake and
+/// heartbeats, so nothing reaches the target.
+pub fn link_test(a: &LinkTestArgs, store: &KeyStore) -> Result<()> {
+    let p = pick(store, &a.sel)?;
+    let rt = runtime()?;
+    eprintln!("Connecting to {:?} ({})...", p.name, dev_id_hex(p.dev_id));
+    rt.block_on(async {
+        let connector = BleConnector::new(p.dev_id, p.psk).await.map_err(ble_hint)?;
+        let (link, mut events) = Link::spawn(connector, LinkConfig::new(p.dev_id, p.psk), None);
+        let start = tokio::time::Instant::now();
+        let mut active_at = None;
+        let mut reports = 0u32;
+        let connect_by = start + Duration::from_secs(a.connect_timeout);
+        loop {
+            let until = match active_at {
+                Some(t) => t + Duration::from_secs(a.seconds),
+                None => connect_by,
+            };
+            let e = match tokio::time::timeout_at(until, events.recv()).await {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
+                Err(_) if active_at.is_none() => {
+                    link.shutdown().await;
+                    bail!("could not connect within {} s", a.connect_timeout);
+                }
+                Err(_) => break,
+            };
+            let t = start.elapsed().as_secs_f64();
+            match e {
+                LinkEvent::Active => {
+                    active_at = Some(tokio::time::Instant::now());
+                    println!("[{t:6.2}s] session active; listening for {} s", a.seconds);
+                }
+                LinkEvent::LinkQuality(rssi) => {
+                    reports += 1;
+                    println!("[{t:6.2}s] link quality: {rssi} dBm ({}/4 bars)", controller::rssi_bars(rssi));
+                }
+                LinkEvent::Status(st) => println!("[{t:6.2}s] receiver USB status: {st:?}"),
+                LinkEvent::Leds(v) => println!("[{t:6.2}s] target LEDs: {}", leds(v)),
+                LinkEvent::Disconnected(r) => println!("[{t:6.2}s] disconnected: {r}"),
+                LinkEvent::Error(m) => println!("[{t:6.2}s] link error: {m}"),
+                LinkEvent::Stopped => break,
+                other => log::debug!("link event {other:?}"),
+            }
+        }
+        link.shutdown().await;
+        if reports == 0 {
+            println!("No link-quality reports (receiver firmware too old?).");
+        }
+        anyhow::Ok(())
+    })
+}
+
 fn parse_chord_arg(s: &str) -> Result<Vec<hidcast_capture::HidKey>> {
     parse_chord(s).ok_or_else(|| anyhow!("can't parse key/chord {s:?} (examples: \"Ctrl+Alt+Del\", \"Win+R\", \"F12\")"))
 }

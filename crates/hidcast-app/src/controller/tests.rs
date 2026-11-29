@@ -330,7 +330,37 @@ fn rescan_marks_in_range() {
     r.h.send(UiCommand::Rescan);
     let s = wait(&r.h, "scan", |s| s.receivers.first().is_some_and(|v| v.in_range));
     assert_eq!(s.receivers[0].rssi, Some(-55));
-    assert_eq!(s.rssi, Some(-55));
+    // The scan RSSI is for the picker only; the top bar waits for the live value.
+    assert!(!s.rssi_live);
+}
+
+#[test]
+fn live_rssi_follows_the_session() {
+    let r = rig();
+    wait(&r.h, "link up", |s| s.link_up);
+    let s = r.h.state();
+    assert_eq!((s.rssi, s.rssi_live, s.signal_bars()), (None, false, None));
+    assert_eq!(s.signal_tip(), "Signal strength not reported yet");
+    assert!(r.mock.notify(&DeviceMsg::LinkQuality { rssi: -58 }));
+    let s = wait(&r.h, "live rssi", |s| s.rssi == Some(-58));
+    assert!(s.rssi_live);
+    assert_eq!(s.signal_bars(), Some(4));
+    assert_eq!(s.signal_tip(), "Signal \u{2212}58 dBm");
+    assert!(r.mock.notify(&DeviceMsg::LinkQuality { rssi: -83 }));
+    let s = wait(&r.h, "weaker", |s| s.rssi == Some(-83));
+    assert_eq!(s.signal_bars(), Some(1));
+    r.mock.fail_next_connects(1000);
+    r.mock.drop_link();
+    let s = wait(&r.h, "cleared", |s| !s.link_up);
+    assert_eq!((s.rssi, s.rssi_live, s.signal_bars()), (None, false, None));
+}
+
+#[test]
+fn rssi_bar_thresholds() {
+    let cases = [(0, 4), (-60, 4), (-61, 3), (-70, 3), (-71, 2), (-80, 2), (-81, 1), (-90, 1), (-91, 0), (-127, 0)];
+    for (rssi, bars) in cases {
+        assert_eq!(rssi_bars(rssi), bars, "{rssi} dBm");
+    }
 }
 
 fn slow_macro() -> MacroEntry {

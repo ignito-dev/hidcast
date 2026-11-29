@@ -20,7 +20,9 @@
 //!   attacker can't lock the owner out for long;
 //! - the sealed `EnterBootloader` (the only way into the bootloader in
 //!   release builds);
-//! - keyboard LED and USB status changes are pushed to the host.
+//! - keyboard LED and USB status changes are pushed to the host, and so is
+//!   the link quality: the RSSI of the host's packets (HCI Read RSSI),
+//!   smoothed and reported on change (see `link_quality`).
 //!
 //! Advertising: flags + 128-bit service UUID in the advertisement; the
 //! manufacturer data (salted PSK tag) and the generic name "HIDCast" in the
@@ -34,7 +36,7 @@ use core::cell::{Cell, RefCell};
 
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
-use embassy_futures::select::{Either, Either4, select, select4};
+use embassy_futures::select::{Either, Either4, select, select3, select4};
 use embassy_nrf::Peri;
 use embassy_nrf::peripherals::RNG;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -45,7 +47,10 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use hidcast_proto::adv;
 use hidcast_proto::crypto::CryptoError;
 use hidcast_proto::frame::{FrameError, KIND_HANDSHAKE, MAX_FRAME_LEN, MIN_ATT_MTU, encode_handshake};
-use hidcast_proto::msg::{DeviceMsg, HandshakeD2H, HostMsg, NONCE_LEN, RejectReason};
+use hidcast_proto::msg::{
+    DeviceMsg, HandshakeD2H, HostMsg, LINK_QUALITY_DELTA_DB, LINK_QUALITY_REFRESH_MS, LINK_QUALITY_SAMPLE_MS, NONCE_LEN,
+    RejectReason,
+};
 use hidcast_proto::session::{DeviceEndpoint, SessionError};
 use nrf_sdc::mpsl::{self, MultiprotocolServiceLayer};
 use nrf_sdc::{self as sdc, SoftdeviceController};
@@ -89,6 +94,11 @@ const BOOTLOADER_ACK_DELAY: Duration = Duration::from_millis(300);
 /// SyncAck waits at most this long for the HID queues to drain.
 const SYNC_DRAIN_MAX: Duration = Duration::from_millis(100);
 const IDENTIFY_MS: u32 = 2000;
+/// Connection RSSI sampling and reporting (see `link_quality`).
+const LQ_SAMPLE: Duration = Duration::from_millis(LINK_QUALITY_SAMPLE_MS as u64);
+const LQ_REFRESH: Duration = Duration::from_millis(LINK_QUALITY_REFRESH_MS as u64);
+/// HCI Read RSSI: "RSSI is not available".
+const RSSI_UNAVAILABLE: i8 = 127;
 
 /// LL data PDU payload (and L2CAP MTU): ATT MTU 247 + 4-byte L2CAP header.
 const LL_PAYLOAD: u16 = 251;
@@ -455,6 +465,8 @@ struct Ctx<'a> {
     tx_lock: Mutex<NoopRawMutex, ()>,
     sync_q: Channel<NoopRawMutex, u32, 8>,
     activated: Signal<NoopRawMutex, ()>,
+    /// A session became active: restart link-quality reporting.
+    lq_restart: Signal<NoopRawMutex, ()>,
     garbage: Cell<u8>,
     /// Handshake attempts on this connection.
     hellos: Cell<u8>,
@@ -515,6 +527,7 @@ async fn serve(stack: &'static BleStack, server: &'static Server<'static>, conn:
         tx_lock: Mutex::new(()),
         sync_q: Channel::new(),
         activated: Signal::new(),
+        lq_restart: Signal::new(),
         garbage: Cell::new(0),
         hellos: Cell::new(0),
         // Counted from the connection, so a central that never writes is
@@ -522,7 +535,67 @@ async fn serve(stack: &'static BleStack, server: &'static Server<'static>, conn:
         deadline: Cell::new(Some(Instant::now() + HANDSHAKE_TIMEOUT)),
         closing: Cell::new(None),
     };
-    select(inbound(&ctx), join(outbound(&ctx), tune_link(stack, conn))).await;
+    select3(inbound(&ctx), join(outbound(&ctx), tune_link(stack, conn)), link_quality(stack, &ctx)).await;
+}
+
+/// Smoothed connection RSSI: an EMA with α = 1/4, kept in quarter-dB.
+#[derive(Default)]
+struct RssiFilter {
+    q4: Option<i16>,
+}
+
+impl RssiFilter {
+    fn update(&mut self, rssi: i8) -> i8 {
+        let x = i16::from(rssi) * 4;
+        let q4 = match self.q4 {
+            None => x,
+            Some(q) => q + (x - q) / 4,
+        };
+        self.q4 = Some(q4);
+        // Round to the nearest dB (q4 / 4, half away from zero).
+        let r = if q4 < 0 { (q4 - 2) / 4 } else { (q4 + 2) / 4 };
+        r.clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as i8
+    }
+}
+
+/// While a session is active, read the connection RSSI (HCI LE Read RSSI,
+/// one short command to the controller) every `LQ_SAMPLE`, smooth it, and
+/// report `LinkQuality` on the session's first sample, on a change of
+/// `LINK_QUALITY_DELTA_DB`, and at least every `LQ_REFRESH`. A new session
+/// starts over. Never returns.
+async fn link_quality(stack: &'static BleStack, ctx: &Ctx<'_>) {
+    let mut filter = RssiFilter::default();
+    let mut last: Option<(i8, Instant)> = None;
+    loop {
+        if let Either::Second(()) = select(Timer::after(LQ_SAMPLE), ctx.lq_restart.wait()).await {
+            filter = RssiFilter::default();
+            last = None;
+            // Let the host's first sealed frames through before sampling.
+            Timer::after_millis(200).await;
+        }
+        if !ctx.link.borrow().ep.is_active() || ctx.closing.get().is_some() {
+            filter = RssiFilter::default();
+            last = None;
+            continue;
+        }
+        let rssi = match ctx.conn.raw().rssi(stack).await {
+            Ok(r) if r != RSSI_UNAVAILABLE => r,
+            _ => continue,
+        };
+        let smooth = filter.update(rssi);
+        let now = Instant::now();
+        let due = match last {
+            None => true,
+            Some((v, t)) => {
+                smooth.abs_diff(v) >= LINK_QUALITY_DELTA_DB || now.saturating_duration_since(t) >= LQ_REFRESH
+            }
+        };
+        if due {
+            crate::dlog!("ble: rssi {} (smoothed {})", rssi, smooth);
+            ctx.send(DeviceMsg::LinkQuality { rssi: smooth }).await;
+            last = Some((smooth, now));
+        }
+    }
 }
 
 /// Ask for a fast, low-latency link. Best effort: the central decides.
@@ -633,6 +706,7 @@ async fn on_frame(ctx: &Ctx<'_>, frame: &mut [u8]) {
             drop(_g);
             if p.became_active {
                 ctx.activated.signal(());
+                ctx.lq_restart.signal(());
             }
             if let Some(msg) = p.msg {
                 handle_msg(ctx, msg, epoch).await;
