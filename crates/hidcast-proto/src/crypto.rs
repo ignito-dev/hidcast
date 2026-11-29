@@ -155,10 +155,8 @@ impl Opener {
             return Err(CryptoError::Malformed);
         }
         let ctr = u32::from_le_bytes(frame[1..5].try_into().unwrap());
-        if let Some(last) = self.last {
-            if ctr <= last {
-                return Err(CryptoError::Replay);
-            }
+        if self.last.is_some_and(|last| ctr <= last) {
+            return Err(CryptoError::Replay);
         }
         let aad = aad_for(&frame[..SEALED_HEADER], self.dir);
         let body_end = frame.len() - TAG_LEN;
