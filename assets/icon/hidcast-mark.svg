@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="196 196 632 632" width="632" height="632">
+  <title>HIDCast</title>
+  <!-- Logomark without the app-icon tile. Keycap uses currentColor so it adapts to light/dark. -->
+  <rect x="196" y="468" width="360" height="360" rx="74" fill="currentColor" fill-opacity="0.45"/>
+  <rect x="224" y="476" width="304" height="292" rx="56" fill="currentColor"/>
+  <g stroke="#F0A202" stroke-width="46" stroke-linecap="round">
+    <line x1="590" y1="434" x2="604" y2="420" stroke-opacity="0.35"/>
+    <line x1="652" y1="372" x2="666" y2="358" stroke-opacity="0.65"/>
+  </g>
+  <rect x="660" y="196" width="168" height="168" rx="40" fill="#F0A202"/>
+</svg>

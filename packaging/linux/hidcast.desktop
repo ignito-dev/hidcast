@@ -3,5 +3,6 @@ Type=Application
 Name=HIDCast
 Comment=Keyboard and mouse to another PC over Bluetooth (KVM without the V)
 Exec=hidcast
+Icon=hidcast
 Terminal=false
 Categories=Utility;
