@@ -250,6 +250,32 @@ generate them ourselves**. Two ways to trigger them:
 
 ---
 
+## 5c. App UI: no hidden state (user requirement)
+
+**No tray/background app.** A normal window is shown whenever HIDCast runs, and closing it quits the
+app and releases everything. The user must never wonder "why isn't my keyboard working?".
+
+- **Status banner** (large, colour‑coded, plain language):
+  - grey *Searching*
+  - blue *Connected, released*: "your keyboard & mouse control THIS computer"
+  - orange/red **CAPTURED**: "going to <target>. To get them back: double‑tap Right Alt/⌥, then Esc"
+  - purple *Command layer*: lists the keys
+  - yellow *Auto‑released (reason)*: shown for a few seconds
+- **Always‑on‑top, click‑through overlay** while captured: "● Controlling <target> · double‑tap
+  Right ⌥ to return". The window border also turns orange while captured.
+- **Audio cues**: distinct tones on capture and release, because the user is looking at the
+  target's screen, not this one.
+- **Emergency release independent of the hotkey**: hold **both Shift keys for 3 s**. Shown in
+  every state. The watchdog and link‑loss auto‑release remain.
+- "Control <target>" button (an alternative to the hotkey), receiver selector, link status, and
+  the target's lock LEDs.
+- Soft‑key panel, macros, "Type clipboard" (§5b).
+- macOS permissions screen with steps and buttons that open the right Settings pages.
+- Tech: `eframe`/`egui`. The overlay is a second viewport (always on top, undecorated,
+  transparent, mouse passthrough).
+
+---
+
 ## 6. Phases
 
 **Phase 0 — Foundations (single agent, ~1 day)**
@@ -272,7 +298,7 @@ generate them ourselves**. Two ways to trigger them:
 
 **Phase 3 — Product**
 - Provisioning UX with the button confirmation, the keyring, and multiple receivers (names, Identify).
-- Tray app: status, target list, hotkey config. Use `tray-icon` plus a small `egui` window.
+- **App window, not a tray app** (§5c): status banner, captured overlay, audio cues, emergency release.
 - **Soft‑key panel, command layer, macro engine** (§5b):
   - The command layer belongs in Track C's hotkey state machine; build it early.
   - The panel and the macro editor come in this phase.
