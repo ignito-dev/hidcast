@@ -3,7 +3,8 @@
 #
 #   packaging/macos/build-app.sh                 # ad-hoc signed (dev)
 #   SIGN_IDENTITY="HIDCast Dev" packaging/macos/build-app.sh
-#   SIGN_IDENTITY="Developer ID Application: …" packaging/macos/build-app.sh
+#   SIGN_IDENTITY="Developer ID Application: …" NOTARY_PROFILE=hidcast-notary \
+#     packaging/macos/build-app.sh      # signed, notarized, stapled .app/.zip/.dmg
 #
 # Why sign with a stable identity: macOS ties the Input Monitoring /
 # Accessibility / Bluetooth grants to the code signature. Ad-hoc signatures
@@ -32,9 +33,28 @@ cp assets/icon/HIDCast.icns "$app/Contents/Resources/HIDCast.icns"
 sed "s/__VERSION__/${version:-0.1.0}/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 
 identity="${SIGN_IDENTITY:--}"
-codesign --force --options runtime --timestamp=none \
+# Notarization needs a secure timestamp; ad-hoc signing can't get one.
+ts="--timestamp"; [[ "$identity" == "-" ]] && ts="--timestamp=none"
+codesign --force --options runtime "$ts" \
   --entitlements packaging/macos/entitlements.plist \
   --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
 ( cd dist && rm -f HIDCast.zip && ditto -c -k --keepParent HIDCast.app HIDCast.zip )
+
+# Notarize when a Developer ID identity and a notarytool keychain profile are
+# set: NOTARY_PROFILE=hidcast-notary (created once with
+# `xcrun notarytool store-credentials hidcast-notary --apple-id … --team-id …`).
+if [[ -n "${NOTARY_PROFILE:-}" && "$identity" != "-" ]]; then
+  echo "notarizing (this takes a few minutes)…"
+  xcrun notarytool submit dist/HIDCast.zip --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$app"
+  ( cd dist && rm -f HIDCast.zip && ditto -c -k --keepParent HIDCast.app HIDCast.zip )
+  # A drag-to-Applications disk image.
+  rm -f dist/HIDCast.dmg
+  hdiutil create -volname HIDCast -srcfolder "$app" -ov -format UDZO dist/HIDCast.dmg >/dev/null
+  codesign --force --sign "$identity" dist/HIDCast.dmg
+  xcrun notarytool submit dist/HIDCast.dmg --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple dist/HIDCast.dmg
+  echo "notarized: dist/HIDCast.app, dist/HIDCast.zip, dist/HIDCast.dmg"
+fi
 echo "built $root/$app (signed with: $identity)"
