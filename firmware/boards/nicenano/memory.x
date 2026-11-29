@@ -4,12 +4,14 @@
  *   0x00000000 MBR
  *   0x00001000 S140 6.1.1 (unused, left in place)
  *   0x00026000 application            <- FLASH below
- *   0x000EC000 HIDCast key page (4 KiB, written by the host flasher)
- *   0x000ED000 free (Adafruit "user data")
+ *   0x000AC000 HIDCast key page (4 KiB, written by the host flasher)
+ *   0x000AD000 reserved by the bootloader (UF2 writes refused above
+ *              USER_FLASH_END = 0xAD000 in Adafruit bootloader 0.6.0)
  *   0x000F4000 UF2 bootloader + settings
  *
- * Same layout as Zephyr's dts/vendor/nordic/nrf52840_partition_uf2_sdv6.dtsi
- * (code partition 0x26000 len 0xC6000) used by ZMK's nice!nano board.
+ * App start matches Zephyr's nrf52840_partition_uf2_sdv6.dtsi (ZMK nice!nano).
+ * App end is limited by the bootloader's UF2 write window (verified in source
+ * and on hardware: blocks at 0xEC000 were rejected).
  * Must match hidcast_proto::board::NICENANO (checked by build.rs).
  *
  * RAM starts at +8: the MBR keeps its IRQ-forward address in the first word
@@ -17,6 +19,6 @@
  */
 MEMORY
 {
-  FLASH : ORIGIN = 0x00026000, LENGTH = 0x000C6000
+  FLASH : ORIGIN = 0x00026000, LENGTH = 0x00086000
   RAM   : ORIGIN = 0x20000008, LENGTH = 0x0003FFF8
 }

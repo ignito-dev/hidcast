@@ -109,9 +109,9 @@ hidcast/
 |---|---|---|
 | MBR | 0x0 – 0x1000 | |
 | S140 6.1.1 SoftDevice | 0x1000 – 0x26000 | **Left in place, never used.** We use `nrf-sdc` instead. The MBR and SoftDevice reset path forwards to the app. |
-| Application | 0x26000 – 0xEC000 | memory.x `FLASH ORIGIN = 0x26000` |
-| **Key page** | 0xEC000 – 0xED000 | Written only by the provisioning step of a flash |
-| Adafruit user‑data area | 0xED000 – 0xF4000 | Free; could hold host config later |
+| Application | 0x26000 – 0xAC000 | memory.x `FLASH ORIGIN = 0x26000` |
+| **Key page** | 0xAC000 – 0xAD000 | Last page the bootloader accepts over UF2 (`USER_FLASH_END = 0xAD000`). Written only by the provisioning step of a flash. |
+| Reserved by the bootloader | 0xAD000 – 0xF4000 | UF2 writes here are refused (reserved for bootloader updates and app data) |
 | Bootloader and settings | 0xF4000 – 0x100000 | |
 
 **Memory map: PCA10059 profile.** Application at 0x1000 – 0xDE000, key page at 0xDE000. The
@@ -183,10 +183,13 @@ The dongle never auto‑repeats keys; the target OS does that. Handshakes are ra
   backlog never builds.
 - Scroll is normalised to detents (Windows 120 units, macOS pixel accumulation, evdev hi‑res/120).
 
-**Hotkey:**
-- Configurable. Default **Ctrl+Shift+F12**, which toggles grab/release.
-- The chord's final key is never forwarded, and an all‑up is sent when the chord completes. The
-  target may briefly see Ctrl+Shift, which is harmless.
+**Hotkey** (no F‑keys: many laptops need Fn for them):
+- Default: **double‑tap Right Alt** (Right Option on macOS), two short taps within 300 ms with no
+  other key in between. Toggles grab/release.
+  - Holding AltGr to type accented characters never triggers it (long press ≠ tap).
+- Configurable: any double‑tap key or a chord such as `Ctrl+Alt+Space`.
+- The second tap is never forwarded, and an all‑up is sent on trigger so nothing sticks on the
+  target.
 - Matching uses left/right‑specific key codes and ignores the fake LCtrl that Windows generates for AltGr.
 
 **Safety nets on the host:**
@@ -212,8 +215,8 @@ generate them ourselves**. Two ways to trigger them:
    - Built‑in buttons: Ctrl+Alt+Del, Win, Win+L, Win+R, Alt+Tab, Alt+F4, Ctrl+Esc, Print Screen,
      Ctrl+Alt+F1…F12, Sys Req, F13–F24, Power/Sleep (System Control page), media keys.
    - Option for **sticky modifiers** (click Win, then type with the grab active).
-2. **Command layer while grabbed** (tmux‑style). Press the hotkey prefix, then a key:
-   - `Ctrl+Shift+F12` then `Del` → Ctrl+Alt+Del
+2. **Command layer while grabbed** (tmux‑style). Trigger the hotkey, then a key:
+   - double‑tap RAlt, then `Del` (or `Backspace`) → Ctrl+Alt+Del
    - then `L` → Win+L
    - then `1…9` → macro 1…9
    - then `Esc` → release the grab
