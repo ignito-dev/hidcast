@@ -10,6 +10,9 @@
 #   SKIP_FIRMWARE=1   use the release firmware already in firmware/dist/release
 #                     (CI builds it once on Linux) instead of building it here
 #   OUT_NAME=…        base name of the .zip/.dmg (default HIDCast)
+#   TARGET=…          Rust target triple, e.g. x86_64-apple-darwin for an
+#                     Intel build on Apple silicon (default: this Mac's)
+#   NOTARY_KEYCHAIN=… keychain holding NOTARY_PROFILE (default: the search list)
 #
 # Why sign with a stable identity: macOS ties the Input Monitoring /
 # Accessibility / Bluetooth grants to the code signature. Ad-hoc signatures
@@ -28,15 +31,21 @@ if [[ "${SKIP_FIRMWARE:-}" != 1 ]]; then
   FLAVOR=release ./firmware/build.sh nicenano >/dev/null
   FLAVOR=release ./firmware/build.sh pca10059 >/dev/null
 fi
-HIDCAST_FIRMWARE_DIR="$root/firmware/dist/release" \
-  cargo build --release -p hidcast-app --features embed-firmware
+target_args=()
+bin="target/release/hidcast"
+if [[ -n "${TARGET:-}" ]]; then
+  target_args=(--target "$TARGET")
+  bin="target/$TARGET/release/hidcast"
+fi
+HIDCAST_FIRMWARE_DIR="${HIDCAST_FIRMWARE_DIR:-$root/firmware/dist/release}" \
+  cargo build --release --locked -p hidcast-app --features embed-firmware "${target_args[@]+"${target_args[@]}"}"
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 name="${OUT_NAME:-HIDCast}"
 app="dist/HIDCast.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/hidcast "$app/Contents/MacOS/hidcast"
+cp "$bin" "$app/Contents/MacOS/hidcast"
 cp assets/icon/HIDCast.icns "$app/Contents/Resources/HIDCast.icns"
 sed "s/__VERSION__/${version:-0.1.0}/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 
@@ -48,7 +57,10 @@ codesign --force --options runtime "$ts" \
   --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
 
-notarize() { xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait; }
+notarize() {
+  xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" \
+    ${NOTARY_KEYCHAIN:+--keychain "$NOTARY_KEYCHAIN"} --wait
+}
 if [[ -n "${NOTARY_PROFILE:-}" && "$identity" != "-" ]]; then
   echo "notarizing the app (this takes a few minutes)…"
   ( cd dist && rm -f notarize.zip && ditto -c -k --keepParent HIDCast.app notarize.zip )
