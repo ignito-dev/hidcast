@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Build the receiver firmware and produce a raw .bin per board.
+#
+#   ./build.sh                 # nicenano (default features)
+#   ./build.sh pca10059
+#   ./build.sh nicenano usb-log   # extra features after the board name
+#
+# Output: dist/hidcast-<board>.bin (raw image, starts at the board's app base
+# address printed below) and the ELF path. The host flasher wraps the .bin
+# into UF2 / DFU packages and appends the key page.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+board="${1:-nicenano}"
+shift || true
+extra=("$@")
+
+features="board-${board},test-mode,panic-bootloader"
+for f in "${extra[@]+"${extra[@]}"}"; do features="${features},${f}"; done
+
+cargo build --release --no-default-features --features "${features}"
+
+target_dir="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+elf="${target_dir}/thumbv7em-none-eabihf/release/hidcast-fw"
+
+# objcopy: llvm-tools (rustup component add llvm-tools), else GNU arm-none-eabi.
+sysroot="$(rustc --print sysroot)"
+host="$(rustc -vV | sed -n 's/^host: //p')"
+objcopy="${sysroot}/lib/rustlib/${host}/bin/llvm-objcopy"
+if [[ ! -x "${objcopy}" ]]; then
+  objcopy="$(command -v rust-objcopy || command -v arm-none-eabi-objcopy || true)"
+fi
+[[ -n "${objcopy}" ]] || { echo "no objcopy found: rustup component add llvm-tools" >&2; exit 1; }
+
+mkdir -p dist
+bin="dist/hidcast-${board}.bin"
+"${objcopy}" -O binary "${elf}" "${bin}"
+cp "${elf}" "dist/hidcast-${board}.elf"
+
+base="$("${objcopy%objcopy}readobj" --sections "${elf}" 2>/dev/null \
+  | awk '/Name: .vector_table/{f=1} f&&/Address:/{print $2; exit}')" || true
+[[ -n "${base}" ]] || base="(see memory.x)"
+size="$(wc -c < "${bin}" | tr -d ' ')"
+
+echo
+echo "board:   ${board}"
+echo "ELF:     ${elf} (copied to $(pwd)/dist/hidcast-${board}.elf)"
+echo "BIN:     $(pwd)/${bin} (${size} bytes)"
+echo "base:    ${base}   (flash the .bin at this address)"
