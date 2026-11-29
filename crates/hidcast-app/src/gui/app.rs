@@ -25,7 +25,29 @@ use crate::controller::macros::{SoftKeyEntry, soft_key_groups, soft_keys};
 use crate::controller::{ControllerHandle, KeyPlatform, MacroView, PermissionProblem, Phase, UiCommand, UiState, banner, copy};
 
 const FLOW_MS: f32 = 380.;
+
+/// The hero's fixed geometry (px). The sum, [`hero::H`], is the same in
+/// every state: nothing below the hero moves when the state changes.
+pub mod hero {
+    pub const TOP: f32 = 12.;
+    pub const ROUTE: f32 = super::route::NODE_H;
+    pub const HEADING_GAP: f32 = 18.;
+    pub const HEADING: f32 = 28.;
+    pub const DETAIL_GAP: f32 = 6.;
+    /// Sub-line (two lines) + gap + keys row.
+    pub const SUB: f32 = 40.;
+    pub const KEYS_GAP: f32 = 10.;
+    pub const KEYS: f32 = 52.;
+    pub const DETAIL: f32 = SUB + KEYS_GAP + KEYS;
+    pub const BUTTON_GAP: f32 = 10.;
+    pub const BUTTON: f32 = 36.;
+    pub const EMERGENCY_GAP: f32 = 8.;
+    pub const EMERGENCY: f32 = 24.;
+    pub const H: f32 = TOP + ROUTE + HEADING_GAP + HEADING + DETAIL_GAP + DETAIL + BUTTON_GAP + BUTTON + EMERGENCY_GAP + EMERGENCY;
+}
 const PREVIEW_CHARS: usize = 240;
+/// The captured frame's width, reserved in every state.
+pub const FRAME: f32 = 3.;
 
 /// Sends commands to the controller (a no-op for canned states).
 #[derive(Clone, Default)]
@@ -287,11 +309,14 @@ impl Render for HidcastView {
             .bg(p.surface)
             .text_color(p.text)
             .text_size(px(size::BODY))
+            // A 3 px frame round the whole window, reserved in every state:
+            // amber while captured, the surface colour otherwise, so the
+            // content never moves when it appears.
+            .border(px(FRAME))
+            .border_color(if captured { theme::amber() } else { p.surface })
             .child(self.header(&s, &p, cx))
             .child(div().id("body").flex_1().min_h_0().overflow_y_scroll().child(body))
             .child(self.footer(&s, &p))
-            // Captured: a 3 px amber frame round the whole window.
-            .when(captured, |d| d.child(div().absolute().inset_0().border(px(3.)).border_color(theme::amber())))
     }
 }
 
@@ -354,11 +379,8 @@ impl HidcastView {
                 )
             });
 
-        let bars = copy::signal_bars(s.rssi);
-        let sig_tip = match s.rssi {
-            Some(r) => format!("Signal {r} dBm at the last scan"),
-            None => "Signal strength not known yet".into(),
-        };
+        let bars = s.signal_bars();
+        let sig_tip = s.signal_tip();
         let cmd = self.cmd.clone();
         let identify = Button::new("identify")
             .ghost()
@@ -469,6 +491,11 @@ impl HidcastView {
             .child(self.macros(s, p, window, cx))
     }
 
+    /// The hero: route diagram, heading, the detail box (sub-line and the
+    /// keys, the command-layer keys, or the auto-release banner), the
+    /// primary button and the emergency line. Every slot has a fixed height,
+    /// so the hero is [`hero::H`] tall in every state and nothing below it
+    /// moves when the state changes.
     fn hero(&self, s: &UiState, p: &Palette) -> impl IntoElement {
         let captured = banner::is_captured(&s.phase);
         let mode = match s.phase {
@@ -484,68 +511,17 @@ impl HidcastView {
             link_ok: s.link_up,
         };
         let target = s.target.clone().unwrap_or_else(|| "Receiver".into());
-        let link_lost = captured && !s.link_up;
 
-        let auto = match &s.phase {
-            Phase::AutoReleased { reason, .. } => Some(copy::auto_release_text(reason, s.platform)),
-            _ => None,
-        };
-
-        let mut col = div().flex().flex_col().pt(px(12.));
-        if let Some(text) = auto {
-            col = col.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .mb(px(16.))
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(px(8.))
-                    .bg(theme::red())
-                    .text_color(hsla(0., 0., 1., 1.))
-                    .child(Icon::new(IconName::TriangleAlert).size(px(16.)).text_color(hsla(0., 0., 1., 1.)))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(text)),
-            );
-        }
-        col = col.child(route::route(r, copy::host_title(s.platform), &target, p));
-        col = col.child(
-            div()
-                .mt(px(18.))
-                .text_size(px(size::TITLE))
-                .font_weight(FontWeight::SEMIBOLD)
-                .line_height(relative(1.2))
-                .child(copy::input_location(s)),
-        );
-        if let Some(line) = copy::link_line(s) {
-            col = col.child(div().mt(px(4.)).text_color(if link_lost { theme::red() } else { p.muted }).child(line));
-        }
-
-        // Captured: the way back, large. Command layer: the keys.
-        if s.phase == Phase::Captured {
-            let mut keys = s.hotkey_caps.keys.clone();
-            if keys.is_empty() {
-                keys = vec![s.hotkey_short.clone()];
-            }
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(10.))
-                    .mt(px(18.))
-                    .child(div().text_color(p.muted).child(format!("{}:", copy::RETURN_CONTROL)))
-                    .child(keycaps(&keys, CapSize::Large, CapOn::Surface, p))
-                    .child(div().text_color(p.muted).child("then"))
-                    .child(keycap("Esc", CapSize::Large, CapOn::Surface, p)),
-            );
-        } else if s.phase == Phase::CommandLayer {
-            col = col.child(div().flex().flex_wrap().gap_x(px(20.)).gap_y(px(10.)).mt(px(16.)).children(
-                copy::command_keys(s).into_iter().map(|(k, what)| {
-                    div().flex().items_center().gap(px(8.)).child(keycap(k, CapSize::Large, CapOn::Surface, p)).child(what)
-                }),
-            ));
-        }
+        let route_slot = div().flex_none().h(px(hero::ROUTE)).child(route::route(r, copy::host_title(s.platform), &target, p));
+        let heading = div()
+            .flex_none()
+            .h(px(hero::HEADING))
+            .mt(px(hero::HEADING_GAP))
+            .text_size(px(size::TITLE))
+            .font_weight(FontWeight::SEMIBOLD)
+            .line_height(px(hero::HEADING))
+            .truncate()
+            .child(copy::input_location(s));
 
         // The one primary action.
         let cmd = self.cmd.clone();
@@ -567,29 +543,108 @@ impl HidcastView {
             .disabled(!(captured || can_take))
             .when_some(disabled_why, |b, why| b.tooltip(why))
             .on_click(move |_, _, _| cmd.send(if captured { UiCommand::Release } else { UiCommand::Capture }));
-        col = col.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(12.))
-                .mt(px(20.))
-                .child(btn)
-                .when(!captured, |d| d.child(keycaps(&s.hotkey_caps.keys, CapSize::Small, CapOn::Surface, p))),
-        );
+        let button_slot = div().flex().flex_none().items_center().h(px(hero::BUTTON)).mt(px(hero::BUTTON_GAP)).child(btn);
+
         let shift = copy::shift_cap(s.platform);
-        col.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .mt(px(12.))
-                .text_size(px(size::SMALL))
-                .text_color(p.muted)
-                .child("Emergency: hold")
-                .child(div().flex().items_center().gap(px(3.)).child(keycap(shift, CapSize::Small, CapOn::Surface, p)).child("+").child(keycap(shift, CapSize::Small, CapOn::Surface, p)))
-                .child("for 3 s"),
-        )
+        let emergency = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .h(px(hero::EMERGENCY))
+            .mt(px(hero::EMERGENCY_GAP))
+            .text_size(px(size::SMALL))
+            .text_color(p.muted)
+            .child("Emergency: hold")
+            .child(div().flex().items_center().gap(px(3.)).child(keycap(shift, CapSize::Small, CapOn::Surface, p)).child("+").child(keycap(shift, CapSize::Small, CapOn::Surface, p)))
+            .child("for 3 s");
+
+        div()
+            .id("hero")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .h(px(hero::H))
+            .overflow_hidden()
+            .pt(px(hero::TOP))
+            .child(route_slot)
+            .child(heading)
+            .child(self.detail(s, p))
+            .child(button_slot)
+            .child(emergency)
+    }
+
+    /// The hero's fixed-height detail box.
+    fn detail(&self, s: &UiState, p: &Palette) -> Div {
+        let boxed = div().flex().flex_col().flex_none().h(px(hero::DETAIL)).mt(px(hero::DETAIL_GAP)).overflow_hidden();
+
+        // Auto-released: the banner fills the box; its text wraps inside it.
+        if let Phase::AutoReleased { reason, .. } = &s.phase {
+            let white = hsla(0., 0., 1., 1.);
+            return boxed.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .size_full()
+                    .px(px(16.))
+                    .rounded(px(8.))
+                    .bg(theme::red())
+                    .text_color(white)
+                    .child(Icon::new(IconName::TriangleAlert).size(px(18.)).flex_none().text_color(white))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).line_clamp(3).child(copy::auto_release_text(reason, s.platform)))
+                            .child(div().text_size(px(size::SMALL)).opacity(0.9).line_clamp(1).child(copy::auto_release_hint(s))),
+                    ),
+            );
+        }
+
+        let link_lost = banner::is_captured(&s.phase) && !s.link_up;
+        let sub = div()
+            .flex_none()
+            .h(px(hero::SUB))
+            .line_height(px(hero::SUB / 2.))
+            .line_clamp(2)
+            .text_color(if link_lost { theme::red() } else { p.muted })
+            .children(copy::link_line(s));
+        // Top-aligned in its slot, so the keycaps sit at the same y in every
+        // state; the slack goes above the button.
+        let slot = div().flex_none().h(px(hero::KEYS)).mt(px(hero::KEYS_GAP));
+        let keys = div().flex().items_center();
+
+        let keys = if s.phase == Phase::CommandLayer {
+            // Command layer: one row of keys, each with what it does below.
+            keys.items_start().gap(px(22.)).children(copy::command_keys(s).into_iter().map(|(k, what)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(keycap(k, CapSize::Large, CapOn::Surface, p))
+                    .child(div().text_size(px(size::SMALL)).whitespace_nowrap().child(what))
+            }))
+        } else {
+            // Every other state: how to take or return control, in the same slot.
+            let mut caps = s.hotkey_caps.keys.clone();
+            if caps.is_empty() {
+                caps = vec![s.hotkey_short.clone()];
+            }
+            let captured = s.phase == Phase::Captured;
+            let usable = captured || (s.link_up && s.capture.running);
+            keys.flex_wrap()
+                .gap(px(10.))
+                .when(!usable, |d| d.opacity(0.5))
+                .child(div().text_color(p.muted).child(format!("{}:", if captured { copy::RETURN_CONTROL } else { copy::TAKE_CONTROL })))
+                .child(keycaps(&caps, CapSize::Large, CapOn::Surface, p))
+                .when(captured, |d| d.child(div().text_color(p.muted).child("then")).child(keycap("Esc", CapSize::Large, CapOn::Surface, p)))
+        };
+        boxed.child(sub).child(slot.child(keys))
     }
 
     /// Quiet problems: capture off, secure input, a controller error.
@@ -708,7 +763,7 @@ impl HidcastView {
     }
 
     fn macros(&mut self, s: &UiState, p: &Palette, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let target = s.target.clone().unwrap_or_else(|| "this receiver".into());
+        let target = s.target.as_deref().map(copy::target_phrase).unwrap_or_else(|| "this receiver".into());
         let busy = s.macro_progress.is_some();
         let mut col = div().flex().flex_col().pt(px(20.)).child(widgets::heading("Macros", p));
         if s.macros.is_empty() {
@@ -814,12 +869,12 @@ impl HidcastView {
 // ----------------------------------------------------------------- dialogs ---
 
 impl HidcastView {
-    /// "Run “Login” on bench-1?" `from_controller`: the command layer asked.
+    /// "Run “Login” on the HIDCast receiver?" `from_controller`: the command layer asked.
     fn open_confirm(&mut self, name: String, from_controller: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.confirming = Some(name.clone());
         let s = &self.state;
         let steps = s.macros.iter().find(|m| m.name == name).map(|m| m.description.clone()).unwrap_or_default();
-        let target = s.target.clone().unwrap_or_else(|| "the target".into());
+        let target = s.target.as_deref().map(copy::target_phrase).unwrap_or_else(|| "the target".into());
         let p = Palette::get(cx);
         let cmd = self.cmd.clone();
         let view = cx.entity().downgrade();
@@ -887,7 +942,7 @@ impl HidcastView {
         let text = text.or_else(|| cx.read_from_clipboard().and_then(|i| i.text()));
         let s = &self.state;
         let layout = s.layout;
-        let target = s.target.clone().unwrap_or_else(|| "the target".into());
+        let target = s.target.as_deref().map(copy::target_phrase).unwrap_or_else(|| "the target".into());
         let (text, error) = match text {
             Some(t) if !t.is_empty() => {
                 let err = layout.strokes(&t).err().map(|e| {

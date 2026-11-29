@@ -21,8 +21,8 @@ use crate::store::{dev_id_hex, effective_layout, KeyStore, ReceiverMeta};
 #[derive(Parser, Debug)]
 #[command(name = "hidcast", version, about = "HIDCast: flash, provision and manage HIDCast receivers")]
 pub struct Cli {
-    /// Store receiver keys in this plain-text JSON file instead of the OS
-    /// keychain. INSECURE; meant for testing and CI.
+    /// Use this key file instead of the default one in the config directory
+    /// (testing, CI, headless setups). Created owner-only (0600).
     #[arg(long, global = true, value_name = "PATH")]
     pub keystore_file: Option<PathBuf>,
 
@@ -72,6 +72,8 @@ pub enum Cmd {
     Scan(crate::control::ScanArgs),
     /// Connect over BLE, send text, keys, a soft key or a macro to the target, disconnect (no input capture).
     Send(SendCmd),
+    /// Connect over BLE, print the receiver's live signal strength reports, disconnect (sends no input).
+    LinkTest(crate::control::LinkTestArgs),
     /// KVM mode: forward this computer's keyboard and mouse to the target (hotkey toggles).
     Connect(crate::control::ConnectArgs),
     /// Manage known receivers in the key store.
@@ -168,7 +170,8 @@ pub struct FlashArgs {
     /// Board profile (e.g. nicenano, pca10059). Default: detect.
     #[arg(long, value_name = "NAME")]
     pub board: Option<String>,
-    /// Friendly name for the new receiver.
+    /// Friendly name for the new receiver (default: "HIDCast", or
+    /// "HIDCast 2", "HIDCast 3"… if that name is taken).
     #[arg(long, value_name = "FRIENDLY")]
     pub name: Option<String>,
     /// Firmware update only: keep the existing key page.
@@ -261,6 +264,7 @@ pub fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Receivers { ref cmd } => receivers(cmd, &open_store()?),
         Cmd::Scan(ref a) => crate::control::scan(a, &open_store()?),
+        Cmd::LinkTest(ref a) => crate::control::link_test(a, &open_store()?),
         Cmd::Send(a) => {
             let path = macros_path(a.macros_file.as_deref())?;
             send_cmd(a, &open_store()?, &path)
@@ -454,7 +458,12 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
     };
     let family = a.family.unwrap_or_else(|| flash::default_family(profile));
 
-    let friendly = |k: &KeyPage| a.name.clone().unwrap_or_else(|| format!("{}-{}", profile.name, &dev_id_hex(k.dev_id)[..6]));
+    let friendly = |_: &KeyPage| -> Result<String> {
+        match &a.name {
+            Some(n) => Ok(n.clone()),
+            None => Ok(default_receiver_name(store.list()?.iter().map(|r| r.name.as_str()))),
+        }
+    };
 
     if let Some(out) = &a.dry_run {
         let (bytes, what) = if is_dfu {
@@ -484,7 +493,7 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
             Mode::Provision(k) => {
                 println!("  mode: provision, dev_id {}, key page at {}", dev_id_hex(k.dev_id), hex(profile.key_page));
                 if new_key && a.save_key {
-                    let m = store.add(k.dev_id, &k.psk, &friendly(k), profile.name)?;
+                    let m = store.add(k.dev_id, &k.psk, &friendly(k)?, profile.name)?;
                     println!("  key saved as {:?} ({})", m.name, store.describe());
                 } else if new_key {
                     println!("  key NOT saved (pass --save-key to keep it); this .uf2 would be useless to copy by hand");
@@ -499,7 +508,7 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
     // Save the key before writing, so a flashed board is never orphaned; roll
     // back if the flash fails.
     let saved = match (&mode, new_key) {
-        (Mode::Provision(k), true) => Some(store.add(k.dev_id, &k.psk, &friendly(k), profile.name)?),
+        (Mode::Provision(k), true) => Some(store.add(k.dev_id, &k.psk, &friendly(k)?, profile.name)?),
         _ => None,
     };
 
@@ -994,10 +1003,28 @@ fn macros_cmd(cmd: &MacrosCmd, path: &Path, store: &KeyStore) -> Result<()> {
     Ok(())
 }
 
+/// The default friendly name for a newly flashed receiver: "HIDCast", or
+/// "HIDCast 2", "HIDCast 3"… when that name is already in the key store.
+fn default_receiver_name<'a>(taken: impl IntoIterator<Item = &'a str>) -> String {
+    let taken: Vec<String> = taken.into_iter().map(str::to_lowercase).collect();
+    (1u32..)
+        .map(|n| if n == 1 { "HIDCast".to_string() } else { format!("HIDCast {n}") })
+        .find(|c| !taken.contains(&c.to_lowercase()))
+        .unwrap_or_else(|| "HIDCast".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn default_names() {
+        assert_eq!(default_receiver_name([]), "HIDCast");
+        assert_eq!(default_receiver_name(["bench-1"]), "HIDCast");
+        assert_eq!(default_receiver_name(["HIDCast"]), "HIDCast 2");
+        assert_eq!(default_receiver_name(["hidcast", "HIDCast 2", "HIDCast 4"]), "HIDCast 3");
+    }
 
     #[test]
     fn cli_definition_is_valid() {

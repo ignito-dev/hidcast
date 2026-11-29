@@ -115,7 +115,7 @@ pub fn hotkey_short(h: &HotkeyConfig, p: KeyPlatform) -> String {
     }
 }
 
-fn cap_first(s: &str) -> String {
+pub(crate) fn cap_first(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
@@ -141,7 +141,7 @@ pub fn command_keys(s: &UiState) -> Vec<(String, String)> {
 }
 
 fn target(s: &UiState) -> String {
-    s.target.clone().unwrap_or_else(|| "the target".into())
+    s.target.as_deref().map(super::copy::target_phrase).unwrap_or_else(|| "the target".into())
 }
 
 pub fn banner(s: &UiState) -> Banner {

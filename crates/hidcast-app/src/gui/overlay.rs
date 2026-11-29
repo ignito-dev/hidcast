@@ -2,7 +2,7 @@
 //! display, always on top, never focused, click-through where the OS allows
 //! (see `native.rs`). Shown only while captured / command layer.
 //!
-//! "Controlling bench-1. Return control: [Right ⌥][Right ⌥] [Esc]"
+//! "Controlling the HIDCast receiver. Return control: [Right ⌥][Right ⌥] [Esc]"
 
 use gpui_kit::*;
 

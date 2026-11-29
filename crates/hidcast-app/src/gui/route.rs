@@ -1,9 +1,10 @@
 //! The hero: a route diagram showing where the keyboard and mouse go.
 //!
 //! ```text
-//! Released:  [ This Mac ● ]  - - - - - - - -  [ bench-1 ]
-//! Captured:  [ This Mac ]  ━━━━━━━━━━━━━━━▶  [■ bench-1 ]   (amber)
-//! Searching: [ This Mac ● ]  - - pulse - -  [ bench-1 ]     (dashed outline)
+//! Released:  [ This Mac ● ]  - - - - - - - -  [ HIDCast  ]
+//! Captured:  [ This Mac ]  ━━━━━━━━━━━━━━━▶  [■ HIDCast ]   (amber)
+//! Searching: [ This Mac ● ]  - - pulse - -  [ HIDCast  ]     (dashed outline)
+//!                                             Receiver
 //! ```
 //!
 //! The one orchestrated motion: the amber line flows toward the target on
@@ -34,7 +35,7 @@ pub struct Route {
     pub link_ok: bool,
 }
 
-const NODE_H: f32 = 56.;
+pub const NODE_H: f32 = 56.;
 
 fn node(p: &Palette) -> Div {
     div()
@@ -55,6 +56,17 @@ fn node(p: &Palette) -> Div {
         .text_color(p.text)
 }
 
+/// The name (truncated if long) over a small "Receiver" label, so a
+/// receiver called "HIDCast" never reads as the app itself.
+fn target_text(name: &str, sub: Hsla) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .child(div().truncate().line_height(relative(1.15)).child(name.to_string()))
+        .child(div().text_size(px(size::SMALL)).font_weight(FontWeight::NORMAL).line_height(relative(1.2)).text_color(sub).child("Receiver"))
+}
+
 pub fn route(r: Route, host: &str, target: &str, p: &Palette) -> Div {
     let captured = r.mode == RouteMode::Captured;
     let host_node = node(p).child(host.to_string()).when(!captured, |d| {
@@ -66,11 +78,14 @@ pub fn route(r: Route, host: &str, target: &str, p: &Palette) -> Div {
             .bg(theme::amber())
             .border_color(theme::amber())
             .text_color(theme::on_amber())
-            .child(div().size(px(9.)).rounded(px(2.)).bg(theme::on_amber()))
-            .child(target.to_string()),
-        RouteMode::Searching => node(p).border_dashed().border_color(p.cap_edge).bg(p.surface).text_color(p.muted).child(target.to_string()),
-        RouteMode::Released => node(p).child(target.to_string()),
-    };
+            .child(div().flex_none().size(px(9.)).rounded(px(2.)).bg(theme::on_amber()))
+            .child(target_text(target, theme::on_amber().opacity(0.72))),
+        RouteMode::Searching => {
+            node(p).border_dashed().border_color(p.cap_edge).bg(p.surface).text_color(p.muted).child(target_text(target, p.muted))
+        }
+        RouteMode::Released => node(p).child(target_text(target, p.muted)),
+    }
+    .max_w(relative(0.46));
     let p2 = *p;
     let line = canvas(|_, _, _| (), move |b, _, window, _| paint_line(b, r, &p2, window)).flex_1().min_w(px(40.)).h(px(NODE_H));
     div().flex().items_center().w_full().child(host_node).child(line).child(target_node)

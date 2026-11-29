@@ -52,6 +52,7 @@ impl Settings {
             Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
         }
     }
+    #[allow(dead_code)] // used by the settings UI (step 3)
     pub fn save(&self, config_dir: &Path) -> Result<()> {
         write_atomic(&config_dir.join(SETTINGS_FILE), toml::to_string_pretty(self)?.as_bytes(), false)
     }
@@ -164,11 +165,11 @@ fn tighten_permissions(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         let fix = |p: &Path, mode: u32| {
-            if let Ok(md) = std::fs::metadata(p) {
-                if md.permissions().mode() & 0o077 != 0 {
-                    log::warn!("tightening permissions on {}", p.display());
-                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
-                }
+            if let Ok(md) = std::fs::metadata(p)
+                && md.permissions().mode() & 0o077 != 0
+            {
+                log::warn!("tightening permissions on {}", p.display());
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
             }
         };
         fix(path, 0o600);
