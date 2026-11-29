@@ -97,7 +97,7 @@ jobs:
           - arch: x86_64
             target: x86_64-apple-darwin
     outputs:
-      signed: ${{ steps.sign.outputs.signed }}
+      notarized: ${{ steps.sign.outputs.notarized }}
     env:
       MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
       MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
@@ -126,7 +126,7 @@ jobs:
         run: |
           if [[ -z "$MACOS_CERT_P12" ]]; then
             echo "No MACOS_CERT_P12 secret: the app is signed ad-hoc."
-            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           kc="$RUNNER_TEMP/hidcast-signing.keychain-db"
@@ -144,28 +144,43 @@ jobs:
           echo "SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
           echo "KEYCHAIN=$kc" >> "$GITHUB_ENV"
           if [[ -n "$NOTARY_KEY_P8" ]]; then
-            echo "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
-            xcrun notarytool store-credentials hidcast-notary --key "$RUNNER_TEMP/notary.p8" \
-              --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" --keychain "$kc"
-            rm -f "$RUNNER_TEMP/notary.p8"
+            # App Store Connect API key: notarytool submit --key/--key-id/--issuer.
+            umask 077
+            printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+            echo "NOTARY_KEY=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
+            echo "NOTARY_ISSUER=$NOTARY_ISSUER_ID" >> "$GITHUB_ENV"
+            echo "NOTARIZED=1" >> "$GITHUB_ENV"
           elif [[ -n "$APPLE_ID" ]]; then
             xcrun notarytool store-credentials hidcast-notary --apple-id "$APPLE_ID" \
               --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --keychain "$kc"
-          fi
-          if [[ -n "$NOTARY_KEY_P8$APPLE_ID" ]]; then
             echo "NOTARY_PROFILE=hidcast-notary" >> "$GITHUB_ENV"
             echo "NOTARY_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+            echo "NOTARIZED=1" >> "$GITHUB_ENV"
           fi
-          echo "signed=true" >> "$GITHUB_OUTPUT"
+          [[ -n "$NOTARY_KEY_P8$APPLE_ID" ]] && echo "notarized=true" >> "$GITHUB_OUTPUT" || echo "notarized=false" >> "$GITHUB_OUTPUT"
       - name: Build the app and dmg
         env:
           SKIP_FIRMWARE: "1"
           TARGET: ${{ matrix.target }}
           OUT_NAME: HIDCast-${{ env.VERSION }}-macos-${{ matrix.arch }}
         run: packaging/macos/build-app.sh
-      - name: Remove the signing keychain
-        if: always() && env.KEYCHAIN != ''
-        run: security delete-keychain "$KEYCHAIN"
+      - name: Check signature, notarization and stapling
+        run: |
+          dmg="dist/HIDCast-$VERSION-macos-${{ matrix.arch }}.dmg"
+          codesign -dv --verbose=2 dist/HIDCast.app 2>&1 | grep -E "Authority|TeamIdentifier|Timestamp|flags" || true
+          if [[ -n "${NOTARIZED:-}" ]]; then
+            xcrun stapler validate dist/HIDCast.app
+            xcrun stapler validate "$dmg"
+            spctl -a -vvv -t install "$dmg"
+            spctl -a -vvv -t exec dist/HIDCast.app
+          else
+            echo "Not notarized (no signing secrets); skipping the Gatekeeper checks."
+          fi
+      - name: Remove the signing keychain and key
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/notary.p8"
+          [[ -z "${KEYCHAIN:-}" ]] || security delete-keychain "$KEYCHAIN"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
@@ -239,7 +254,7 @@ jobs:
           [[ "v$v" == "$GITHUB_REF_NAME" ]] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $v"; exit 1; }
       - name: Checksums and notes
         env:
-          SIGNED: ${{ needs.macos.outputs.signed }}
+          SIGNED: ${{ needs.macos.outputs.notarized }}
         run: |
           cd artifacts
           sha256sum * > SHA256SUMS.txt
@@ -252,7 +267,7 @@ jobs:
             echo "- **Linux:** \`HIDCast-*-linux-x64.tar.gz\` (see INSTALL.txt inside)"
             echo
             if [[ "$SIGNED" != "true" ]]; then
-              echo "> The macOS app in this release is **not notarized** (ad-hoc signed). Right-click it and"
+              echo "> The macOS app in this release is **not notarized**. Right-click it and"
               echo "> choose Open the first time, or run \`xattr -dr com.apple.quarantine /Applications/HIDCast.app\`."
               echo
             fi
