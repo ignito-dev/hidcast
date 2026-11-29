@@ -53,6 +53,9 @@ pub enum Cmd {
         /// Move the mouse instead of typing.
         #[arg(long)]
         mouse: bool,
+        /// Wait this many seconds first, so you can focus a text field.
+        #[arg(long, default_value_t = 0)]
+        delay: u64,
         #[command(flatten)]
         sel: SelectArgs,
     },
@@ -144,8 +147,16 @@ pub fn run(cli: Cli) -> Result<()> {
             println!("Identify sent: the receiver's LED should blink.");
             Ok(())
         }
-        Cmd::TestType { mouse, ref sel } => {
-            Receiver::open(sel.serial.as_deref())?.test_type(mouse)?;
+        Cmd::TestType { mouse, delay, ref sel } => {
+            let rx = Receiver::open(sel.serial.as_deref())?;
+            for left in (1..=delay).rev() {
+                eprint!("\rsending in {left}s... focus a text field ");
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            if delay > 0 {
+                eprintln!();
+            }
+            rx.test_type(mouse)?;
             println!("Test {} started on the target.", if mouse { "mouse movement" } else { "typing" });
             Ok(())
         }
