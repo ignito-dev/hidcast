@@ -27,6 +27,7 @@ use crate::controller::target::OVERRIDE_CHOICES;
 use crate::controller::{
     ControllerHandle, KeyBackend, KeyPlatform, MacroView, PermissionProblem, Phase, SwapSetting, TargetOs, UiCommand, UiState, banner,
     copy,
+    usb_view::{self, UiMode},
 };
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::radio::Radio;
@@ -298,7 +299,10 @@ impl Render for HidcastView {
         let s = self.state.clone();
         let captured = banner::is_captured(&s.phase);
 
-        let body: AnyElement = if !s.capture.permissions.is_empty() {
+        let local = usb_view::ui_mode(&s) == UiMode::LocalReceiver;
+        let body: AnyElement = if local {
+            self.usb_view(&s, &p, window, cx).into_any_element()
+        } else if !s.capture.permissions.is_empty() {
             self.permissions(&s, &p, cx).into_any_element()
         } else if s.phase == Phase::NoReceivers && s.receivers.is_empty() && s.local_device.is_none() && s.local_job.is_none() {
             self.empty(&s, &p, cx).into_any_element()
@@ -326,16 +330,18 @@ impl Render for HidcastView {
             // content never moves when it appears.
             .border(px(FRAME))
             .border_color(if captured { theme::amber() } else { p.surface })
-            .child(self.header(&s, &p, cx))
+            .child(self.header(&s, local, &p, cx))
             .child(div().id("body").flex_1().min_h_0().overflow_y_scroll().child(body))
-            .child(self.footer(&s, &p))
+            .child(if local { self.usb_footer(&s, &p).into_any_element() } else { self.footer(&s, &p).into_any_element() })
     }
 }
 
 // ------------------------------------------------------------------ header ---
 
 impl HidcastView {
-    fn header(&self, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `local`: the receiver view (the app name, settings; no receiver
+    /// picker, signal or identify).
+    fn header(&self, s: &UiState, local: bool, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let cmd = self.cmd.clone();
         let receivers = s.receivers.clone();
         let others = s.others_in_range.clone();
@@ -410,9 +416,10 @@ impl HidcastView {
             .h(px(52.))
             .pl(px(16.))
             .pr(px(12.))
-            .when(!s.receivers.is_empty(), |d| d.child(picker))
+            .when(local, |d| d.child(div().px(px(12.)).text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("HIDCast")))
+            .when(!local && !s.receivers.is_empty(), |d| d.child(picker))
             .child(div().flex_1())
-            .when(s.target.is_some(), |d| {
+            .when(!local && s.target.is_some(), |d| {
                 d.child(
                     div()
                         .id("signal")
@@ -504,13 +511,6 @@ impl HidcastView {
                                 ks.detail.clone()
                             }))
                     })
-                    .child(widgets::hairline(&pp))
-                    .child(
-                        div()
-                            .text_size(px(size::SMALL))
-                            .text_color(pp.muted)
-                            .child("Change the shortcut with --hotkey, and the layout with hidcast receivers set-layout."),
-                    )
             })
     }
 }
@@ -519,7 +519,6 @@ impl HidcastView {
 
 impl HidcastView {
     fn main(&mut self, s: &UiState, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = self.receiver_panel(s, p, window, cx);
         div()
             .flex()
             .flex_col()
@@ -528,7 +527,6 @@ impl HidcastView {
             .child(self.hero(s, p))
             .child(self.notices(s, p))
             .child(div().mt(px(20.)).child(widgets::hairline(p)))
-            .when_some(panel, |d, panel| d.child(panel).child(widgets::hairline(p)))
             .child(self.send_keys(s, p, cx))
             .child(widgets::hairline(p))
             .child(self.macros(s, p, window, cx))
@@ -542,7 +540,6 @@ impl HidcastView {
     fn hero(&self, s: &UiState, p: &Palette) -> impl IntoElement {
         let captured = banner::is_captured(&s.phase);
         let mode = match s.phase {
-            _ if copy::local_is_target(s) => RouteMode::Local,
             Phase::Captured | Phase::CommandLayer => RouteMode::Captured,
             Phase::Released | Phase::AutoReleased { .. } if s.link_up => RouteMode::Released,
             _ => RouteMode::Searching,
@@ -580,8 +577,6 @@ impl HidcastView {
         let label = if captured { copy::RETURN_CONTROL } else { copy::TAKE_CONTROL };
         let disabled_why = if captured || can_take {
             None
-        } else if s.control_blocked.is_some() {
-            Some("Plug the receiver into the computer you want to control.")
         } else if !s.capture.running {
             Some("Input capture is off on this computer.")
         } else {
@@ -1220,9 +1215,9 @@ impl HidcastView {
             .child(list)
     }
 
-    fn empty(&self, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn empty(&self, s: &UiState, p: &Palette, _cx: &mut Context<Self>) -> impl IntoElement {
         let host = copy::host(s.platform);
-        let view = cx.entity().downgrade();
+        let cmd = self.cmd.clone();
         div()
             .flex()
             .flex_col()
@@ -1238,72 +1233,14 @@ impl HidcastView {
                     .max_w(px(360.))
                     .text_center()
                     .text_color(p.muted)
-                    .child(format!("A receiver is the HIDCast USB dongle. Plug it into {host} to set it up here, then plug it into the computer you want to control.")),
+                    .child(format!("A receiver is the HIDCast USB dongle. Plug one into {host} to set it up. Then plug it into the computer you want to control.")),
             )
-            .child(div().flex().mt(px(24.)).child(Button::new("setup").primary().large().label("Set up a receiver").on_click(move |_, window, cx| {
-                let _ = view.update(cx, |this, cx| this.open_setup(window, cx));
-            })))
-    }
-
-    fn open_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let p = Palette::get(cx);
-        let cmd = self.cmd.clone();
-        let host = copy::host(self.state.platform);
-        window.open_dialog(cx, move |dialog, _, _| {
-            let c = cmd.clone();
-            let step = |n: &'static str, body: AnyElement| {
+            .child(
                 div()
                     .flex()
-                    .gap(px(12.))
-                    .child(div().w(px(16.)).flex_none().text_color(p.muted).font_features(theme::tabular()).child(n))
-                    .child(div().flex_1().child(body))
-            };
-            dialog
-                .w(px(440.))
-                .bg(p.raised)
-                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("Set up a receiver"))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(step("1", div().child(format!("Plug the receiver into a USB port on {host}.")).into_any_element()))
-                        .child(step(
-                            "2",
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child("In a terminal, run:")
-                                .child(
-                                    div()
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .rounded(px(6.))
-                                        .bg(p.surface)
-                                        .border_1()
-                                        .border_color(p.hairline)
-                                        .font_family(mono_font())
-                                        .child("hidcast flash"),
-                                )
-                                .into_any_element(),
-                        ))
-                        .child(step("3", div().child("Move it to the computer you want to control. It appears here.").into_any_element())),
-                )
-                .footer(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(px(8.))
-                        .child(Button::new("copy-cmd").label("Copy command").on_click(|_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string("hidcast flash".into()))
-                        }))
-                        .child(Button::new("setup-done").primary().label("Search again").on_click(move |_, window, cx| {
-                            c.send(UiCommand::Rescan);
-                            window.close_dialog(cx);
-                        })),
-                )
-        });
+                    .mt(px(24.))
+                    .child(Button::new("rescan").outline().label("Search again").on_click(move |_, _, _| cmd.send(UiCommand::Rescan))),
+            )
     }
 }
 
@@ -1351,6 +1288,29 @@ impl HidcastView {
             })
             .when(s.target.is_some(), |d| d.child(div().child(s.layout.name().to_string())))
             .child(div().font_features(theme::tabular()).child(format!("HIDCast {}", env!("CARGO_PKG_VERSION"))))
+    }
+}
+
+impl HidcastView {
+    /// The receiver view's footer: the app version, and the receiver's
+    /// firmware when known.
+    fn usb_footer(&self, s: &UiState, p: &Palette) -> impl IntoElement {
+        let fw = s.local_device.as_ref().and_then(|d| d.fw_text());
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(14.))
+            .h(px(34.))
+            .px(px(16.))
+            .border_t_1()
+            .border_color(p.hairline)
+            .text_size(px(size::SMALL))
+            .text_color(p.muted)
+            .font_features(theme::tabular())
+            .when_some(fw, |d, fw| d.child(div().child(format!("Receiver firmware {fw}"))))
+            .child(div().flex_1())
+            .child(div().child(format!("HIDCast {}", env!("CARGO_PKG_VERSION"))))
     }
 }
 
@@ -1407,10 +1367,9 @@ impl TargetSettings {
         }
     }
 
-    pub fn render(&self, p: &Palette) -> Div {
-        let note = |t: String| div().text_size(px(size::SMALL)).text_color(p.muted).child(t);
+    fn os_group(&self) -> ButtonGroup {
         let (cmd, id) = (self.cmd.clone(), self.dev_id);
-        let os = ButtonGroup::new(("target-os", id))
+        ButtonGroup::new(("target-os", id))
             .outline()
             .small()
             .children(OVERRIDE_CHOICES.iter().enumerate().map(|(i, o)| {
@@ -1420,9 +1379,12 @@ impl TargetSettings {
                 if let Some(&i) = ix.first() {
                     cmd.send(UiCommand::SetTargetOs { dev_id: id, os: OVERRIDE_CHOICES[i] });
                 }
-            });
-        let cmd = self.cmd.clone();
-        let swap = ButtonGroup::new(("swap", id))
+            })
+    }
+
+    fn swap_group(&self) -> ButtonGroup {
+        let (cmd, id) = (self.cmd.clone(), self.dev_id);
+        ButtonGroup::new(("swap", id))
             .outline()
             .small()
             .children(SwapSetting::ALL.iter().enumerate().map(|(i, v)| {
@@ -1432,7 +1394,30 @@ impl TargetSettings {
                 if let Some(&i) = ix.first() {
                     cmd.send(UiCommand::SetSwap { dev_id: id, swap: SwapSetting::ALL[i] });
                 }
-            });
+            })
+    }
+
+    /// Label / control rows (the receiver view): `row(label, value)`.
+    pub fn rows(&self, p: &Palette, row: impl Fn(&str, AnyElement) -> Div) -> [Div; 2] {
+        let cell = |g: ButtonGroup, n: String| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(div().flex().child(g))
+                .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(n))
+                .into_any_element()
+        };
+        [
+            row("Target computer", cell(self.os_group(), self.os_note.clone())),
+            row(self.swap_title, cell(self.swap_group(), self.swap_note.clone())),
+        ]
+    }
+
+    pub fn render(&self, p: &Palette) -> Div {
+        let note = |t: String| div().text_size(px(size::SMALL)).text_color(p.muted).child(t);
+        let os = self.os_group();
+        let swap = self.swap_group();
         let label = |t: &'static str| div().text_color(p.text).child(t);
         div()
             .flex()

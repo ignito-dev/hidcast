@@ -716,7 +716,7 @@ fn blocks_control_only_when_local_receiver_is_the_target() {
     usb.plug_running(Some(ID), Some(Flavor::Release));
     let s = wait(&r.h, "blocked", |s| s.control_blocked.is_some());
     assert!(s.local_device.as_ref().unwrap().is_target);
-    assert!(copy::link_line(&s).unwrap().contains("plugged into this computer"));
+    assert_eq!(usb_view::ui_mode(&s), usb_view::UiMode::LocalReceiver, "the window shows the receiver view");
     r.h.send(UiCommand::Capture);
     wait(&r.h, "warning", |s| s.last_error.is_some());
     r.be.double_tap_ralt();
@@ -726,7 +726,8 @@ fn blocks_control_only_when_local_receiver_is_the_target() {
 
     // Unplugged: control works again.
     usb.unplug();
-    wait(&r.h, "unblocked", |s| s.control_blocked.is_none() && s.local_device.is_none());
+    let s = wait(&r.h, "unblocked", |s| s.control_blocked.is_none() && s.local_device.is_none());
+    assert_eq!(usb_view::ui_mode(&s), usb_view::UiMode::Remote, "back to remote control");
     r.be.double_tap_ralt();
     wait(&r.h, "captured again", |s| s.phase == Phase::Captured);
 }
@@ -816,6 +817,25 @@ fn update_uses_usb_for_dev_firmware() {
     assert_eq!(job_done(&r).as_deref(), Ok("Updated to 0.2.0 (release)."));
     assert_eq!(usb.calls(), ["usb-bootloader", "wait-bootloader", "write-update", "wait-running"]);
     assert_eq!(r.mock.bootloader_requests(), 0);
+}
+
+#[test]
+fn finished_job_stays_until_the_dongle_is_unplugged() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    wait(&r.h, "known", |s| s.local_device.is_some());
+    r.h.send(UiCommand::UpdateLocal);
+    job_done(&r).unwrap();
+    // Restarted and seen again: the result stays, on the receiver view.
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let s = wait(&r.h, "seen after", |s| s.local_job.as_ref().is_some_and(|j| j.seen_after));
+    assert_eq!(s.local_job.as_ref().unwrap().device.as_deref(), Some(bench1().name.as_str()));
+    assert_eq!(usb_view::ui_mode(&s), usb_view::UiMode::LocalReceiver);
+    // Unplugged: the result goes, and the window returns to remote control.
+    usb.unplug();
+    let s = wait(&r.h, "cleared", |s| s.local_job.is_none() && s.local_device.is_none());
+    assert_eq!(usb_view::ui_mode(&s), usb_view::UiMode::Remote);
 }
 
 #[test]

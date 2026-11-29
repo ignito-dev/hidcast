@@ -284,13 +284,17 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
         serial: Some("A1B2C3".into()),
         info: Ok(FwInfo { dev_id: Some(id), version: v, flavor: Some(flavor), board: "nicenano".into(), last_reset }),
     };
-    let job = |step: &str, percent: Option<u8>, outcome: Option<Result<String, String>>| LocalJobView {
-        kind: LocalJobKind::SetUp,
-        title: "Setting up the receiver".into(),
+    let job = |kind: LocalJobKind, step: &str, percent: Option<u8>, outcome: Option<Result<String, String>>| LocalJobView {
+        kind,
+        title: String::new(),
         step: step.into(),
         percent,
         outcome,
+        device: Some("HIDCast 2".into()),
+        seen_after: true,
     };
+    // Receiver 2 ("HIDCast 2", not the selected one) on this Mac's USB.
+    let known = |v: (u8, u8, u8), flavor: Flavor, reset: ResetInfo| plugged(running(0x0102_0304_0506_0708, v, flavor, reset), release.clone());
     match phase {
         "captured" => s.phase = Phase::Captured,
         "command" => s.phase = Phase::CommandLayer,
@@ -316,7 +320,7 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             s.link_detail = Some("receiver not found (is it powered and in range?)".into());
             s.search_long = phase == "searching-long";
         }
-        "local-new" => {
+        "usb-new" => {
             let d = Detected::Bootloader {
                 kind: BootloaderKind::Uf2,
                 location: "/Volumes/NICENANO".into(),
@@ -325,27 +329,20 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             };
             s.local_device = plugged(d, release.clone());
         }
-        "local-known" => {
-            s.local_device = plugged(running(0x0102_0304_0506_0708, (0, 2, 0), Flavor::Release, ResetInfo::default()), release.clone());
-        }
-        "local-known-update" => {
-            let dog = ResetInfo { resetreas: ResetInfo::DOG, panic: false };
-            s.local_device = plugged(running(0x0102_0304_0506_0708, (0, 1, 0), Flavor::Dev, dog), release.clone());
-        }
-        "local-unknown" => {
+        "usb-known" => s.local_device = known((0, 2, 0), Flavor::Release, ResetInfo::default()),
+        "usb-known-update" => s.local_device = known((0, 1, 0), Flavor::Dev, ResetInfo::default()),
+        "usb-crash" => s.local_device = known((0, 2, 0), Flavor::Release, ResetInfo { resetreas: ResetInfo::DOG, panic: false }),
+        "usb-unknown" => {
             s.local_device = plugged(running(0x7777_0000_1111_2222, (0, 1, 0), Flavor::Dev, ResetInfo::default()), release.clone());
         }
-        "local-is-target" => {
-            s.local_device = plugged(running(0xA1B2_C3D4_E5F6_0718, (0, 2, 0), Flavor::Release, ResetInfo::default()), release.clone());
-            s.control_blocked = Some(local::loop_reason(p));
-            // Plugged in here, so the receiver sees this Mac.
-            with_os(&mut s, Some(TargetOs::MacOs), None, SwapSetting::Auto);
+        "usb-flashing" => {
+            s.local_device = known((0, 1, 0), Flavor::Dev, ResetInfo::default());
+            s.local_job = Some(job(LocalJobKind::Update, "Writing firmware…", Some(42), None));
         }
-        "flashing" => {
-            s.local_job = Some(job("Writing firmware…", Some(42), None));
-        }
-        "flash-done" => {
+        "usb-done" => {
+            s.local_device = known((0, 2, 0), Flavor::Release, ResetInfo::default());
             s.local_job = Some(job(
+                LocalJobKind::SetUp,
                 "",
                 None,
                 Some(Ok("Done. Unplug it and plug it into the computer you want to control.".into())),

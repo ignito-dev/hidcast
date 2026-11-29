@@ -5,8 +5,8 @@
 //! Captured:  [ This Mac ]  ━━━━━━━━━━━━━━━▶  [■ HIDCast ]   (amber)
 //! Searching: [ This Mac ● ]  - - pulse - -  [ HIDCast  ]     (dashed outline)
 //!                                             Receiver
-//! Local:     [ This Mac ]  ─────────────  [ HIDCast  ]        (grey cable:
-//!                                             Plugged in here   no link)
+//! Local:     [ This Mac ]  ─────────────  [ HIDCast  ]        (receiver view:
+//!                                             Plugged in here   a USB cable)
 //! ```
 //!
 //! The one orchestrated motion: the amber line flows toward the target on
@@ -24,8 +24,8 @@ pub enum RouteMode {
     Searching,
     Released,
     Captured,
-    /// The selected receiver is plugged into this computer: no Bluetooth
-    /// route to show, just a grey "cable".
+    /// The receiver view: a dongle on this computer's USB. No Bluetooth
+    /// route to show, just a short grey "cable".
     Local,
 }
 
@@ -101,7 +101,11 @@ pub fn route(r: Route, host: &str, target: &str, label: &str, tip: Option<String
         .child(target_node.max_w_full())
         .when_some(tip, |d, tip| d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)));
     let p2 = *p;
-    let line = canvas(|_, _, _| (), move |b, _, window, _| paint_line(b, r, &p2, window)).flex_1().min_w(px(40.)).h(px(NODE_H));
+    let line = canvas(|_, _, _| (), move |b, _, window, _| paint_line(b, r, &p2, window))
+        .flex_1()
+        .min_w(px(40.))
+        .when(r.mode == RouteMode::Local, |c| c.max_w(px(96.)))
+        .h(px(NODE_H));
     div().flex().items_center().w_full().child(host_node).child(line).child(target_node)
 }
 
@@ -123,9 +127,13 @@ fn paint_line(b: Bounds<Pixels>, r: Route, p: &Palette, window: &mut Window) {
     let tip = x0 + (x1 - x0) * flow;
     let motion = !r.reduced_motion;
 
-    // Plugged in here: a quiet solid "cable", no link, no flow.
+    // Plugged in here: a short solid "cable" with a plug at each end.
     if r.mode == RouteMode::Local {
-        seg(window, x0, x1, y, 2., p.hairline);
+        let (x0, x1) = (x0 - pad, x1 + pad);
+        seg(window, x0, x1, y, 2., p.cap_edge);
+        for x in [x0, x1 - 8.] {
+            window.paint_quad(fill(Bounds::new(point(px(x), px(y - 4.)), size(px(8.), px(8.))), p.cap_edge).corner_radii(px(2.)));
+        }
         return;
     }
 

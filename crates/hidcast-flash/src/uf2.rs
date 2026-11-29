@@ -233,10 +233,12 @@ mod tests {
     /// (read-only copy). Skipped if the file isn't present.
     #[test]
     fn parses_real_current_uf2_dump() {
-        let path = std::env::var("HIDCAST_CURRENT_UF2").unwrap_or_else(|_| {
-            "CURRENT.UF2"
-                .into()
-        });
+        // Point HIDCAST_CURRENT_UF2 at a CURRENT.UF2 copied from a nice!nano
+        // bootloader drive. Not checked in: it contains Nordic's SoftDevice.
+        let Ok(path) = std::env::var("HIDCAST_CURRENT_UF2") else {
+            eprintln!("skipping: set HIDCAST_CURRENT_UF2 to run");
+            return;
+        };
         let Ok(data) = std::fs::read(&path) else {
             eprintln!("skipping: {path} not found");
             return;

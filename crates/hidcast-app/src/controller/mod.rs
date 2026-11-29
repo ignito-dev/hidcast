@@ -25,6 +25,7 @@ pub mod copy;
 pub mod local;
 pub mod macros;
 pub mod target;
+pub mod usb_view;
 #[cfg(test)]
 mod tests;
 
@@ -1576,6 +1577,16 @@ impl Core {
         let bundled = &self.bundled;
         let lookup = |b: &str| bundled.get(b).cloned().flatten();
         self.s.local_device = local::resolve(&self.detected, &self.receivers, self.selected, &lookup, self.cfg.platform);
+        // A finished setup / update: keep its result while the dongle
+        // restarts, and drop it once the dongle is unplugged.
+        let present = self.s.local_device.is_some();
+        if let Some(j) = self.s.local_job.as_mut().filter(|j| !j.running()) {
+            if present {
+                j.seen_after = true;
+            } else if j.seen_after {
+                self.s.local_job = None;
+            }
+        }
 
         let job_on_target = self.local_task.as_ref().is_some_and(|t| t.1.is_some() && t.1 == self.selected);
         let blocked = if self.s.local_device.as_ref().is_some_and(|d| d.is_target) {
@@ -1641,7 +1652,20 @@ impl Core {
             (LocalJobKind::SetUp, LocalKind::Known) => "Replacing the receiver's key",
             (LocalJobKind::SetUp, _) => "Setting up the receiver",
         };
-        self.s.local_job = Some(LocalJobView { kind, title: title.into(), step: "Starting…".into(), percent: None, outcome: None });
+        let device = match (&dev.name, kind) {
+            (Some(n), _) => Some(n.clone()),
+            (None, LocalJobKind::SetUp) if !name.trim().is_empty() => Some(name.trim().to_string()),
+            _ => None,
+        };
+        self.s.local_job = Some(LocalJobView {
+            kind,
+            title: title.into(),
+            step: "Starting…".into(),
+            percent: None,
+            outcome: None,
+            device,
+            seen_after: false,
+        });
         let req = local::JobRequest {
             kind,
             start,
