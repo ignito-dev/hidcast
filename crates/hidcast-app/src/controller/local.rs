@@ -486,7 +486,7 @@ pub enum UpdatePath {
     /// The sealed `EnterBootloader` over Bluetooth (release firmware, key
     /// known). Safe: the receiver is on this computer's USB.
     Ble,
-    /// Neither works: double-tap the reset pads.
+    /// Neither works: press the reset button twice.
     Manual,
     /// Already in the bootloader.
     Ready,
@@ -724,7 +724,10 @@ pub fn loop_reason(p: KeyPlatform) -> String {
     format!("This receiver is plugged into {}. Plug it into the computer you want to control.", copy::host(p))
 }
 
-pub const MANUAL_BOOTLOADER: &str = "Double-tap the reset pads (RST to GND) to put it in update mode.";
+/// Two presses of the reset button. Firmware 2.5.0 and later waits 3 s for
+/// the second one and shows it on the LED; before that the bootloader's own
+/// half second applies. "Twice quickly" works for both.
+pub const MANUAL_BOOTLOADER: &str = "Press the receiver's button twice quickly to put it in update mode.";
 
 pub const REPLACE_KEY_WARNING: &str = "Any other computer paired with this receiver will stop working with it.";
 

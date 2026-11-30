@@ -145,6 +145,7 @@ mod tests {
     fn bundled_matches_tables() {
         for b in hidcast_proto::board::ALL {
             if let Some(f) = bundled(b) {
+                assert!(hidcast_proto::board::is_supported(b.name), "{}: bundled but not supported", b.name);
                 assert!(f.image.validate(b).is_ok(), "{}", b.name);
                 assert!(f.version.is_some(), "{}: version embedded", b.name);
             }

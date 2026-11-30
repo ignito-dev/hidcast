@@ -4,8 +4,9 @@
 //! The images come from `firmware/dist`, or from `$HIDCAST_FIRMWARE_DIR`; a
 //! relative path there is taken from the workspace root, not from the
 //! directory cargo runs this script in. For every board in
-//! `hidcast_proto::board::ALL` the script takes `hidcast-<board>.bin` and the
-//! `.flavor` / `.version` files `firmware/build.sh` writes next to it.
+//! `hidcast_proto::board::SUPPORTED` the script takes `hidcast-<board>.bin`
+//! and the `.flavor` / `.version` files `firmware/build.sh` writes next to
+//! it. Images of other boards in that directory are not bundled.
 //! Without the feature, or with no images, the tables are empty.
 //!
 //! What is bundled is what the app writes to receivers, so the script warns
@@ -21,8 +22,8 @@
 //!   receiver's key.
 //!
 //! `HIDCAST_REQUIRE_RELEASE_FIRMWARE=1` (packaging and the release workflow
-//! set it) fails the build instead, unless every board is bundled as release
-//! firmware of the current version. That holds for any profile.
+//! set it) fails the build instead, unless every supported board is bundled
+//! as release firmware of the current version. That holds for any profile.
 //!
 //! The decisions are in [`check`] and [`resolve_dir`], which have unit tests
 //! at the end of this file. Cargo doesn't run a build script's tests, so
@@ -274,7 +275,7 @@ mod script {
             // Covers every file in it. While the directory is missing, cargo
             // runs the script on every build, so it notices when it appears.
             println!("cargo:rerun-if-changed={}", dist.display());
-            for b in hidcast_proto::board::ALL {
+            for b in hidcast_proto::board::SUPPORTED {
                 let bin = dist.join(format!("hidcast-{}.bin", b.name));
                 let Ok(data) = std::fs::read(&bin) else {
                     boards.push((b.name, None));

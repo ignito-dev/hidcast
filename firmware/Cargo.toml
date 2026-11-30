@@ -1,6 +1,6 @@
 [package]
 name = "hidcast-fw"
-version = "2.4.0"
+version = "2.5.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -13,7 +13,7 @@ test = false
 bench = false
 
 [features]
-default = ["board-nicenano", "test-mode", "panic-bootloader", "bootloader-anytime"]
+default = ["board-mdkdongle", "test-mode", "panic-bootloader", "bootloader-anytime"]
 board-nicenano = []
 board-pca10059 = []
 # makerdiary nRF52840 MDK USB Dongle. Its 32.768 kHz crystal is fitted
@@ -25,7 +25,8 @@ panic-bootloader = []
 # DEV ONLY: accept the USB vendor ENTER_BOOTLOADER request (any time the
 # device is configured). Without it (release builds) the bootloader is only
 # reachable over an authenticated BLE session (HostMsg::EnterBootloader) or by
-# double-tapping RST: whoever is on USB could otherwise read the key page.
+# two presses of the reset button: whoever is on USB could otherwise read the
+# key page.
 bootloader-anytime = []
 usb-log = ["dep:embassy-usb-logger", "dep:log"]
 # The low-frequency clock is the 32.768 kHz crystal when the board has one

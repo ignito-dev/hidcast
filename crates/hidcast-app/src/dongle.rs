@@ -51,18 +51,23 @@ impl Target {
         })
     }
 
+    /// For the window. A board HIDCast knows but doesn't support
+    /// ([`board::SUPPORTED`]) is reported without a board name, like any
+    /// other board it has no firmware for: the window says it isn't
+    /// supported and offers nothing to write.
     pub fn detected(&self) -> Detected {
+        let supported = |p: &BoardProfile| board::is_supported(p.name).then(|| p.name.to_string());
         match self {
             Target::Uf2(d) => Detected::Bootloader {
                 kind: BootloaderKind::Uf2,
                 location: d.root.display().to_string(),
-                board: d.profile.map(|p| p.name.to_string()),
+                board: d.profile.and_then(supported),
                 model: d.info.model.clone(),
             },
             Target::Dfu(p) => Detected::Bootloader {
                 kind: BootloaderKind::NordicDfu,
                 location: p.port_name.clone(),
-                board: Some(p.profile.name.to_string()),
+                board: supported(p.profile),
                 model: Some(p.profile.name.to_string()),
             },
         }
@@ -300,8 +305,8 @@ impl LocalUsb for DesktopUsb {
 pub fn no_board_error(e: impl std::fmt::Display) -> anyhow::Error {
     anyhow!(
         "no board in bootloader mode found ({e}).\n\
-         Plug the receiver into this computer, or double-tap RST to GND (UF2 boards) / press the side \
-         RESET button (PCA10059), then retry."
+         Plug the receiver into this computer, or press its button twice quickly (a board without a \
+         button: short RST to GND twice), then retry."
     )
 }
 
@@ -310,6 +315,26 @@ mod tests {
     use super::*;
 
     /// The drive a write goes to is looked at again right before the write:
+    /// A board HIDCast knows but doesn't support reaches the window without
+    /// a board name, so it gets "not supported" and nothing to write.
+    #[test]
+    fn only_supported_boards_are_named_to_the_window() {
+        let drive = |board_id: &str| {
+            let info = detect::Uf2Info::parse(&format!("UF2 Bootloader 0.7.1\nModel: Some board\nBoard-ID: {board_id}\n"));
+            let profile = info.profile();
+            Target::Uf2(detect::Uf2Drive { root: "/x".into(), info, profile })
+        };
+        let board = |t: Target| match t.detected() {
+            Detected::Bootloader { board, .. } => board,
+            other => panic!("not a bootloader: {other:?}"),
+        };
+        assert_eq!(board(drive("nRF52840-MDK-USB-DONGLE")).as_deref(), Some("mdkdongle"));
+        // Known to the flasher, but not supported.
+        assert!(drive("nRF52840-nicenano").profile().is_some());
+        assert_eq!(board(drive("nRF52840-nicenano")), None);
+        assert_eq!(board(drive("something-else")), None);
+    }
+
     /// it must still be there, and still be the board the job is for.
     #[test]
     fn target_must_still_be_the_same_board() {
