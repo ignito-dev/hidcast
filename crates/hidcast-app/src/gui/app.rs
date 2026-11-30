@@ -280,7 +280,11 @@ impl HidcastView {
                 "macro-editor" => self.open_macro_editor(None, window, cx),
                 "macro-step-edit" => self.open_macro_editor(Some(0), window, cx),
                 "settings-keys" => self.confirm_key_store(KeyBackend::Keychain, window, cx),
-                "receivers" => self.open_settings(window, cx),
+                // As in use: on top of Settings.
+                "receivers" => {
+                    self.open_settings(window, cx);
+                    self.open_receivers(window, cx);
+                }
                 _ => {}
             }
         }
