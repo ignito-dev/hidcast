@@ -2,7 +2,7 @@
 
 Build: `./build.sh nicenano`, `./build.sh pca10059` or `./build.sh mdkdongle` (extra features after the board, e.g. `usb-log`).
 
-Low-frequency clock (`src/clock.rs`): at boot the firmware tries the 32.768 kHz crystal and checks it ticks at the right rate. It uses the crystal if so, and otherwise the calibrated internal RC oscillator. `hidcast info` shows which (`clock:`). `lfxo` forces the crystal (no probe; the MDK dongle build does this), and `lfrc` forces the RC oscillator, to compare the two.
+Low-frequency clock (`src/clock.rs`): at boot the firmware tries the 32.768 kHz crystal, checks it ticks at about the right rate, then times it against the 32 MHz crystal for 0.25 s. It uses the crystal if it is within ±100 ppm, and otherwise the calibrated internal RC oscillator (some boards fit a crystal that is well off). `hidcast info` shows which and the measured error (`clock:`). `lfxo` forces the crystal (no checks), and `lfrc` forces the RC oscillator, to compare the two.
 
 Target OS detection (`src/usb/os.rs`, classifier in `hidcast_proto::os_detect`): every SETUP packet is fingerprinted. To collect signatures for tuning, build with `usb-log` (each settled fingerprint is logged on the CDC port) or read it from dev firmware with the vendor IN request `GET_OS_FINGERPRINT` (0x11, interface 3, postcard `OsFingerprint`).
 

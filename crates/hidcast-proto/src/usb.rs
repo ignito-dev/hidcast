@@ -121,7 +121,21 @@ pub struct DeviceInfo {
     /// after `target_os`; `None` from firmware that predates the choice
     /// (which always used the RC oscillator, except `lfxo` builds).
     pub lf_clock: Option<LfClock>,
+    /// How far the 32.768 kHz crystal ran from the 32 MHz crystal when the
+    /// receiver checked it at boot, in ppm (positive = fast). With
+    /// `lf_clock: Some(Rc)` and a value here, the crystal was found but was
+    /// too far off ([`LF_CRYSTAL_MAX_PPM`]). `None` when there is no crystal,
+    /// the check was skipped (`lfxo` / `lfrc` builds), or from firmware that
+    /// predates it. Appended after `lf_clock`.
+    pub lf_crystal_ppm: Option<i16>,
 }
+
+/// The receiver uses its 32.768 kHz crystal only if, at boot, it runs within
+/// this many ppm of the 32 MHz crystal; otherwise the calibrated RC
+/// oscillator. The firmware tells the Bluetooth controller the crystal is
+/// good to ±50 ppm, so one further off makes the radio listen at the wrong
+/// moments.
+pub const LF_CRYSTAL_MAX_PPM: i16 = 100;
 
 /// The receiver's low-frequency (32.768 kHz) clock source, chosen at boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,7 +149,7 @@ pub enum LfClock {
 impl LfClock {
     pub fn name(&self) -> &'static str {
         match self {
-            LfClock::Rc => "internal RC oscillator (±500 ppm, no crystal found)",
+            LfClock::Rc => "internal RC oscillator (±500 ppm)",
             LfClock::Crystal => "32.768 kHz crystal (±50 ppm)",
         }
     }
@@ -143,8 +157,8 @@ impl LfClock {
 
 impl DeviceInfo {
     /// Decode a `GET_INFO` reply, accepting older firmware: without
-    /// `lf_clock`, without `target_os` as well, and without `flavor` either
-    /// (the missing fields are `None`).
+    /// `lf_crystal_ppm`, without `lf_clock` as well, without `target_os`,
+    /// and without `flavor` either (the missing fields are `None`).
     pub fn decode(data: &[u8]) -> Result<Self, postcard::Error> {
         #[derive(Deserialize)]
         struct Legacy {
@@ -165,7 +179,19 @@ impl DeviceInfo {
             flavor: Option<Flavor>,
             target_os: Option<TargetOs>,
         }
-        fn from_legacy(l: Legacy, flavor: Option<Flavor>, target_os: Option<TargetOs>) -> DeviceInfo {
+        #[derive(Deserialize)]
+        struct WithLf {
+            legacy: Legacy,
+            flavor: Option<Flavor>,
+            target_os: Option<TargetOs>,
+            lf_clock: Option<LfClock>,
+        }
+        fn from_legacy(
+            l: Legacy,
+            flavor: Option<Flavor>,
+            target_os: Option<TargetOs>,
+            lf_clock: Option<LfClock>,
+        ) -> DeviceInfo {
             DeviceInfo {
                 proto: l.proto,
                 fw_version: l.fw_version,
@@ -174,18 +200,21 @@ impl DeviceInfo {
                 last_reset: l.last_reset,
                 flavor,
                 target_os,
-                lf_clock: None,
+                lf_clock,
+                lf_crystal_ppm: None,
             }
         }
         match postcard::from_bytes::<DeviceInfo>(data) {
             Ok(i) => Ok(i),
             Err(e) => {
-                if let Ok(w) = postcard::from_bytes::<WithOs>(data) {
-                    Ok(from_legacy(w.legacy, w.flavor, w.target_os))
+                if let Ok(w) = postcard::from_bytes::<WithLf>(data) {
+                    Ok(from_legacy(w.legacy, w.flavor, w.target_os, w.lf_clock))
+                } else if let Ok(w) = postcard::from_bytes::<WithOs>(data) {
+                    Ok(from_legacy(w.legacy, w.flavor, w.target_os, None))
                 } else if let Ok(w) = postcard::from_bytes::<WithFlavor>(data) {
-                    Ok(from_legacy(w.legacy, w.flavor, None))
+                    Ok(from_legacy(w.legacy, w.flavor, None, None))
                 } else if let Ok(l) = postcard::from_bytes::<Legacy>(data) {
-                    Ok(from_legacy(l, None, None))
+                    Ok(from_legacy(l, None, None, None))
                 } else {
                     Err(e)
                 }
@@ -315,13 +344,18 @@ mod tests {
             flavor,
             target_os,
             lf_clock: None,
+            lf_crystal_ppm: None,
         }
     }
 
     #[test]
     fn device_info_fits_and_roundtrips() {
         let mut buf = [0u8; DEVICE_INFO_MAX_LEN];
-        let i = DeviceInfo { lf_clock: Some(LfClock::Crystal), ..info_os(Some(Flavor::Release), Some(TargetOs::Bios)) };
+        let i = DeviceInfo {
+            lf_clock: Some(LfClock::Rc),
+            lf_crystal_ppm: Some(i16::MIN),
+            ..info_os(Some(Flavor::Release), Some(TargetOs::Bios))
+        };
         let enc = postcard::to_slice(&i, &mut buf).unwrap();
         assert_eq!(DeviceInfo::decode(enc).unwrap(), i);
     }
@@ -329,18 +363,24 @@ mod tests {
     #[test]
     fn decodes_legacy_device_info() {
         let mut buf = [0u8; DEVICE_INFO_MAX_LEN];
+        // Firmware before the crystal check: `Some(-120)` ([1, 239, 1]) missing.
+        let checked = DeviceInfo { lf_crystal_ppm: Some(-120), ..info_full(Some(LfClock::Rc)) };
+        let n = postcard::to_slice(&checked, &mut buf).unwrap().len();
+        assert_eq!(DeviceInfo::decode(&buf[..n]).unwrap(), checked);
+        assert_eq!(DeviceInfo::decode(&buf[..n - 3]).unwrap(), info_full(Some(LfClock::Rc)));
+        // The rest below is `lf_crystal_ppm: None` (one 0 byte) plus older fields.
         // Firmware before the LF clock choice: `Some(Crystal)` ([1, 1]) missing.
-        let n = postcard::to_slice(&info_full(Some(LfClock::Crystal)), &mut buf).unwrap().len();
+        let n = postcard::to_slice(&info_full(Some(LfClock::Crystal)), &mut buf).unwrap().len() - 1;
         assert_eq!(DeviceInfo::decode(&buf[..n]).unwrap(), info_full(Some(LfClock::Crystal)));
         assert_eq!(DeviceInfo::decode(&buf[..n - 2]).unwrap(), info_full(None));
-        // The rest below is `lf_clock: None` (one 0 byte) plus older fields.
-        let full = postcard::to_slice(&info_os(Some(Flavor::Dev), Some(TargetOs::Windows)), &mut buf).unwrap().len() - 1;
+        // Below: also `lf_clock: None` (one more 0 byte).
+        let full = postcard::to_slice(&info_os(Some(Flavor::Dev), Some(TargetOs::Windows)), &mut buf).unwrap().len() - 2;
         // Firmware before OS detection: `Some(Windows)` ([1, 1]) missing.
         assert_eq!(DeviceInfo::decode(&buf[..full - 2]).unwrap(), info_os(Some(Flavor::Dev), None));
         // ...and before flavor: `Some(Dev)` ([1, 0]) missing as well.
         assert_eq!(DeviceInfo::decode(&buf[..full - 4]).unwrap(), info(None));
         // `target_os: None` is a single 0 byte.
-        let n = postcard::to_slice(&info(Some(Flavor::Dev)), &mut buf).unwrap().len() - 1;
+        let n = postcard::to_slice(&info(Some(Flavor::Dev)), &mut buf).unwrap().len() - 2;
         assert_eq!(n, full - 1);
         assert_eq!(DeviceInfo::decode(&buf[..n]).unwrap(), info(Some(Flavor::Dev)));
     }

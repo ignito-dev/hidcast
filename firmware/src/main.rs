@@ -123,7 +123,7 @@ async fn main(spawner: Spawner) {
 
     let provisioned = keypage::is_provisioned();
     dlog!("hidcast-fw {} board={} key page: {:?}", env!("CARGO_PKG_VERSION"), board::PROFILE.name, keypage::get().as_ref().map(|k| k.dev_id));
-    dlog!("low-frequency clock: {}", lf.name());
+    dlog!("low-frequency clock: {} (crystal check: {:?} ppm)", lf.name(), clock::crystal_ppm());
     let led = led::Led::new();
 
     spawner.spawn(cmd::dispatcher().unwrap());
