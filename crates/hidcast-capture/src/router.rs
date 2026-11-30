@@ -1768,6 +1768,23 @@ mod tests {
         assert_eq!(t.down(A), Pass);
     }
 
+    /// The codes as Windows' keyboard hook delivers them: Right Shift is
+    /// flagged extended (see [`crate::keymap::win_ll_code`]).
+    #[test]
+    fn emergency_with_the_windows_hooks_shift_codes() {
+        use crate::keymap::win_ll_code;
+        let lshift = OsKey::Win(win_ll_code(0x2A, false));
+        let rshift = OsKey::Win(win_ll_code(0x36, true));
+        let mut t = T::tap();
+        t.engage_tap();
+        assert_eq!(t.os(lshift, true), Swallow);
+        assert_eq!(t.os(rshift, true), Swallow);
+        assert_eq!(t.out(), vec![kb(modifier::LEFT_SHIFT, &[]), kb(BOTH, &[])], "both reach the target");
+        t.advance(3000);
+        assert!(!t.r.is_grabbed());
+        assert_eq!(t.out(), vec![Output::ReleaseAll, Output::Released(ReleaseReason::Emergency)]);
+    }
+
     #[test]
     fn emergency_not_with_one_shift() {
         let mut t = T::tap();

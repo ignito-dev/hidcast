@@ -73,6 +73,19 @@ pub fn chord_hold_ms(keys: &[HidKey], base_ms: u64) -> u64 {
 /// Alt) on layouts that have AltGr. Never part of a chord, never forwarded.
 pub const WIN_ALTGR_FAKE_LCTRL: u16 = 0x021D;
 
+/// The [`OsKey::Win`] code of a key from Windows' low-level keyboard hook:
+/// its scancode, plus `0xE000` when the hook flags the key as extended.
+///
+/// The hook flags Right Shift as extended, although its scancode (0x36) has
+/// no E0 prefix. Taken as it comes, that is `0xE036`, which is no key: Right
+/// Shift then reached neither the target nor the both-Shifts emergency
+/// release. So the flag is dropped for that scancode.
+pub fn win_ll_code(scan: u8, extended: bool) -> u16 {
+    const RIGHT_SHIFT: u8 = 0x36;
+    let extended = extended && scan != RIGHT_SHIFT;
+    scan as u16 | if extended { 0xE000 } else { 0 }
+}
+
 impl OsKey {
     /// True for the fake LCtrl Windows injects with AltGr.
     pub fn is_altgr_fake_ctrl(self) -> bool {
@@ -364,6 +377,22 @@ mod tests {
         assert_eq!(w(WIN_ALTGR_FAKE_LCTRL), None);
         assert_eq!(w(0), None);
         assert!(OsKey::Win(0x21D).is_altgr_fake_ctrl());
+    }
+
+    #[test]
+    fn windows_hook_codes() {
+        let w = |scan, extended| OsKey::Win(win_ll_code(scan, extended)).to_hid();
+        // The hook flags Right Shift as extended; it is still Right Shift.
+        assert_eq!(w(0x36, true), kb(usage::RIGHT_SHIFT));
+        assert_eq!(w(0x36, false), kb(usage::RIGHT_SHIFT));
+        assert_eq!(w(0x2A, false), kb(usage::LEFT_SHIFT));
+        // Every other key keeps its flag.
+        assert_eq!(w(0x1D, false), kb(usage::LEFT_CTRL));
+        assert_eq!(w(0x1D, true), kb(usage::RIGHT_CTRL));
+        assert_eq!(w(0x38, true), kb(usage::RIGHT_ALT));
+        assert_eq!(w(0x53, true), kb(usage::DELETE));
+        assert_eq!(w(0x53, false), kb(0x63)); // Keypad .
+        assert_eq!(w(0x45, true), kb(0x53)); // NumLock
     }
 
     #[test]
