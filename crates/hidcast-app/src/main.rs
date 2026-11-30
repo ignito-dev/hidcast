@@ -17,6 +17,7 @@ mod dongle;
 mod firmware;
 mod gui;
 mod store;
+#[cfg(test)] mod review_f0323d0_store_perms;
 
 use std::ffi::OsString;
 
