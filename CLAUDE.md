@@ -28,3 +28,8 @@ Rules:
   `firmware/Cargo.lock` and `firmware/dist/*.version` follow.
 
 The full release process is in `docs/GUIDE.md` ("Release builds").
+
+## Commit messages and pull requests
+
+- No AI attribution: never add a `Co-Authored-By: Claude …` trailer to commits, and no
+  "Generated with Claude Code" line in pull request descriptions.
