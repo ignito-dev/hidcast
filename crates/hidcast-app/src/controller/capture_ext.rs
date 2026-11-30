@@ -56,6 +56,12 @@ fn mask_key(mask: u8) -> Option<HidKey> {
     (0..8u8).find(|b| mask & (1 << b) != 0).map(|b| HidKey::Keyboard(hidcast_proto::hid::usage::LEFT_CTRL + b))
 }
 
+/// [`release_reason`] for a grab that never started because something
+/// stayed held down.
+pub const PENDING_TIMEOUT: &str = "a key or mouse button stayed down";
+/// [`release_reason`] for input devices that could not be taken over.
+pub const GRAB_FAILED: &str = "the keyboard and mouse could not be taken over";
+
 /// Plain-language reason, and whether it was automatic (shown as the yellow
 /// "auto-released" banner) rather than something the user asked for.
 pub fn release_reason(r: ReleaseReason) -> (String, bool) {
@@ -63,9 +69,11 @@ pub fn release_reason(r: ReleaseReason) -> (String, bool) {
         ReleaseReason::Hotkey | ReleaseReason::Escape => ("hotkey", false),
         ReleaseReason::CommandTimeout => ("hotkey (no command key)", false),
         ReleaseReason::PendingCancelled => ("cancelled before the grab started", false),
+        ReleaseReason::PendingTimeout => (PENDING_TIMEOUT, true),
+        ReleaseReason::GrabFailed => (GRAB_FAILED, true),
         ReleaseReason::LinkDown => ("the link to the receiver was lost", true),
         ReleaseReason::MaxDuration => ("maximum capture time reached", true),
-        ReleaseReason::Forced => ("released by HIDCast (screen locked, error or shutdown)", true),
+        ReleaseReason::Forced => ("released by HIDCast (error or shutdown)", true),
         ReleaseReason::CaptureLost => ("the OS turned input capture off", true),
         ReleaseReason::Emergency => ("emergency release (both Shift keys held)", true),
     };
@@ -102,6 +110,10 @@ mod tests {
         assert!(!release_reason(ReleaseReason::Hotkey).1);
         assert!(release_reason(ReleaseReason::LinkDown).1);
         assert!(release_reason(ReleaseReason::Emergency).1);
+        // Both end an attempt the user is still waiting on: they are told.
+        assert_eq!(release_reason(ReleaseReason::PendingTimeout), (PENDING_TIMEOUT.to_string(), true));
+        assert_eq!(release_reason(ReleaseReason::GrabFailed), (GRAB_FAILED.to_string(), true));
+        assert!(!release_reason(ReleaseReason::PendingCancelled).1);
         assert!(Router::emergency_help().contains("both Shift"));
     }
 }

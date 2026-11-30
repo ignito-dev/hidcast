@@ -16,6 +16,8 @@ mod desktop;
 mod dongle;
 mod firmware;
 mod gui;
+#[cfg(target_os = "linux")]
+mod session_linux;
 mod store;
 #[cfg(test)] mod review_f0323d0_store_perms;
 

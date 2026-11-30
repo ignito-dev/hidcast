@@ -1,12 +1,14 @@
-//! Review of f0323d0, finding D2 (b): what `Mode::PendingGrab` means at the
-//! router, i.e. what `hidcast-app` labels "Captured" (`Phase::Captured`,
-//! `controller/mod.rs:2005`, "Everything you type goes to <target>").
+//! `Mode::PendingGrab` at the router: the hotkey was pressed while a key or
+//! button was still down, so the grab waits (Linux, where `EVIOCGRAB` with a
+//! key held would leave it stuck on the local desktop).
 //!
-//! Characterisation only: these tests pass at f0323d0. The router behaves as
-//! documented; the defect is the app's label for this state. They pin down
-//! the facts the label gets wrong: in `PendingGrab` every key and button is
-//! passed to the local OS, nothing is emitted for the target, the backend is
-//! not asked to grab, and no timeout ever ends the state.
+//! While it waits, input is local and nothing is captured: every key and
+//! button is passed to the local OS, nothing is emitted for the target and
+//! the backend is not asked to grab. The app shows this as its own phase,
+//! not as "captured". The wait is limited
+//! (`RouterConfig::pending_grab_timeout`), so a key whose release never
+//! arrives cannot keep the router waiting, and a device that disappears has
+//! its keys released for it by the backend.
 
 use std::time::{Duration, Instant};
 
@@ -31,6 +33,15 @@ fn linux_router() -> (std::sync::Arc<Router>, impl Fn() -> Vec<Output>) {
     (r, move || rx.try_iter().collect())
 }
 
+fn hotkey(r: &Router, now: Instant) {
+    for u in [usage::LEFT_CTRL, usage::LEFT_SHIFT, usage::F12] {
+        r.handle_at(key(u, true), now);
+    }
+    for u in [usage::F12, usage::LEFT_SHIFT, usage::LEFT_CTRL] {
+        r.handle_at(key(u, false), now);
+    }
+}
+
 #[test]
 fn pending_grab_is_local_input_not_capture() {
     let (r, out) = linux_router();
@@ -42,7 +53,7 @@ fn pending_grab_is_local_input_not_capture() {
     }
     r.handle_at(key(usage::F12, false), now);
     r.handle_at(key(usage::LEFT_CTRL, false), now);
-    assert_eq!(r.mode(), Mode::PendingGrab, "the app shows Phase::Captured for this mode");
+    assert_eq!(r.mode(), Mode::PendingGrab);
 
     // Typing now: the local OS gets every key, the target gets nothing.
     for u in [KEY_P, KEY_A] {
@@ -57,17 +68,13 @@ fn pending_grab_is_local_input_not_capture() {
     assert!(!r.wants_grab(), "the evdev backend is not asked for EVIOCGRAB");
     assert!(!r.mouse().is_pending());
 
-    // No timeout ends the pending state: an hour later it is unchanged.
-    for _ in 0..3600 {
-        now += Duration::from_secs(1);
-        r.tick(now);
-    }
+    // Still waiting just before the limit...
+    now += Duration::from_millis(4900);
+    r.tick(now);
     assert_eq!(r.mode(), Mode::PendingGrab);
-    assert_eq!(r.handle_at(key(KEY_A, true), now), Verdict::Pass);
-    assert_eq!(r.handle_at(key(KEY_A, false), now), Verdict::Pass);
     assert!(out().is_empty());
 
-    // Only releasing the last held key starts the real grab.
+    // ... and releasing the last held key in time starts the real grab.
     r.handle_at(key(usage::LEFT_SHIFT, false), now);
     assert_eq!(r.mode(), Mode::Grabbed);
     assert!(r.wants_grab());
@@ -76,38 +83,79 @@ fn pending_grab_is_local_input_not_capture() {
     assert_eq!(out(), vec![Output::Keyboard(KeyboardReport { modifiers: 0, keys: [KEY_A, 0, 0, 0, 0, 0] })]);
 }
 
-/// A key whose release the router never sees (its device went away while it
-/// was held: `backend/linux.rs:319` drops a dead device without releasing
-/// its keys) keeps every later engage in `PendingGrab`, until that same key
-/// is pressed and released again.
 #[test]
-fn a_key_up_that_never_arrives_parks_every_engage_in_pending() {
+fn pending_grab_gives_up_after_its_time_limit() {
     let (r, out) = linux_router();
-    let now = Instant::now();
-    let hotkey = |r: &Router| {
-        for u in [usage::LEFT_CTRL, usage::LEFT_SHIFT, usage::F12] {
-            r.handle_at(key(u, true), now);
-        }
-        for u in [usage::F12, usage::LEFT_SHIFT, usage::LEFT_CTRL] {
-            r.handle_at(key(u, false), now);
-        }
-    };
+    let mut now = Instant::now();
+    for u in [usage::LEFT_CTRL, usage::LEFT_SHIFT, usage::F12] {
+        r.handle_at(key(u, true), now);
+    }
+    assert_eq!(r.mode(), Mode::PendingGrab);
 
-    r.handle_at(key(KEY_A, true), now); // ... and its keyboard is unplugged: no key-up.
-    hotkey(&r);
+    now += Duration::from_secs(5);
+    r.tick(now);
+    assert_eq!(r.mode(), Mode::Released, "back to released, and it says why");
+    assert_eq!(out(), vec![Output::Released(ReleaseReason::PendingTimeout)]);
+
+    // Letting go now does not start the grab that was given up on, however
+    // long ago that was.
+    for u in [usage::F12, usage::LEFT_SHIFT, usage::LEFT_CTRL] {
+        r.handle_at(key(u, false), now);
+    }
+    for _ in 0..3600 {
+        now += Duration::from_secs(1);
+        r.tick(now);
+    }
+    assert_eq!(r.mode(), Mode::Released);
+    assert!(!r.wants_grab());
+    assert!(out().is_empty());
+}
+
+/// A key whose release the router never sees used to keep every later
+/// engage in `PendingGrab` for good. Now each attempt ends after the time
+/// limit, and the backend releases the keys of a device that went away,
+/// which is what heals it.
+#[test]
+fn a_key_up_that_never_arrives_does_not_park_the_router() {
+    let (r, out) = linux_router();
+    let mut now = Instant::now();
+
+    r.handle_at(key(KEY_A, true), now); // ... and no key-up follows.
+    hotkey(&r, now);
     assert_eq!(r.mode(), Mode::PendingGrab, "hotkey fully released, still not grabbed");
     assert!(!r.wants_grab());
     assert!(out().is_empty());
 
-    // The hotkey again only cancels; a third press parks it again.
-    hotkey(&r);
+    // The hotkey again cancels, as before.
+    hotkey(&r, now);
     assert_eq!(r.mode(), Mode::Released);
     assert_eq!(out(), vec![Output::Released(ReleaseReason::PendingCancelled)]);
-    hotkey(&r);
-    assert_eq!(r.mode(), Mode::PendingGrab);
 
-    // Tapping the stuck key heals it.
+    // Another attempt waits again, and then gives up by itself.
+    hotkey(&r, now);
+    assert_eq!(r.mode(), Mode::PendingGrab);
+    now += Duration::from_secs(5);
+    r.tick(now);
+    assert_eq!(r.mode(), Mode::Released);
+    assert_eq!(out(), vec![Output::Released(ReleaseReason::PendingTimeout)]);
+
+    // The backend noticed that the keyboard is gone and released its key
+    // (`Held::release_all` in `backend/linux.rs`): the next attempt grabs.
+    assert_eq!(r.handle_at(key(KEY_A, false), now), Verdict::Pass);
+    hotkey(&r, now);
+    assert_eq!(r.mode(), Mode::Grabbed);
+    assert_eq!(out(), vec![Output::Engaged]);
+}
+
+/// The same release arriving while the router waits finishes the wait.
+#[test]
+fn releasing_a_vanished_devices_key_finishes_a_pending_grab() {
+    let (r, out) = linux_router();
+    let now = Instant::now();
     r.handle_at(key(KEY_A, true), now);
+    hotkey(&r, now);
+    assert_eq!(r.mode(), Mode::PendingGrab);
     r.handle_at(key(KEY_A, false), now);
     assert_eq!(r.mode(), Mode::Grabbed);
+    assert_eq!(out(), vec![Output::Engaged]);
 }
