@@ -411,6 +411,71 @@ impl HidcastView {
         });
     }
 
+    /// Every receiver saved on this computer, each with its Forget button:
+    /// the way to clear out the ones that are gone, without selecting each
+    /// first (Settings only has the selected one).
+    pub(super) fn open_receivers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        let p = Palette::get(cx);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let Some(v) = view.upgrade() else { return dialog };
+            // Rebuilt from the live state on every frame: a removed
+            // receiver's row goes at once.
+            let body = v.update(cx, |this, cx| this.receivers_body(&p, cx));
+            let room = (window.viewport_size().height - px(super::settings::SHEET_CHROME)).max(px(120.));
+            dialog
+                .w(px(420.))
+                .bg(p.raised)
+                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("Saved receivers"))
+                .child(div().id("receivers-scroll").max_h(room).overflow_y_scroll().child(body))
+                .footer(div().flex().justify_end().child(Button::new("receivers-done").primary().label("Done").on_click(|_, window, cx| window.close_dialog(cx))))
+        });
+    }
+
+    fn receivers_body(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let s = self.state.clone();
+        if s.receivers.is_empty() {
+            return div().text_color(p.muted).child("No receiver is set up on this computer.").into_any_element();
+        }
+        // A setup or update holds on to keys until it is done.
+        let busy = s.local_job.as_ref().is_some_and(|j| j.running());
+        let view = cx.entity().downgrade();
+        let mut col = div().flex().flex_col().gap(px(8.)).pr(px(4.)).pb(px(4.));
+        for (i, r) in s.receivers.iter().enumerate() {
+            let status = match r {
+                r if r.selected && s.link_up => "Connected",
+                r if r.in_range => "In range",
+                r if r.selected => "Selected",
+                _ => "",
+            };
+            let (v, id, name) = (view.clone(), r.dev_id, r.name.clone());
+            let forget = Button::new(("receiver-forget", i))
+                .outline()
+                .small()
+                .label("Forget…")
+                .accessibility_label(format!("Forget {name}"))
+                .disabled(busy)
+                .on_click(move |_, window, cx| {
+                    let n = name.clone();
+                    let _ = v.update(cx, |this, cx| this.confirm_forget(n, UiCommand::ForgetReceiver(id), window, cx));
+                });
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .min_h(px(32.))
+                    .child(div().flex_1().min_w_0().truncate().child(r.name.clone()))
+                    .child(div().flex_none().text_size(px(size::SMALL)).text_color(p.muted).child(status))
+                    .child(forget),
+            );
+        }
+        if busy {
+            col = col.child(div().text_size(px(size::SMALL)).text_color(p.muted).child("Wait until the receiver setup or update is done."));
+        }
+        col.into_any_element()
+    }
+
     fn open_rename(&mut self, current: String, window: &mut Window, cx: &mut Context<Self>) {
         let p = Palette::get(cx);
         let cmd = self.cmd.clone();

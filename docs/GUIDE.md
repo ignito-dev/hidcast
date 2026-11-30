@@ -150,6 +150,11 @@ or `hidcast flash --update`).
 
 ## In the window
 
+- **The receiver menu** (the name at the top left): with one receiver saved, HIDCast connects
+  to it when it opens. With several, it searches, and connects by itself when exactly one of
+  them is in range; otherwise choose one from the menu, which lists the ones in range first.
+  **Search again** repeats the search. **Saved receivers…** lists every receiver saved on this
+  computer with a **Forget…** button each, to clear out the ones you no longer have.
 - **Settings** (the gear): the take-control hotkey (pick a preset, or record your own
   combination), sounds, open HIDCast at login, and for the selected receiver its keyboard
   layout, target computer (automatic, Windows, Mac or Linux) and the ⌘/Ctrl swap. Also where
@@ -203,7 +208,7 @@ running with the new one. Until then, an old key with the same name is listed as
 When the outcome is unclear (the write broke off part-way, or the receiver didn't come back in a
 way that identifies it), both keys stay saved and the message names them. Find out which one the
 receiver has (with it plugged into this computer, `hidcast info` shows the ID of its key and the
-name that key is saved under), then delete the leftover: select it and use Settings →
+name that key is saved under), then delete the leftover: open the receiver menu → **Saved receivers…** and use its
 **Forget…**, or run `hidcast receivers forget "<name>"`. `hidcast flash` saves the new key under
 its own `--name` and leaves an older entry for the same receiver in place; forget that one the
 same way.
