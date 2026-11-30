@@ -1,6 +1,6 @@
 //! Words for the app window (and later the mobile apps): plain, active,
-//! from the user's side. No UI toolkit types. [`super::banner`] keeps the
-//! older banner wording that the CLI front-end uses.
+//! from the user's side. No UI toolkit types. The terminal front-end's
+//! status words are in [`super::banner`].
 //!
 //! Vocabulary: "receiver" (the dongle), "this Mac" / "this computer" (the
 //! host), "control" (where the keyboard and mouse go). The same two verbs

@@ -13,12 +13,9 @@
 //!   hot path as the original CLI), ticks the router every 50 ms, and tells
 //!   the controller about grab/release/commands.
 //!
-//! Front-ends read one [`UiState`] snapshot (a `watch` channel, plus an
-//! optional repaint callback) and send [`UiCommand`]s.
+//! Front-ends read one [`UiState`] snapshot (a `watch` channel) and send
+//! [`UiCommand`]s.
 
-// The banner wording (and its colours) predate the GPUI window, which uses
-// `copy`; kept for the CLI front-end and as tested reference.
-#[allow(dead_code)]
 pub mod banner;
 pub mod capture_ext;
 pub mod copy;
@@ -279,8 +276,6 @@ pub struct ControllerConfig {
     /// Router tick / UI refresh interval.
     pub tick: Duration,
     pub platform: KeyPlatform,
-    /// Called after every new [`UiState`] (e.g. `egui::Context::request_repaint`).
-    pub repaint: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Adjust each link's config (tests: faster timeouts).
     pub link_tweak: Option<LinkTweak>,
     /// How often to look at this computer's USB.
@@ -314,7 +309,6 @@ impl Default for ControllerConfig {
             auto_release_banner: Duration::from_secs(5),
             tick: Duration::from_millis(50),
             platform: KeyPlatform::current(),
-            repaint: None,
             link_tweak: None,
             local_poll: Duration::from_millis(1500),
             search_long_after: Duration::from_secs(10),
@@ -2162,7 +2156,7 @@ impl Core {
             })
             .collect();
         self.s.macros = macros;
-        let changed = self.state_tx.send_if_modified(|cur| {
+        self.state_tx.send_if_modified(|cur| {
             if *cur != self.s {
                 *cur = self.s.clone();
                 true
@@ -2170,9 +2164,6 @@ impl Core {
                 false
             }
         });
-        if changed && let Some(r) = &self.cfg.repaint {
-            r();
-        }
     }
 
     async fn quit(&mut self) {
