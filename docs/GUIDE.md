@@ -17,7 +17,8 @@ See [PLAN.md](../PLAN.md) for the design, the security model and the roadmap.
 
 ## Status
 
-Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC.
+Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC, and an iPhone
+(test app, see [IOS_PLAN.md](../IOS_PLAN.md)) → dongle → Mac.
 - Windows and Linux hosts compile but are untested.
 - The Nordic PCA10059 dongle flash path is untested.
 
@@ -25,7 +26,7 @@ Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC
 
 | Board | Bootloader | Status |
 |---|---|---|
-| nice!nano / "SuperMini nRF52840" clones (tested: [Annadue nRF52840 board](https://www.amazon.co.uk/dp/B0DGWWZGPD)) | Adafruit UF2 (shows up as a `NICENANO` drive) | ✅ macOS and iOS; ❌ Windows wouldn't connect with the old RC-clock firmware (retest with the crystal pending) |
+| nice!nano / "SuperMini nRF52840" clones (tested: [Annadue nRF52840 board](https://www.amazon.co.uk/dp/B0DGWWZGPD)) | Adafruit UF2 (shows up as a `NICENANO` drive) | ✅ macOS and iOS; ❌ a Windows laptop can't find the tested board: its radio is off frequency (see below) |
 | [GeeekPi / makerdiary nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) | makerdiary UF2 0.7.1 (shows up as a `UF2BOOT` drive; hold the button while plugging in, or double-tap it) | written, untested (`mdkdongle`) |
 | Nordic nRF52840 Dongle (PCA10059) | Nordic Open USB bootloader | written, untested |
 
@@ -127,6 +128,21 @@ The window logs to a file, kept at three files of 2 MB each:
 | on, off‑blink every 2 s | connected, encrypted session active |
 | double blink | Bluetooth unavailable (USB only) |
 | fast | identify |
+
+### If a computer can't find the dongle
+
+Some cheap boards have a 32 MHz crystal that is too far off, so the radio transmits slightly off
+frequency. Tolerant radios (Apple's) still hear it; stricter ones (Intel's, in many Windows
+laptops) don't see it at all. To check a board, flash a dev build and run:
+
+```
+hidcast clock-check            # 30 s; --seconds 120 for more precision
+```
+
+It reports the 32 MHz crystal's error and the radio offset it causes (Bluetooth allows
+±150 kHz), the 32.768 kHz timing clock's error against what the firmware declares, and the two
+compared on the board itself. The computer's own clock is the reference, so allow about ±20 ppm.
+Firmware can't correct the 32 MHz crystal on the nRF52840: use a different board.
 
 ## Permissions
 
@@ -239,6 +255,9 @@ opens a pull request against `ignito-dev/homebrew-tap`.
 | `crates/hidcast-link` | Bluetooth LE central, session, coalescing, typing layouts |
 | `crates/hidcast-macros` | macros and soft keys |
 | `crates/hidcast-app` | the `hidcast` binary: window, CLI, key store |
+| `crates/hidcast-core` | sans‑IO session driver and QR pairing for the phone apps |
+| `crates/hidcast-ffi` | UniFFI bindings of `hidcast-core` (Swift now, Kotlin later) |
+| `ios/` | iOS app (SwiftUI, XcodeGen project), see [ios/README.md](../ios/README.md) |
 | `firmware/` | Embassy firmware for the dongle (USB HID plus a BLE peripheral) |
 | `packaging/` | macOS `.app` bundle, Windows installer, Linux udev rule and desktop file, Homebrew cask |
 

@@ -1,0 +1,80 @@
+# The iOS app's Xcode project, generated with XcodeGen:
+#
+#   scripts/build-ios-core.sh      # the Rust core (ios/HIDCastCore)
+#   cd ios && xcodegen             # writes HIDCast.xcodeproj (not committed)
+#
+# Signing: put your team in ios/Config/Local.xcconfig (not committed):
+#   DEVELOPMENT_TEAM = ABCDE12345
+name: HIDCast
+options:
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+packages:
+  HIDCastCore:
+    path: HIDCastCore
+targets:
+  HIDCast:
+    type: application
+    platform: iOS
+    sources:
+      - HIDCast
+    dependencies:
+      - package: HIDCastCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ignito.hidcast
+        PRODUCT_NAME: HIDCast
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: HIDCast
+        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: HIDCast uses Bluetooth to talk to your HIDCast receiver.
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+  HIDCastTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - HIDCastTests
+    dependencies:
+      - target: HIDCast
+      - package: HIDCastCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ignito.hidcast.tests
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+  HIDCastUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - HIDCastUITests
+    dependencies:
+      - target: HIDCast
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.ignito.hidcast.uitests
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  HIDCast:
+    build:
+      targets:
+        HIDCast: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - HIDCastTests
+        - HIDCastUITests

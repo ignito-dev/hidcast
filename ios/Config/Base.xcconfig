@@ -1,0 +1,4 @@
+// Shared build settings. Your signing team goes in Local.xcconfig next to
+// this file (not committed):
+//   DEVELOPMENT_TEAM = ABCDE12345
+#include? "Local.xcconfig"
