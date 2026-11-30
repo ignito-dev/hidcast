@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use hidcast_flash::detect::{self, DfuPort, Uf2Drive};
@@ -16,8 +16,14 @@ use hidcast_flash::{FlashImage, Flasher, Mode, Progress};
 use hidcast_proto::board::{self, BoardProfile};
 use hidcast_proto::usb::DeviceInfo;
 
-use crate::controller::local::{BootloaderKind, BundledInfo, Detected, FwInfo, LocalUsb, UsbBootloaderError, WriteMode};
+use crate::controller::local::{
+    self, BootloaderKind, BundledInfo, Detected, Expect, FwInfo, LocalUsb, NoBootloader, RestartError, Restarted, UsbBootloaderError, WriteError,
+    WriteMode,
+};
 use crate::firmware;
+
+/// How often the waits here look again.
+const POLL: Duration = Duration::from_millis(250);
 
 /// A board in its bootloader.
 pub enum Target {
@@ -45,7 +51,7 @@ impl Target {
         })
     }
 
-    fn detected(&self) -> Detected {
+    pub fn detected(&self) -> Detected {
         match self {
             Target::Uf2(d) => Detected::Bootloader {
                 kind: BootloaderKind::Uf2,
@@ -63,10 +69,20 @@ impl Target {
     }
 }
 
-/// The one board in bootloader mode (matching `want`), if any.
-pub fn pick_target(want: Option<&'static BoardProfile>) -> Result<Option<Target>> {
+/// Every board in bootloader mode.
+pub fn bootloaders() -> Vec<Target> {
     let mut targets: Vec<Target> = detect::find_uf2_drives().into_iter().map(Target::Uf2).collect();
     targets.extend(detect::find_dfu_ports().into_iter().map(Target::Dfu));
+    targets
+}
+
+/// The one board in bootloader mode (matching `want`), if any: what
+/// `hidcast flash` writes when it is not pointed at a running receiver.
+/// A UF2 drive that doesn't identify itself counts when the user named the
+/// board. After a receiver was asked to restart, use [`wait_for_bootloader`]
+/// instead, which takes only its own bootloader.
+pub fn pick_target(want: Option<&'static BoardProfile>) -> Result<Option<Target>> {
+    let mut targets = bootloaders();
     if let Some(w) = want {
         targets.retain(|t| t.profile().is_none_or(|p| p.name == w.name));
     }
@@ -77,20 +93,83 @@ pub fn pick_target(want: Option<&'static BoardProfile>) -> Result<Option<Target>
     }
 }
 
-pub fn wait_for_bootloader(want: Option<&'static BoardProfile>, timeout: Duration) -> Result<Target> {
-    let t0 = Instant::now();
-    loop {
-        if let Some(t) = pick_target(want)? {
-            return Ok(t);
-        }
-        if t0.elapsed() > timeout {
-            bail!(
-                "receiver did not reappear in bootloader mode within {}s; double-tap RST to GND instead",
-                timeout.as_secs()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(250));
+/// Wait for the bootloader of `start`, a running receiver that was just
+/// asked to restart. `before`: what [`attached`] returned before it was
+/// asked (see [`local::new_bootloader`] for how its bootloader is told from
+/// any other).
+pub fn wait_for_bootloader(start: &Detected, board: Option<&str>, before: &[Detected], timeout: Duration) -> Result<Target, NoBootloader> {
+    let mut targets = Vec::new();
+    let poll = || {
+        targets = bootloaders();
+        let mut v = running_unread();
+        v.extend(targets.iter().map(Target::detected));
+        v
+    };
+    let d = local::wait_new_bootloader(poll, start, board, before, timeout, POLL)?;
+    targets.into_iter().find(|t| local::same_device(&t.detected(), &d)).ok_or(NoBootloader::NotYet)
+}
+
+/// The running receivers by serial only: their `info` is not read.
+fn running_unread() -> Vec<Detected> {
+    running_serials().into_iter().map(|serial| Detected::Running { serial, info: Err("not read".into()) }).collect()
+}
+
+/// Everything plugged in, to tell one device from the others
+/// ([`local::conflict`], [`wait_for_bootloader`]). Running receivers are
+/// listed by serial only.
+pub fn attached() -> Vec<Detected> {
+    let mut v = running_unread();
+    v.extend(bootloaders().iter().map(Target::detected));
+    v
+}
+
+/// The USB serial of every running receiver.
+pub fn running_serials() -> Vec<Option<String>> {
+    detect::find_hidcast_devices().iter().map(|d| d.serial_number().map(str::to_owned)).collect()
+}
+
+/// The running receivers, each read now (never from a cache: this is for
+/// after a write). Those with a serial in `skip` are left alone.
+fn running_fresh(skip: &[Option<String>]) -> Vec<Detected> {
+    detect::find_hidcast_devices()
+        .iter()
+        .map(|d| {
+            let serial = d.serial_number().map(str::to_owned);
+            let info = if serial.is_some() && skip.contains(&serial) {
+                Err("not read".into())
+            } else {
+                Receiver::open_device(d).and_then(|r| r.get_info()).map(|i| fw_info(&i)).map_err(|e| e.to_string())
+            };
+            Detected::Running { serial, info }
+        })
+        .collect()
+}
+
+/// Wait for the receiver that was written to run again, and read it (see
+/// [`local::look`] for how it is told from other receivers).
+pub fn wait_running(expect: &Expect, timeout: Duration) -> Result<Restarted, RestartError> {
+    local::wait_restarted(|| running_fresh(&expect.bystanders), expect, timeout, POLL)
+}
+
+/// The live bootloader for a [`Detected::Bootloader`]. It must still be a
+/// `board`: a drive can be swapped for another at the same mount point
+/// between a poll and the write.
+fn live_target(d: &Detected, board: &str) -> Result<Target, String> {
+    let t = match d {
+        Detected::Bootloader { kind: BootloaderKind::Uf2, location, .. } => detect::probe_uf2_drive(Path::new(location))
+            .map(Target::Uf2)
+            .ok_or_else(|| format!("the update drive {location} is gone"))?,
+        Detected::Bootloader { kind: BootloaderKind::NordicDfu, location, .. } => detect::find_dfu_ports()
+            .into_iter()
+            .find(|p| &p.port_name == location)
+            .map(Target::Dfu)
+            .ok_or_else(|| format!("the update port {location} is gone"))?,
+        Detected::Running { .. } => return Err("the receiver is not in update mode".into()),
+    };
+    if t.profile().is_none_or(|p| p.name != board) {
+        return Err(format!("the board in update mode is not the {board} it was a moment ago"));
     }
+    Ok(t)
 }
 
 pub fn fw_info(i: &DeviceInfo) -> FwInfo {
@@ -144,19 +223,9 @@ impl DesktopUsb {
         board::by_name(board).ok_or_else(|| format!("unknown board {board:?}"))
     }
 
-    /// The live bootloader for a [`Detected::Bootloader`].
-    fn target(d: &Detected) -> Result<Target, String> {
-        match d {
-            Detected::Bootloader { kind: BootloaderKind::Uf2, location, .. } => detect::probe_uf2_drive(Path::new(location))
-                .map(Target::Uf2)
-                .ok_or_else(|| format!("the update drive {location} is gone")),
-            Detected::Bootloader { kind: BootloaderKind::NordicDfu, location, .. } => detect::find_dfu_ports()
-                .into_iter()
-                .find(|p| &p.port_name == location)
-                .map(Target::Dfu)
-                .ok_or_else(|| format!("the update port {location} is gone")),
-            Detected::Running { .. } => Err("the receiver is not in update mode".into()),
-        }
+    /// What a receiver reported before a write says nothing about it after.
+    fn forget_infos(&self) {
+        self.cache().clear();
     }
 }
 
@@ -186,45 +255,44 @@ impl LocalUsb for DesktopUsb {
         }
     }
 
-    fn wait_bootloader(&self, board: Option<&str>, timeout: Duration) -> Result<Detected, String> {
-        let want = board.and_then(board::by_name);
-        wait_for_bootloader(want, timeout).map(|t| t.detected()).map_err(|e| format!("{e:#}"))
+    fn wait_bootloader(&self, start: &Detected, board: &str, before: &[Detected], timeout: Duration) -> Result<Detected, NoBootloader> {
+        wait_for_bootloader(start, Some(board), before, timeout).map(|t| t.detected())
     }
 
-    fn write(&self, target: &Detected, board: &str, mode: &WriteMode, progress: &mut dyn FnMut(f32)) -> Result<(), String> {
-        self.cache().clear();
-        let profile = Self::profile(board)?;
+    fn write(&self, target: &Detected, board: &str, mode: &WriteMode, progress: &mut dyn FnMut(f32)) -> Result<(), WriteError> {
+        let unsent = WriteError::NotStarted;
+        let profile = Self::profile(board).map_err(unsent)?;
         let fw: FlashImage =
-            firmware::bundled(profile).ok_or_else(|| format!("no bundled firmware for {board}"))?.image;
+            firmware::bundled(profile).ok_or_else(|| unsent(format!("no bundled firmware for {board}")))?.image;
         let mode = match mode {
             WriteMode::Update => Mode::Update,
             WriteMode::Provision(k) => Mode::Provision(k.clone()),
             WriteMode::KeyOnly(k) => Mode::KeyOnly(k.clone()),
         };
-        let mut flasher = Self::target(target)?.flasher(profile, None).map_err(|e| format!("{e:#}"))?;
-        let mut on = |p: Progress| match p {
-            Progress::Writing { done, total } => progress(done as f32 / total.max(1) as f32),
-            Progress::BootloaderReset | Progress::WaitingForDriveToVanish => progress(1.),
-            _ => {}
+        let mut flasher = live_target(target, board).map_err(unsent)?.flasher(profile, None).map_err(|e| unsent(format!("{e:#}")))?;
+        self.forget_infos();
+        // A flasher reports progress only once data goes to the board.
+        let mut sent = false;
+        let mut on = |p: Progress| {
+            sent = true;
+            match p {
+                Progress::Writing { done, total } => progress(done as f32 / total.max(1) as f32),
+                Progress::BootloaderReset | Progress::WaitingForDriveToVanish => progress(1.),
+                _ => {}
+            }
         };
-        flasher.flash(&fw, &mode, &mut on).map_err(|e| e.to_string())
+        match flasher.flash(&fw, &mode, &mut on) {
+            // Confirmed or not: the job goes by what the receiver reports
+            // once it is back.
+            Ok(_) => Ok(()),
+            Err(e) if sent => Err(WriteError::Interrupted(e.to_string())),
+            Err(e) => Err(unsent(e.to_string())),
+        }
     }
 
-    fn wait_running(&self, timeout: Duration) -> Result<FwInfo, String> {
-        let d = hidcast_flash::flash::wait_for_receiver(None, timeout, &mut |_| {}).map_err(|e| e.to_string())?;
-        // It may take a moment before the vendor interface answers.
-        let t0 = Instant::now();
-        loop {
-            match Receiver::open_device(&d).and_then(|r| r.get_info()) {
-                Ok(i) => {
-                    let i = fw_info(&i);
-                    self.cache().insert(cache_key(&d), i.clone());
-                    return Ok(i);
-                }
-                Err(e) if t0.elapsed() > Duration::from_secs(3) => return Err(format!("reading it: {e}")),
-                Err(_) => std::thread::sleep(Duration::from_millis(200)),
-            }
-        }
+    fn wait_running(&self, expect: &Expect, timeout: Duration) -> Result<Restarted, RestartError> {
+        self.forget_infos();
+        wait_running(expect, timeout)
     }
 }
 
@@ -235,4 +303,39 @@ pub fn no_board_error(e: impl std::fmt::Display) -> anyhow::Error {
          Plug the receiver into this computer, or double-tap RST to GND (UF2 boards) / press the side \
          RESET button (PCA10059), then retry."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The drive a write goes to is looked at again right before the write:
+    /// it must still be there, and still be the board the job is for.
+    #[test]
+    fn target_must_still_be_the_same_board() {
+        let dir = std::env::temp_dir().join(format!("hidcast-dongle-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = dir.join("INFO_UF2.TXT");
+        let d = Detected::Bootloader {
+            kind: BootloaderKind::Uf2,
+            location: dir.display().to_string(),
+            board: Some("nicenano".into()),
+            model: None,
+        };
+        let err = |r: Result<Target, String>| r.err().expect("refused");
+
+        std::fs::write(&info, "UF2 Bootloader 0.6.0\nBoard-ID: nRF52840-nicenano\n").unwrap();
+        let Ok(t) = live_target(&d, "nicenano") else { panic!("the nicenano drive was refused") };
+        assert!(local::same_device(&t.detected(), &d));
+
+        // Another board's drive, or an unidentified one, at the same place.
+        assert_eq!(err(live_target(&d, "mdkdongle")), "the board in update mode is not the mdkdongle it was a moment ago");
+        std::fs::write(&info, "UF2 Bootloader 0.6.0\nBoard-ID: something-else\n").unwrap();
+        assert_eq!(err(live_target(&d, "nicenano")), "the board in update mode is not the nicenano it was a moment ago");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(err(live_target(&d, "nicenano")).contains("is gone"));
+        let running = Detected::Running { serial: Some("S".into()), info: Err("not read".into()) };
+        assert_eq!(err(live_target(&running, "nicenano")), "the receiver is not in update mode");
+    }
 }
