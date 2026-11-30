@@ -411,10 +411,30 @@ impl HidcastView {
         });
     }
 
-    /// Every receiver saved on this computer, each with its Forget button
-    /// (a section of Settings): the way to clear out the ones that are gone
-    /// without selecting each first. `None`: nothing is saved.
-    pub(super) fn saved_receivers(&mut self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Every receiver saved on this computer, each with its Forget button:
+    /// the way to clear out the ones that are gone without selecting each
+    /// first. Opened from Settings ("Manage…"), on top of it.
+    pub(super) fn open_receivers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        let p = Palette::get(cx);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let Some(v) = view.upgrade() else { return dialog };
+            // Rebuilt from the live state on every frame: a forgotten
+            // receiver's row goes at once.
+            let body = v.update(cx, |this, cx| this.saved_receivers(&p, cx));
+            let body = body.unwrap_or_else(|| div().text_color(p.muted).child("No receiver is saved on this computer.").into_any_element());
+            let room = (window.viewport_size().height - px(super::settings::SHEET_CHROME)).max(px(120.));
+            dialog
+                .w(px(420.))
+                .bg(p.raised)
+                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("Saved receivers"))
+                .child(div().id("receivers-scroll").max_h(room).overflow_y_scroll().child(body))
+                .footer(div().flex().justify_end().child(Button::new("receivers-done").primary().label("Done").on_click(|_, window, cx| window.close_dialog(cx))))
+        });
+    }
+
+    /// The rows of [`Self::open_receivers`]. `None`: nothing is saved.
+    fn saved_receivers(&mut self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let s = self.state.clone();
         if s.receivers.is_empty() {
             return None;
@@ -422,7 +442,7 @@ impl HidcastView {
         // A setup or update holds on to keys until it is done.
         let busy = s.local_job.as_ref().is_some_and(|j| j.running());
         let view = cx.entity().downgrade();
-        let mut col = div().flex().flex_col().gap(px(8.));
+        let mut col = div().flex().flex_col().gap(px(8.)).pr(px(4.)).pb(px(4.));
         for (i, r) in s.receivers.iter().enumerate() {
             let status = match r {
                 r if r.selected && s.link_up => "Connected",
