@@ -24,20 +24,25 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hidcast_capture::HidKey;
-use hidcast_link::{LayoutError, LinkError};
+use hidcast_capture::layout::LayoutError;
 
 mod names;
 mod parse;
+#[cfg(feature = "desktop")]
 mod runner;
 mod softkeys;
 mod write;
 
-pub use hidcast_link::{Layout, LinkHandle};
+pub use hidcast_capture::layout::Layout;
+#[cfg(feature = "desktop")]
+pub use hidcast_link::LinkHandle;
 /// Re-exported so callers don't need their own `tokio-util` dependency.
+#[cfg(feature = "desktop")]
 pub use tokio_util::sync::CancellationToken;
 
 pub use names::{chord_name, chord_keys, key_name};
 pub use parse::TEMPLATE;
+#[cfg(feature = "desktop")]
 pub use runner::run;
 pub use hidcast_proto::os_detect::TargetOs;
 pub use write::{HEADER, leading_comments, os_id};
@@ -123,8 +128,9 @@ pub enum MacroError {
     Exists(PathBuf),
     #[error("macro cancelled")]
     Cancelled,
+    #[cfg(feature = "desktop")]
     #[error(transparent)]
-    Link(#[from] LinkError),
+    Link(#[from] hidcast_link::LinkError),
     #[error("could not determine the user's config directory")]
     NoConfigDir,
 }
@@ -132,6 +138,7 @@ pub enum MacroError {
 pub type Result<T, E = MacroError> = std::result::Result<T, E>;
 
 /// `<config dir>/macros.toml` (the same directory as `receivers.toml`).
+#[cfg(feature = "desktop")]
 pub fn default_path() -> Result<PathBuf> {
     directories::ProjectDirs::from("", "", "hidcast")
         .map(|p| p.config_dir().join("macros.toml"))
@@ -146,6 +153,7 @@ impl MacroSet {
     }
 
     /// [`default_path`]; a missing file gives [`MacroSet::builtin`].
+    #[cfg(feature = "desktop")]
     pub fn load_default() -> Result<Self> {
         let p = default_path()?;
         if p.exists() { Self::load(&p) } else { Ok(Self::builtin()) }

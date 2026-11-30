@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Build the Rust core for iOS and package it for Xcode (run on a Mac).
+#
+#   scripts/build-ios-core.sh            # release
+#   PROFILE=dev scripts/build-ios-core.sh
+#
+# Produces, in ios/HIDCastCore/ (a local Swift package the app depends on):
+#   HidcastFFI.xcframework                  device (arm64) + simulator (arm64) static libs + C header
+#   Sources/HIDCastCore/hidcast_ffi.swift   the UniFFI Swift bindings
+# Both are generated: never edit them, and they aren't committed.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+PROFILE="${PROFILE:-release}"
+DIR="$PROFILE"
+[ "$PROFILE" = "dev" ] && DIR=debug
+PKG=ios/HIDCastCore
+GEN="target/uniffi-swift"
+
+if [ "$(uname)" != "Darwin" ]; then
+    echo "build-ios-core.sh needs macOS and Xcode (on Linux: cargo check -p hidcast-ffi --target aarch64-apple-ios)" >&2
+    exit 1
+fi
+
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim >/dev/null
+
+for t in aarch64-apple-ios aarch64-apple-ios-sim; do
+    cargo build -p hidcast-ffi --lib --locked --profile "$PROFILE" --target "$t"
+done
+
+# The interface is read from a host build of the same crate.
+cargo build -p hidcast-ffi --lib --locked --profile "$PROFILE"
+rm -rf "$GEN"
+cargo run -q -p hidcast-ffi --features bindgen --bin uniffi-bindgen --locked -- \
+    generate --library "target/$DIR/libhidcast_ffi.dylib" --language swift --out-dir "$GEN"
+
+# XCFramework headers: the C header plus a module map named module.modulemap.
+HDR="$GEN/headers"
+mkdir -p "$HDR"
+cp "$GEN/hidcast_ffiFFI.h" "$HDR/"
+cp "$GEN/hidcast_ffiFFI.modulemap" "$HDR/module.modulemap"
+
+rm -rf "$PKG/HidcastFFI.xcframework"
+xcodebuild -create-xcframework \
+    -library "target/aarch64-apple-ios/$DIR/libhidcast_ffi.a" -headers "$HDR" \
+    -library "target/aarch64-apple-ios-sim/$DIR/libhidcast_ffi.a" -headers "$HDR" \
+    -output "$PKG/HidcastFFI.xcframework"
+
+cp "$GEN/hidcast_ffi.swift" "$PKG/Sources/HIDCastCore/hidcast_ffi.swift"
+echo "Built $PKG (profile $PROFILE)"

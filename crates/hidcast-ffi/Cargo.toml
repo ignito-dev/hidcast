@@ -1,0 +1,26 @@
+[package]
+name = "hidcast-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UniFFI bindings of hidcast-core for the HIDCast iOS (and later Android) app"
+
+[lib]
+# staticlib: linked into the iOS app through an XCFramework.
+# cdylib: what `uniffi-bindgen generate --library` reads the interface from
+# (and what Android would load). lib: Rust tests.
+crate-type = ["lib", "staticlib", "cdylib"]
+name = "hidcast_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+hidcast-core = { path = "../hidcast-core" }
+hidcast-macros = { path = "../hidcast-macros", default-features = false }
+uniffi = "0.33.0"

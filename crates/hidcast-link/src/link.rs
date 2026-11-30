@@ -29,7 +29,7 @@ use hidcast_proto::session::{HostEndpoint, SessionError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
-use crate::layout::Layout;
+use hidcast_capture::layout::Layout;
 use crate::transport::{Connection, Connector, Transport};
 use crate::{LinkError, Result};
 

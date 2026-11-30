@@ -6,6 +6,8 @@ members = [
     "crates/hidcast-capture",
     "crates/hidcast-link",
     "crates/hidcast-macros",
+    "crates/hidcast-core",
+    "crates/hidcast-ffi",
     "crates/hidcast-app",
 ]
 # Firmware is a separate workspace (thumbv7em-none-eabihf).
@@ -20,6 +22,12 @@ version = "0.1.0"
 [profile.dev]
 opt-level = 0
 incremental = true
+
+# Argon2id (pairing codes) is unusably slow unoptimised; keep tests quick.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 # Small release binaries: GPUI is most of the size, and "s" makes no visible
 # difference to this app's responsiveness. Keep unwinding: GPUI may rely on it.
