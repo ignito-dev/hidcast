@@ -205,6 +205,37 @@ fn chord_presses_in_order_then_releases() {
     assert_eq!(kb, [down(0x01, 0), down(0x05, 0), down(0x05, usage::DELETE), KeyboardReport::EMPTY]);
 }
 
+/// Step the simulation until the receiver has seen `n` keyboard reports;
+/// returns the time it took.
+fn ms_until_keyboard_reports(s: &mut Sim, n: usize) -> u64 {
+    let start = s.now;
+    while s.rx.keyboard().len() < n && s.now < start + 2_000 {
+        s.run(2);
+    }
+    s.now - start
+}
+
+#[test]
+fn caps_lock_is_held_long_enough_for_macos() {
+    // macOS ignores a Caps Lock tap shorter than about 80 ms.
+    let mut s = Sim::new();
+    s.connect();
+    s.rx.got.clear();
+    s.d.send_chord(&[HidKey::Keyboard(0x39)]).unwrap();
+    ms_until_keyboard_reports(&mut s, 1);
+    let held = ms_until_keyboard_reports(&mut s, 2);
+    assert_eq!(s.rx.keyboard(), [down(0, 0x39), KeyboardReport::EMPTY]);
+    // Allow a simulation step or two (2 ms each) of measuring error.
+    assert!(held + 4 >= hidcast_capture::CAPS_LOCK_MIN_HOLD_MS, "Caps Lock held only {held} ms");
+
+    // Other chords keep the short hold.
+    s.rx.got.clear();
+    s.d.send_chord(&[HidKey::Keyboard(usage::DELETE)]).unwrap();
+    ms_until_keyboard_reports(&mut s, 1);
+    let held = ms_until_keyboard_reports(&mut s, 2);
+    assert!(held < 100, "Delete held {held} ms");
+}
+
 #[test]
 fn macro_with_press_type_release() {
     let set = MacroSet::from_toml(

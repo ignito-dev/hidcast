@@ -115,7 +115,8 @@ async fn exec(link: &LinkHandle, step: &Step, layout: Layout, held: &mut Held) -
                 held.set(link, k, true);
                 link.sync().await?;
             }
-            tokio::time::sleep(link.config().chord_hold).await;
+            let hold = hidcast_capture::chord_hold_ms(keys, link.config().chord_hold.as_millis() as u64);
+            tokio::time::sleep(std::time::Duration::from_millis(hold)).await;
             (held.kb, held.consumer, held.system) = before;
             link.set_keyboard(held.kb.report());
             link.set_consumer(held.consumer);

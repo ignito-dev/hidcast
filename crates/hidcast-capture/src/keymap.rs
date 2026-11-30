@@ -51,6 +51,24 @@ impl HidKey {
     }
 }
 
+/// HID usage of Caps Lock.
+pub const CAPS_LOCK: u8 = 0x39;
+
+/// macOS ignores a Caps Lock press shorter than about 80 ms (so a brush of
+/// the key doesn't toggle it), and a sent chord is normally held for only
+/// 30 ms. Chords with Caps Lock are held at least this long.
+pub const CAPS_LOCK_MIN_HOLD_MS: u64 = 150;
+
+/// How long to hold `keys` as a chord: `base_ms`, or longer for Caps Lock
+/// (see [`CAPS_LOCK_MIN_HOLD_MS`]).
+pub fn chord_hold_ms(keys: &[HidKey], base_ms: u64) -> u64 {
+    if keys.contains(&HidKey::Keyboard(CAPS_LOCK)) {
+        base_ms.max(CAPS_LOCK_MIN_HOLD_MS)
+    } else {
+        base_ms
+    }
+}
+
 /// Scancode Windows synthesises as a fake Left Ctrl in front of AltGr (Right
 /// Alt) on layouts that have AltGr. Never part of a chord, never forwarded.
 pub const WIN_ALTGR_FAKE_LCTRL: u16 = 0x021D;
@@ -294,6 +312,15 @@ pub fn parse_chord(s: &str) -> Option<Vec<HidKey>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn caps_lock_chords_are_held_longer() {
+        assert_eq!(chord_hold_ms(&[HidKey::Keyboard(CAPS_LOCK)], 30), CAPS_LOCK_MIN_HOLD_MS);
+        assert_eq!(chord_hold_ms(&[HidKey::Keyboard(0xE1), HidKey::Keyboard(CAPS_LOCK)], 400), 400);
+        assert_eq!(chord_hold_ms(&[HidKey::Keyboard(0x04)], 30), 30);
+        assert_eq!(chord_hold_ms(&[], 30), 30);
+    }
+
     use super::*;
     use HidKey::*;
 
