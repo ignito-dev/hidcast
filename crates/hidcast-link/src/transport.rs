@@ -30,13 +30,26 @@ pub struct Connection {
 /// Establishes connections; called again by the link for every reconnect.
 #[async_trait]
 pub trait Connector: Send + 'static {
+    /// Find the receiver and connect to it.
+    ///
+    /// The link drops this future when it has waited
+    /// [`LinkConfig::connect_timeout`](crate::LinkConfig::connect_timeout),
+    /// and when it is shut down meanwhile. Code after an `.await` in here
+    /// may therefore never run: an implementation must not rely on it to
+    /// forget a peripheral that didn't answer, or to take back a connect
+    /// the OS is still working on.
     async fn connect(&mut self) -> Result<Connection>;
 
-    /// The last connection never reached an active session (handshake
-    /// rejected, failed or timed out). A connector that caches which
-    /// peripheral to use should forget it, so the next [`connect`] rescans
-    /// and can pick a different one (e.g. the real receiver rather than an
-    /// impostor replaying its advertisement). Wrappers must forward this.
+    /// The last attempt got a connection that never reached an active
+    /// session (handshake rejected, failed or timed out), or it was still
+    /// in [`connect`] when the link's time limit ran out. A connector that
+    /// caches which peripheral to use should forget it, so the next
+    /// [`connect`] rescans and can pick a different one (the receiver under
+    /// its new address, or the real one rather than an impostor replaying
+    /// its advertisement). Wrappers must forward this.
+    ///
+    /// Not called after [`connect`] returned an error: the connector knows
+    /// about that one.
     ///
     /// [`connect`]: Connector::connect
     fn session_failed(&mut self) {}

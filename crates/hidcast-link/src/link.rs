@@ -19,10 +19,11 @@
 //! None of it outlives the session: input made while disconnected is never
 //! replayed, a new session only asserts what is held at that moment.
 //!
-//! Chords and typed text ([`LinkHandle::send_chord`],
-//! [`LinkHandle::type_text`]) own the keyboard, consumer and system reports
-//! while they run; see [`LinkHandle::set_keyboard`] for what happens to live
-//! input in the meantime.
+//! Chords, typed text and macros ([`LinkHandle::send_chord`],
+//! [`LinkHandle::type_text`], [`LinkHandle::begin_job`]) own the keyboard,
+//! consumer and system reports while they run; see
+//! [`LinkHandle::set_keyboard`] for what happens to live input in the
+//! meantime.
 //!
 //! When nothing else is due, a `Heartbeat` goes out every
 //! [`LinkConfig::heartbeat`]. Frames go to the transport strictly in order
@@ -75,14 +76,15 @@ pub trait MouseSource: Send + Sync + 'static {
     }
 }
 
-// `MouseHandle` reports pending state without saying what kind, so it uses
-// the default `has_button_change`.
 impl MouseSource for MouseHandle {
     fn take(&self) -> Option<MouseReport> {
         MouseHandle::take(self)
     }
     fn is_pending(&self) -> bool {
         MouseHandle::is_pending(self)
+    }
+    fn has_button_change(&self) -> bool {
+        MouseHandle::has_button_change(self)
     }
 }
 
@@ -281,7 +283,7 @@ enum Cmd {
     MouseDirty,
     ReleaseAll,
     Identify,
-    /// A chord or typing job starts: it owns the keyboard, consumer and
+    /// A chord, typing or macro job starts: it owns the keyboard, consumer and
     /// system reports until `JobEnd`.
     JobBegin,
     /// The next state the running job wants on the target.
@@ -369,13 +371,13 @@ impl LinkHandle {
     /// - While the link is not active only the latest state is kept, and
     ///   asserted when a session starts. Keys typed meanwhile are not
     ///   replayed.
-    /// - While [`send_chord`](Self::send_chord) or
-    ///   [`type_text`](Self::type_text) runs, that job alone decides what the
-    ///   keyboard, consumer and system reports say (otherwise a held
-    ///   modifier would change the text, and the job's releases would let go
-    ///   of keys the user still holds). Live state is only remembered, and
-    ///   sent when the job ends. A key pressed and released entirely during
-    ///   a job is therefore never sent.
+    /// - While [`send_chord`](Self::send_chord),
+    ///   [`type_text`](Self::type_text) or a [`LinkJob`] runs, that job alone
+    ///   decides what the keyboard, consumer and system reports say
+    ///   (otherwise a held modifier would change the text, and the job's
+    ///   releases would let go of keys the user still holds). Live state is
+    ///   only remembered, and sent when the job ends. A key pressed and
+    ///   released entirely during a job is therefore never sent.
     ///
     /// The same holds for [`set_consumer`](Self::set_consumer) and
     /// [`set_system`](Self::set_system).
@@ -460,14 +462,10 @@ impl LinkHandle {
     /// over. If it fails, or the future is dropped part-way, the target is
     /// told to release everything first.
     pub async fn send_chord(&self, keys: &[HidKey]) -> Result<()> {
-        let _g = self.op_lock.lock().await;
-        if !self.is_active() {
-            return Err(LinkError::NotActive);
-        }
-        let mut job = Job::begin(self);
-        let r = job.chord(keys).await;
-        job.finished = r.is_ok();
-        r
+        let job = self.begin_job().await?;
+        job.chord(keys).await?;
+        job.finish();
+        Ok(())
     }
 
     /// Type `text` using the target's keyboard `layout`. The whole string is
@@ -489,14 +487,29 @@ impl LinkHandle {
     /// for long text).
     pub async fn type_text_paced(&self, text: &str, layout: Layout, key_delay: Duration) -> Result<()> {
         let strokes = layout.strokes(text)?;
-        let _g = self.op_lock.lock().await;
+        let job = self.begin_job().await?;
+        job.strokes(&strokes, key_delay).await?;
+        job.finish();
+        Ok(())
+    }
+
+    /// Take over the keyboard, consumer and system reports for a job of
+    /// several steps (a macro): from here until the [`LinkJob`] is dropped,
+    /// the target gets only what the job sets, and live input
+    /// ([`set_keyboard`](Self::set_keyboard) and its siblings) is merely
+    /// remembered.
+    ///
+    /// Jobs take turns: this waits for a running one
+    /// ([`send_chord`](Self::send_chord), [`type_text`](Self::type_text),
+    /// another `LinkJob`) to end. Those methods must therefore not be called
+    /// while holding the job; it has its own.
+    pub async fn begin_job(&self) -> Result<LinkJob<'_>> {
+        let op = self.op_lock.lock().await;
         if !self.is_active() {
             return Err(LinkError::NotActive);
         }
-        let mut job = Job::begin(self);
-        let r = job.strokes(&strokes, key_delay).await;
-        job.finished = r.is_ok();
-        r
+        self.cmd(Cmd::JobBegin);
+        Ok(LinkJob { link: self, finished: false, _op: op })
     }
 
     /// Ask the receiver to reboot into its bootloader (UF2 drive / Nordic
@@ -531,27 +544,69 @@ impl LinkHandle {
     }
 }
 
-/// A chord or typing job in progress. From [`begin`](Self::begin) until it
-/// is dropped, the actor sends only what the job asks for on the keyboard,
-/// consumer and system reports ([`LinkHandle::set_keyboard`] says why).
+/// A chord, typing or macro job in progress ([`LinkHandle::begin_job`]).
+/// While it exists, the actor sends only what the job asks for on the
+/// keyboard, consumer and system reports ([`LinkHandle::set_keyboard`] says
+/// why). The job starts from whatever the target holds at that moment and
+/// says what it wants instead; nothing is released on its behalf.
 ///
-/// Dropping it hands the reports back to live input, also when the caller's
-/// future is cancelled part-way. Unless the job `finished`, some of its keys
-/// may still be down, so the target is told to release everything first.
-struct Job<'a> {
+/// Dropping it hands the reports back to live input: what the user holds
+/// then is sent again. That also happens when the caller's future is
+/// cancelled part-way. Unless the job was [`finish`](Self::finish)ed, some
+/// of its keys may still be down, so the target is told to release
+/// everything first (`ReleaseAll`).
+pub struct LinkJob<'a> {
     link: &'a LinkHandle,
     finished: bool,
+    /// One job at a time. Released after `Drop` has sent the `JobEnd`, so
+    /// the next job's `JobBegin` can't overtake it.
+    _op: tokio::sync::MutexGuard<'a, ()>,
 }
 
-impl<'a> Job<'a> {
-    /// The caller holds `op_lock`, so there is one job at a time.
-    fn begin(link: &'a LinkHandle) -> Self {
-        link.cmd(Cmd::JobBegin);
-        Self { link, finished: false }
-    }
-
+impl LinkJob<'_> {
     fn set(&self, t: Transition) {
         self.link.cmd(Cmd::Job(t));
+    }
+
+    /// The full keyboard state the job wants on the target. Like live
+    /// input, every change is sent, in order.
+    pub fn set_keyboard(&self, r: KeyboardReport) {
+        self.set(Transition::Keyboard(r));
+    }
+    /// The Consumer usage the job wants held (0 = none).
+    pub fn set_consumer(&self, usage: u16) {
+        self.set(Transition::Consumer(usage));
+    }
+    /// The System Control usage the job wants held (0 = none).
+    pub fn set_system(&self, usage: u8) {
+        self.set(Transition::System(usage));
+    }
+
+    /// [`LinkHandle::sync`]: wait until the receiver vouches for everything
+    /// set so far.
+    pub async fn sync(&self) -> Result<u32> {
+        self.link.sync().await
+    }
+
+    /// Type `text` as [`LinkHandle::type_text`] does: every key alone on
+    /// the keyboard report, so keys the job set before are let go of by the
+    /// first character, and the report is empty afterwards. Consumer and
+    /// system usages stay as they are.
+    pub async fn type_text(&self, text: &str, layout: Layout) -> Result<()> {
+        self.type_text_paced(text, layout, self.link.cfg.key_delay).await
+    }
+
+    /// [`type_text`](Self::type_text) with its own pause after each key
+    /// press and release.
+    pub async fn type_text_paced(&self, text: &str, layout: Layout, key_delay: Duration) -> Result<()> {
+        self.strokes(&layout.strokes(text)?, key_delay).await
+    }
+
+    /// The job is complete and has released what it pressed: live input
+    /// takes over without a `ReleaseAll`. (Whatever the job did leave on
+    /// the reports is replaced by the live state all the same.)
+    pub fn finish(mut self) {
+        self.finished = true;
     }
 
     /// Put `t` on the target and wait until the receiver vouches for it.
@@ -604,7 +659,7 @@ impl<'a> Job<'a> {
     }
 }
 
-impl Drop for Job<'_> {
+impl Drop for LinkJob<'_> {
     fn drop(&mut self) {
         self.link.cmd(Cmd::JobEnd { release: !self.finished });
     }
@@ -649,7 +704,7 @@ struct Core {
     /// Transitions waiting for a write slot, oldest first. Only filled
     /// during a session, and emptied when the next one starts.
     out: TransitionQueue<QUEUE_LEN>,
-    /// A chord or typing job owns the keyboard, consumer and system reports.
+    /// A job owns the keyboard, consumer and system reports.
     job: bool,
     /// A `MouseDirty` arrived and the source hasn't been seen empty since:
     /// what it holds was changed before the commands still to come.
@@ -691,6 +746,8 @@ impl<C: Connector> Actor<C> {
             let (reason, was_active) = self.session().await;
             if !was_active && !matches!(reason, DisconnectReason::ConnectFailed(_) | DisconnectReason::Shutdown) {
                 // Maybe we talked to the wrong peripheral: rescan next time.
+                // (A connect that failed needs no telling, and one that
+                // timed out was reported where it happened.)
                 self.connector.session_failed();
             }
             let c = &mut self.core;
@@ -744,21 +801,31 @@ impl<C: Connector> Actor<C> {
     /// whether it reached the active state.
     async fn session(&mut self) -> (DisconnectReason, bool) {
         let core = &mut self.core;
-        let connect = timeout(core.cfg.connect_timeout, self.connector.connect());
-        tokio::pin!(connect);
-        let conn = loop {
-            tokio::select! {
-                r = &mut connect => match r {
-                    Ok(Ok(c)) => break c,
-                    Ok(Err(e)) => return (DisconnectReason::ConnectFailed(e.to_string()), false),
-                    Err(_) => return (DisconnectReason::ConnectFailed("timed out".into()), false),
-                },
-                c = core.cmd_rx.recv() => {
-                    core.apply_offline(c);
-                    if core.stopping() {
-                        return (DisconnectReason::Shutdown, false);
+        let connected = {
+            let connect = timeout(core.cfg.connect_timeout, self.connector.connect());
+            tokio::pin!(connect);
+            loop {
+                tokio::select! {
+                    r = &mut connect => break r,
+                    c = core.cmd_rx.recv() => {
+                        core.apply_offline(c);
+                        if core.stopping() {
+                            return (DisconnectReason::Shutdown, false);
+                        }
                     }
                 }
+            }
+        };
+        let conn = match connected {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => return (DisconnectReason::ConnectFailed(e.to_string()), false),
+            Err(_) => {
+                // The connector was cut off, so whatever it does after a
+                // failed attempt hasn't happened. Typically it was waiting
+                // for a peripheral that no longer answers (the receiver has
+                // a new address since); retrying that one would wait again.
+                self.connector.session_failed();
+                return (DisconnectReason::ConnectFailed("timed out".into()), false);
             }
         };
         let Connection { transport, mut notifications } = conn;

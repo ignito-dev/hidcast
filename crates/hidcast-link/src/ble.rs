@@ -5,6 +5,7 @@
 //! macOS hides addresses and the firmware may use a random one.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -13,14 +14,16 @@ use async_trait::async_trait;
 use btleplug::api::{Central, CentralEvent, CentralState, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType};
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use hidcast_proto::adv::{self, COMPANY_ID, MFG_DATA_LEN, RX_CHAR_UUID, SERVICE_UUID, TX_CHAR_UUID};
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::frame::MIN_ATT_MTU;
 use tokio::sync::mpsc;
-use tokio::time::{sleep, Instant, sleep_until};
+use tokio::time::{Instant, sleep, sleep_until};
 use uuid::Uuid;
 
-use crate::transport::{Connection, Connector, Transport};
+use crate::caching::{CachingConnector, Peripherals};
+use crate::transport::{Connection, Transport};
 use crate::{LinkError, Result};
 
 pub const SERVICE: Uuid = Uuid::from_u128(SERVICE_UUID);
@@ -44,7 +47,8 @@ pub struct Found {
     pub kind: FoundKind,
     pub rssi: Option<i16>,
     pub local_name: Option<String>,
-    /// Platform peripheral handle (pass to [`BleConnector::with_peripheral`]).
+    /// Platform peripheral handle (pass to
+    /// [`BleConnector::with_peripheral`](CachingConnector::with_peripheral)).
     pub id: PeripheralId,
 }
 
@@ -84,8 +88,64 @@ pub async fn scan(known: &[(u64, Psk)], timeout: Duration) -> Result<Vec<Found>>
 /// be picked (advertising interval is 100–150 ms).
 const STOP_SETTLE: Duration = Duration::from_millis(600);
 
+/// What an adapter event says about a peripheral during a scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sighting {
+    /// It carries what an advertisement just delivered (manufacturer data,
+    /// signal strength, updated properties).
+    Advertisement,
+    /// It only names the peripheral. BlueZ sends these for every device it
+    /// remembers as soon as the event stream opens, heard or not.
+    Listing,
+}
+
+fn sighting(ev: &CentralEvent) -> Option<(&PeripheralId, Sighting)> {
+    match ev {
+        CentralEvent::ManufacturerDataAdvertisement { id, .. }
+        | CentralEvent::RssiUpdate { id, .. }
+        | CentralEvent::DeviceUpdated(id) => Some((id, Sighting::Advertisement)),
+        CentralEvent::DeviceDiscovered(id) | CentralEvent::ServicesAdvertisement { id, .. } => {
+            Some((id, Sighting::Listing))
+        }
+        _ => None,
+    }
+}
+
+/// Which peripherals a scan actually heard from, as opposed to the ones the
+/// OS only remembers from earlier scans.
+///
+/// The difference matters because the receiver changes its address: the OS
+/// keeps the entry for the old one, with manufacturer data that still
+/// matches the key, long after nothing answers there.
+struct Heard<I> {
+    /// Known to the OS before the scan started.
+    remembered: HashSet<I>,
+    live: HashSet<I>,
+}
+
+impl<I: Clone + Eq + Hash> Heard<I> {
+    fn new(remembered: HashSet<I>) -> Self {
+        Self { remembered, live: HashSet::new() }
+    }
+
+    fn note(&mut self, id: &I, s: Sighting) {
+        // A listing proves something only for a peripheral the OS didn't
+        // know: that one was created by an advertisement of this scan.
+        if s == Sighting::Advertisement || !self.remembered.contains(id) {
+            self.live.insert(id.clone());
+        }
+    }
+
+    fn is_live(&self, id: &I) -> bool {
+        self.live.contains(id)
+    }
+}
+
 /// Like [`scan`] on a given adapter; with `stop_on`, returns shortly
-/// ([`STOP_SETTLE`]) after that receiver is first seen.
+/// ([`STOP_SETTLE`]) after an advertisement of that receiver is first heard.
+/// An entry the OS merely remembers doesn't end the scan early: it may be
+/// the receiver's previous address, and stopping there would leave the
+/// current one unheard.
 ///
 /// Sorted best first: peripherals heard during this scan before ones only
 /// known from the OS cache, then by RSSI (strongest first).
@@ -96,41 +156,35 @@ pub async fn scan_with(
     stop_on: Option<u64>,
 ) -> Result<Vec<Found>> {
     let mut events = adapter.events().await?;
-    adapter.start_scan(ScanFilter { services: vec![SERVICE] }).await?;
-    let deadline = Instant::now() + timeout;
     let mut found: HashMap<PeripheralId, Found> = HashMap::new();
-    // Heard from during this scan (not just remembered by the OS).
-    let mut live: HashSet<PeripheralId> = HashSet::new();
-
-    // Peripherals the OS already knows about from earlier scans.
+    // Peripherals the OS already knows about from earlier scans, taken
+    // before this one starts so that none of them is here because of it.
+    let mut remembered = HashSet::new();
     if let Ok(ps) = adapter.peripherals().await {
         for p in ps {
+            remembered.insert(p.id());
             consider(&p, known, &mut found).await;
         }
     }
-    let seen_target = |found: &HashMap<PeripheralId, Found>| {
-        stop_on.is_some_and(|want| found.values().any(|f| f.kind == FoundKind::Known { dev_id: want }))
+    let mut heard = Heard::new(remembered);
+
+    adapter.start_scan(ScanFilter { services: vec![SERVICE] }).await?;
+    let deadline = Instant::now() + timeout;
+    let seen_target = |found: &HashMap<PeripheralId, Found>, heard: &Heard<PeripheralId>| {
+        stop_on.is_some_and(|want| {
+            found.values().any(|f| f.kind == FoundKind::Known { dev_id: want } && heard.is_live(&f.id))
+        })
     };
     let mut stop_at = deadline;
-    if seen_target(&found) {
-        stop_at = stop_at.min(Instant::now() + STOP_SETTLE);
-    }
     loop {
         tokio::select! {
             ev = events.next() => {
                 let Some(ev) = ev else { break };
-                let id = match ev {
-                    CentralEvent::DeviceDiscovered(id)
-                    | CentralEvent::DeviceUpdated(id)
-                    | CentralEvent::ManufacturerDataAdvertisement { id, .. }
-                    | CentralEvent::ServicesAdvertisement { id, .. }
-                    | CentralEvent::RssiUpdate { id, .. } => id,
-                    _ => continue,
-                };
-                if let Ok(p) = adapter.peripheral(&id).await {
-                    live.insert(id);
+                let Some((id, s)) = sighting(&ev) else { continue };
+                if let Ok(p) = adapter.peripheral(id).await {
+                    heard.note(id, s);
                     consider(&p, known, &mut found).await;
-                    if stop_at == deadline && seen_target(&found) {
+                    if stop_at == deadline && seen_target(&found, &heard) {
                         stop_at = deadline.min(Instant::now() + STOP_SETTLE);
                     }
                 }
@@ -142,7 +196,7 @@ pub async fn scan_with(
         log::debug!("stop_scan: {e}");
     }
     let mut v: Vec<Found> = found.into_values().collect();
-    v.sort_by_key(|f| std::cmp::Reverse((live.contains(&f.id), f.rssi.unwrap_or(i16::MIN))));
+    v.sort_by_key(|f| std::cmp::Reverse((heard.is_live(&f.id), f.rssi.unwrap_or(i16::MIN))));
     Ok(v)
 }
 
@@ -213,64 +267,52 @@ async fn consider(p: &Peripheral, known: &[(u64, Psk)], found: &mut HashMap<Peri
 
 // --------------------------------------------------------------- connector ---
 
-/// Connects to one known receiver, rescanning for it whenever needed.
-///
-/// Anyone can replay a receiver's advertisement (the tag proves nothing
-/// until the handshake), so the cached peripheral is dropped after any
-/// connection that didn't reach an active session
-/// ([`Connector::session_failed`]), and the next scan prefers the strongest
-/// match other than the one that just failed.
-pub struct BleConnector {
-    adapter: Adapter,
-    dev_id: u64,
-    psk: Psk,
-    peripheral: Option<PeripheralId>,
-    /// The peripheral handed out by the last `connect`.
-    last: Option<PeripheralId>,
-    /// The last peripheral whose session failed: tried last.
-    avoid: Option<PeripheralId>,
-    /// How long each connect attempt scans for the receiver (default 10 s).
-    pub scan_timeout: Duration,
-}
+/// Connects to one known receiver over btleplug, rescanning for it whenever
+/// needed. [`CachingConnector`] describes when that is.
+pub type BleConnector = CachingConnector<BleCentral>;
 
-impl BleConnector {
+impl CachingConnector<BleCentral> {
     pub async fn new(dev_id: u64, psk: Psk) -> Result<Self> {
         Ok(Self::with_adapter(adapter().await?, dev_id, psk))
     }
 
     pub fn with_adapter(adapter: Adapter, dev_id: u64, psk: Psk) -> Self {
-        Self { adapter, dev_id, psk, peripheral: None, last: None, avoid: None, scan_timeout: Duration::from_secs(10) }
+        Self::over(BleCentral { adapter, dev_id, psk, scan_timeout: Duration::from_secs(10) })
     }
+}
 
-    /// Skip the first scan: use a peripheral already found by [`scan`].
-    pub fn with_peripheral(mut self, id: PeripheralId) -> Self {
-        self.peripheral = Some(id);
-        self
-    }
+/// How long [`BleCentral`] waits for the stack to confirm that an attempt
+/// was taken back. A disconnect of a peripheral that was neither connected
+/// nor connecting is not answered everywhere.
+const ABANDON_TIMEOUT: Duration = Duration::from_secs(2);
 
-    async fn find(&mut self) -> Result<Peripheral> {
-        if let Some(id) = &self.peripheral
-            && let Ok(p) = self.adapter.peripheral(id).await
-        {
-            return Ok(p);
-        }
+/// The btleplug side of [`BleConnector`]: scans for one receiver's
+/// advertisement tag and opens the GATT link to a peripheral.
+pub struct BleCentral {
+    adapter: Adapter,
+    dev_id: u64,
+    psk: Psk,
+    /// How long a scan for the receiver lasts at most (default 10 s). It
+    /// ends sooner once the receiver is heard.
+    pub scan_timeout: Duration,
+}
+
+#[async_trait]
+impl Peripherals for BleCentral {
+    type Id = PeripheralId;
+
+    async fn scan(&mut self) -> Result<Vec<PeripheralId>> {
         let found = scan_with(&self.adapter, &[(self.dev_id, self.psk)], self.scan_timeout, Some(self.dev_id)).await?;
-        let mut matches: Vec<Found> =
-            found.into_iter().filter(|f| f.kind == FoundKind::Known { dev_id: self.dev_id }).collect();
-        if matches.len() > 1 {
-            log::warn!(
-                "{} peripherals advertise this receiver's tag (one may be replaying it); trying the strongest",
-                matches.len()
-            );
-        }
-        // Already sorted best first; the one that just failed goes last.
-        matches.sort_by_key(|f| Some(&f.id) == self.avoid.as_ref());
-        let f = matches.into_iter().next().ok_or(LinkError::NotFound)?;
-        self.peripheral = Some(f.id.clone());
-        Ok(self.adapter.peripheral(&f.id).await?)
+        let want = FoundKind::Known { dev_id: self.dev_id };
+        Ok(found.into_iter().filter(|f| f.kind == want).map(|f| f.id).collect())
     }
 
-    async fn open(&self, p: &Peripheral) -> Result<Connection> {
+    async fn knows(&mut self, id: &PeripheralId) -> bool {
+        self.adapter.peripheral(id).await.is_ok()
+    }
+
+    async fn open(&mut self, id: &PeripheralId) -> Result<Connection> {
+        let p = self.adapter.peripheral(id).await?;
         if !p.is_connected().await.unwrap_or(false) {
             p.connect().await?;
         }
@@ -323,29 +365,23 @@ impl BleConnector {
             }
         });
         let notifications = Box::pin(futures::stream::poll_fn(move |cx| nrx.poll_recv(cx)));
-        Ok(Connection { transport: Arc::new(BleTransport { p: p.clone(), tx, rx, closed }), notifications })
+        Ok(Connection { transport: Arc::new(BleTransport { p, tx, rx, closed }), notifications })
     }
-}
 
-#[async_trait]
-impl Connector for BleConnector {
-    async fn connect(&mut self) -> Result<Connection> {
-        let p = self.find().await?;
-        self.last = Some(p.id());
-        match self.open(&p).await {
-            Ok(c) => Ok(c),
-            Err(e) => {
-                let _ = p.disconnect().await;
-                // The handle may be stale; rescan next time.
-                self.peripheral = None;
-                Err(e)
+    fn abandon(&mut self, id: &PeripheralId) -> BoxFuture<'static, ()> {
+        let (adapter, id) = (self.adapter.clone(), id.clone());
+        Box::pin(async move {
+            // Dropping btleplug's connect future cancels nothing in the OS:
+            // CoreBluetooth keeps a connect pending without limit, BlueZ
+            // for as long as its own timeout. Disconnecting is what cancels
+            // it, and what closes a connection that got further.
+            let Ok(p) = adapter.peripheral(&id).await else { return };
+            match tokio::time::timeout(ABANDON_TIMEOUT, p.disconnect()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => log::debug!("giving up a connect attempt: {e}"),
+                Err(_) => log::debug!("giving up a connect attempt: the disconnect was not confirmed"),
             }
-        }
-    }
-
-    fn session_failed(&mut self) {
-        self.peripheral = None;
-        self.avoid = self.last.take();
+        })
     }
 }
 
@@ -387,6 +423,24 @@ mod tests {
         assert_eq!(classify(Some(&d), &[(9, [1; 32])]), FoundKind::Unknown { proto: Some(1) });
         assert_eq!(classify(Some(&adv::encode_unprovisioned_mfg_data()), &[(5, psk)]), FoundKind::Unprovisioned);
         assert_eq!(classify(None, &[]), FoundKind::Unknown { proto: None });
+    }
+
+    /// A receiver that restarted advertises under a new address; the OS
+    /// still lists the old one. Only what this scan heard may end it early.
+    #[test]
+    fn remembered_peripherals_are_not_live_until_heard() {
+        const OLD: u32 = 1;
+        const NEW: u32 = 2;
+        let mut h = Heard::new(HashSet::from([OLD]));
+        // BlueZ replays what it remembers when the event stream opens.
+        h.note(&OLD, Sighting::Listing);
+        assert!(!h.is_live(&OLD));
+        // A peripheral the OS didn't know was created by this scan.
+        h.note(&NEW, Sighting::Listing);
+        assert!(h.is_live(&NEW));
+        // The old address is heard after all (the receiver didn't restart).
+        h.note(&OLD, Sighting::Advertisement);
+        assert!(h.is_live(&OLD));
     }
 
     #[test]

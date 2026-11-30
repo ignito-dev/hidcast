@@ -242,6 +242,56 @@ async fn waiting_motion_is_not_queued_ahead_of_keys() {
     assert_eq!(got.last(), Some(&mouse(0, 30)), "one report for all the motion, after the keys");
 }
 
+/// The same with the source the app uses, the capture router's mouse handle:
+/// it tells the link whether a button changed or the pointer only moved.
+#[tokio::test(start_paused = true)]
+async fn motion_from_the_capture_router_is_not_queued_ahead_of_keys() {
+    use hidcast_capture::{HotkeyConfig, OsKey, RawEvent, Router, RouterConfig};
+
+    let (router, _out) = Router::new(RouterConfig {
+        defer_grab_until_idle: false,
+        hotkey: HotkeyConfig::parse("Ctrl+Shift+F12").unwrap(),
+        ..Default::default()
+    });
+    // The router passes the mouse on only while it has the grab.
+    let now = std::time::Instant::now();
+    for down in [true, false] {
+        for u in [usage::LEFT_CTRL, usage::LEFT_SHIFT, usage::F12] {
+            router.handle_at(RawEvent::Key { code: OsKey::Hid(HidKey::Keyboard(u)), down, repeat: false }, now);
+        }
+    }
+    assert!(router.is_grabbed());
+
+    let rx = MockReceiver::new(ID, PSK);
+    let (link, mut ev) = start(&rx, cfg(), Some(Arc::new(router.mouse()) as Arc<dyn MouseSource>));
+    active(&mut ev).await;
+    rx.set_write_latency(Duration::from_millis(50));
+    link.identify();
+    link.set_system(0x82);
+    sleep(Duration::from_millis(1)).await;
+    assert_eq!(link.stats().max_in_flight, 2, "both write slots are taken");
+    rx.clear_log();
+
+    for i in 0..10u8 {
+        router.handle_at(RawEvent::MouseMove { dx: 3, dy: 0 }, now);
+        link.mouse_dirty();
+        link.set_keyboard(kb(0, &[4 + i]));
+    }
+    // The link has seen the keys, with only motion in the source; none of
+    // this could be sent yet.
+    sleep(Duration::from_millis(1)).await;
+    // A click is different: it goes ahead of the key pressed after it, and
+    // takes the motion made so far along.
+    router.handle_at(RawEvent::MouseButton { button: button::LEFT, down: true }, now);
+    link.mouse_dirty();
+    link.set_keyboard(KeyboardReport::EMPTY);
+
+    sleep(Duration::from_secs(1)).await;
+    let got = keys_and_mouse(&rx.received());
+    assert_eq!(got.len(), 12, "{got:?}");
+    assert_eq!(got[10..], [mouse(button::LEFT, 30), HostMsg::Keyboard(KeyboardReport::EMPTY)], "{got:?}");
+}
+
 /// Keys typed while there is no session are not typed later: only what is
 /// held when the session starts is asserted.
 #[tokio::test(start_paused = true)]
@@ -487,6 +537,101 @@ async fn chord_press_hold_release() {
     link.send_chord(&[HidKey::Consumer(0xE9)]).await.unwrap();
     let c: Vec<_> = rx.received().into_iter().filter(|m| matches!(m, HostMsg::Consumer(_))).collect();
     assert_eq!(c, vec![HostMsg::Consumer(0xE9), HostMsg::Consumer(0)]);
+}
+
+/// Keyboard, consumer and system reports and `ReleaseAll`, in order.
+fn key_reports(msgs: &[HostMsg]) -> Vec<HostMsg> {
+    let keep = |m: &&HostMsg| {
+        matches!(m, HostMsg::Keyboard(_) | HostMsg::Consumer(_) | HostMsg::System(_) | HostMsg::ReleaseAll)
+    };
+    msgs.iter().filter(keep).cloned().collect()
+}
+
+/// A job of several steps ([`LinkHandle::begin_job`], what a macro runs as):
+/// between its steps, too, the reports are the job's. Live input is not
+/// sent, other jobs wait, and a finished job hands over to what the user
+/// holds at that moment.
+#[tokio::test(start_paused = true)]
+async fn job_owns_the_reports_from_begin_to_finish() {
+    let rx = MockReceiver::new(ID, PSK);
+    let (link, mut ev) = start(&rx, cfg(), None);
+    active(&mut ev).await;
+    let (shift, ctrl) = (kb(modifier::LEFT_SHIFT, &[]), kb(modifier::LEFT_CTRL, &[]));
+    link.set_keyboard(shift);
+    sleep(Duration::from_millis(20)).await;
+    rx.clear_log();
+
+    let job = link.begin_job().await.unwrap();
+    job.set_keyboard(ctrl);
+    job.sync().await.unwrap();
+    // The user taps X with Shift still down, and holds a media key.
+    link.set_keyboard(kb(modifier::LEFT_SHIFT, &[0x1B]));
+    link.set_keyboard(shift);
+    link.set_consumer(0x00CD);
+    sleep(Duration::from_millis(50)).await;
+    job.type_text("a", Layout::EnUs).await.unwrap();
+    job.set_system(0x82);
+    job.sync().await.unwrap();
+
+    let chord = tokio::spawn({
+        let link = link.clone();
+        async move { link.send_chord(&[HidKey::Keyboard(0x2B)]).await }
+    });
+    sleep(Duration::from_millis(200)).await;
+    assert!(!chord.is_finished(), "one job at a time");
+    job.finish();
+    chord.await.unwrap().unwrap();
+    sleep(Duration::from_millis(20)).await;
+
+    assert_eq!(
+        key_reports(&rx.received()),
+        vec![
+            HostMsg::Keyboard(ctrl),
+            HostMsg::Keyboard(kb(0, &[0x04])),
+            HostMsg::Keyboard(KeyboardReport::EMPTY),
+            HostMsg::System(0x82),
+            // Finished: the live state replaces what the job left.
+            HostMsg::Keyboard(shift),
+            HostMsg::Consumer(0x00CD),
+            HostMsg::System(0),
+            // The chord that waited, and the live keyboard after it.
+            HostMsg::Keyboard(kb(0, &[0x2B])),
+            HostMsg::Keyboard(KeyboardReport::EMPTY),
+            HostMsg::Keyboard(shift),
+        ]
+    );
+}
+
+/// A job that is dropped without `finish` may have keys down: the target
+/// releases everything, then gets what the user holds.
+#[tokio::test(start_paused = true)]
+async fn unfinished_job_releases_everything_then_restores_live_state() {
+    let rx = MockReceiver::new(ID, PSK);
+    let (link, mut ev) = start(&rx, cfg(), None);
+    active(&mut ev).await;
+    let (shift, ctrl) = (kb(modifier::LEFT_SHIFT, &[]), kb(modifier::LEFT_CTRL, &[]));
+    link.set_keyboard(shift);
+    sleep(Duration::from_millis(20)).await;
+    rx.clear_log();
+
+    let job = link.begin_job().await.unwrap();
+    job.set_keyboard(ctrl);
+    job.set_consumer(0x00E9);
+    job.sync().await.unwrap();
+    drop(job);
+    link.sync().await.unwrap();
+    assert_eq!(
+        key_reports(&rx.received()),
+        vec![HostMsg::Keyboard(ctrl), HostMsg::Consumer(0x00E9), HostMsg::ReleaseAll, HostMsg::Keyboard(shift)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn job_needs_an_active_link() {
+    let rx = MockReceiver::new(ID, PSK);
+    rx.fail_next_connects(1000);
+    let (link, _ev) = start(&rx, cfg(), None);
+    assert!(matches!(link.begin_job().await, Err(LinkError::NotActive)));
 }
 
 #[tokio::test(start_paused = true)]
