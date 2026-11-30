@@ -1,8 +1,13 @@
 name: CI
 
+# Every change reaches main through a pull request (CLAUDE.md, "Git
+# workflow"), so CI runs there and once more on main after the merge. Running
+# on every push as well built each pull request twice.
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
