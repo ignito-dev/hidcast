@@ -44,7 +44,7 @@ Plug a new dongle into your laptop and HIDCast offers to set it up.
 
 | Board | Result |
 |---|---|
-| [Annadue nRF52840 Development Board](https://www.amazon.co.uk/dp/B0DGWWZGPD) (nice!nano v2 pinout, UF2 bootloader) | Works when connecting from macOS and iOS. **Windows refused to connect to it.** Suspected cause: Bluetooth timing. The board has a 32.768 kHz crystal, but older firmware ran Bluetooth from the less accurate internal RC oscillator instead. Firmware now uses the crystal whenever a board has one; retesting with Windows is pending. |
+| [Annadue nRF52840 Development Board](https://www.amazon.co.uk/dp/B0DGWWZGPD) (nice!nano v2 pinout, UF2 bootloader) | Works when controlling from macOS and from the iPhone app. **A Windows laptop (Intel Bluetooth) can't find it at all.** `hidcast clock-check` shows why: the board's 32 MHz crystal runs about 100 ppm fast, which puts its radio about 250 kHz off frequency, outside Bluetooth's ±150 kHz limit. Apple's radios tolerate that; Intel's doesn't. No firmware can correct it on this chip, and the RC oscillator and 32.768 kHz crystal options made no difference. Avoid this board if a Windows computer will be the controller. |
 | [GeeekPi nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) (makerdiary design, UF2 bootloader) | Next to test. Support is written but untested. It has the 32.768 kHz crystal fitted, and the firmware uses it. |
 
 Nordic's own nRF52840 Dongle (PCA10059) support is written but untested.
