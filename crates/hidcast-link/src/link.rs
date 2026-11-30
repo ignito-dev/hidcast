@@ -401,7 +401,8 @@ impl LinkHandle {
             }
             self.sync().await?;
         }
-        sleep(self.cfg.chord_hold).await;
+        let hold = hidcast_capture::chord_hold_ms(keys, self.cfg.chord_hold.as_millis() as u64);
+        sleep(Duration::from_millis(hold)).await;
         self.set_keyboard(KeyboardReport::EMPTY);
         if consumer {
             self.set_consumer(0);

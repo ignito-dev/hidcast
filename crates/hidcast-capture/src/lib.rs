@@ -36,7 +36,7 @@ pub mod router;
 mod backend;
 
 pub use hotkey::{Chord, FinalKey, HotkeyConfig, HotkeyParseError};
-pub use keymap::{parse_chord, parse_key_name, HidKey, OsKey};
+pub use keymap::{chord_hold_ms, parse_chord, parse_key_name, HidKey, OsKey, CAPS_LOCK_MIN_HOLD_MS};
 pub use router::{Command, Mode, MouseHandle, Output, ReleaseReason, Router, RouterConfig};
 
 #[cfg(target_os = "macos")]

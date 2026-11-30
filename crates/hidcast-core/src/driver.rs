@@ -899,7 +899,7 @@ impl Job {
                     system |= matches!(k, HidKey::System(_));
                     ops.extend([self.held.set(k, true), Op::Sync]);
                 }
-                ops.push_back(Op::Sleep(chord_hold));
+                ops.push_back(Op::Sleep(hidcast_capture::chord_hold_ms(keys, chord_hold)));
                 self.held = before;
                 ops.push_back(Op::Kb(self.held.kb.report()));
                 if consumer {
