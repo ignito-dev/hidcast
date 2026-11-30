@@ -7,13 +7,13 @@ use std::{env, fs, path::PathBuf};
 use hidcast_proto::board;
 
 fn main() {
-    let boards: Vec<&str> = ["nicenano", "pca10059"]
+    let boards: Vec<&str> = ["nicenano", "pca10059", "mdkdongle"]
         .into_iter()
         .filter(|b| env::var_os(format!("CARGO_FEATURE_BOARD_{}", b.to_uppercase())).is_some())
         .collect();
     let name = match boards.as_slice() {
         [one] => *one,
-        [] => panic!("enable exactly one board feature (board-nicenano or board-pca10059)"),
+        [] => panic!("enable exactly one board feature (board-nicenano, board-pca10059 or board-mdkdongle)"),
         _ => panic!(
             "more than one board feature enabled ({boards:?}); use --no-default-features --features board-<name>,..."
         ),

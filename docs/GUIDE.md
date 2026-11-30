@@ -25,7 +25,8 @@ Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC
 
 | Board | Bootloader | Status |
 |---|---|---|
-| nice!nano / "SuperMini nRF52840" clones | Adafruit UF2 (shows up as a `NICENANO` drive) | ✅ tested |
+| nice!nano / "SuperMini nRF52840" clones (tested: [Annadue nRF52840 board](https://www.amazon.co.uk/dp/B0DGWWZGPD)) | Adafruit UF2 (shows up as a `NICENANO` drive) | ✅ macOS and iOS; ❌ Windows wouldn't connect with the old RC-clock firmware (retest with the crystal pending) |
+| [GeeekPi / makerdiary nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) | makerdiary UF2 0.7.1 (shows up as a `UF2BOOT` drive; hold the button while plugging in, or double-tap it) | written, untested (`mdkdongle`) |
 | Nordic nRF52840 Dongle (PCA10059) | Nordic Open USB bootloader | written, untested |
 
 ## Quick start (from source)

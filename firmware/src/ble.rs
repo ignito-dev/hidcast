@@ -143,30 +143,26 @@ struct LinkService {
 
 // --------------------------------------------------------------- bring-up
 
-/// MPSL low-frequency clock: the calibrated internal RC by default (not
-/// every nice!nano clone fits the 32.768 kHz crystal); feature `lfxo`
-/// switches to the crystal. Must match `embassy_nrf::config::lfclk_source`.
-pub fn lfclk_cfg() -> mpsl::raw::mpsl_clock_lfclk_cfg_t {
-    #[cfg(not(feature = "lfxo"))]
-    {
-        mpsl::raw::mpsl_clock_lfclk_cfg_t {
+/// MPSL low-frequency clock, as chosen by [`crate::clock::choose`]: the
+/// 32.768 kHz crystal when the board has one, else the calibrated internal
+/// RC. Must match `embassy_nrf::config::lfclk_source`.
+pub fn lfclk_cfg(lf: hidcast_proto::usb::LfClock) -> mpsl::raw::mpsl_clock_lfclk_cfg_t {
+    match lf {
+        hidcast_proto::usb::LfClock::Rc => mpsl::raw::mpsl_clock_lfclk_cfg_t {
             source: mpsl::raw::MPSL_CLOCK_LF_SRC_RC as u8,
             rc_ctiv: mpsl::raw::MPSL_RECOMMENDED_RC_CTIV as u8,
             rc_temp_ctiv: mpsl::raw::MPSL_RECOMMENDED_RC_TEMP_CTIV as u8,
             // nRF52 LFRC is ±500 ppm after calibration (PS 5.4.4.4).
             accuracy_ppm: 500,
             skip_wait_lfclk_started: mpsl::raw::MPSL_DEFAULT_SKIP_WAIT_LFCLK_STARTED != 0,
-        }
-    }
-    #[cfg(feature = "lfxo")]
-    {
-        mpsl::raw::mpsl_clock_lfclk_cfg_t {
+        },
+        hidcast_proto::usb::LfClock::Crystal => mpsl::raw::mpsl_clock_lfclk_cfg_t {
             source: mpsl::raw::MPSL_CLOCK_LF_SRC_XTAL as u8,
             rc_ctiv: 0,
             rc_temp_ctiv: 0,
             accuracy_ppm: 50,
             skip_wait_lfclk_started: false,
-        }
+        },
     }
 }
 

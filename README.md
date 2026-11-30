@@ -36,10 +36,18 @@ rather not dig out another keyboard.
 ## What you need
 
 - A Mac, Windows or Linux computer with Bluetooth
-- An nRF52840 USB dongle. Tested with the nice!nano and "SuperMini nRF52840" boards, about £5.
-  Nordic's own nRF52840 Dongle support is in progress.
+- An nRF52840 USB dongle (see below), about £5–£20.
 
 Plug a new dongle into your laptop and HIDCast offers to set it up.
+
+### Tested hardware
+
+| Board | Result |
+|---|---|
+| [Annadue nRF52840 Development Board](https://www.amazon.co.uk/dp/B0DGWWZGPD) (nice!nano v2 pinout, UF2 bootloader) | Works when connecting from macOS and iOS. **Windows refused to connect to it.** Suspected cause: Bluetooth timing. The board has a 32.768 kHz crystal, but older firmware ran Bluetooth from the less accurate internal RC oscillator instead. Firmware now uses the crystal whenever a board has one; retesting with Windows is pending. |
+| [GeeekPi nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) (makerdiary design, UF2 bootloader) | Next to test. Support is written but untested. It has the 32.768 kHz crystal fitted, and the firmware uses it. |
+
+Nordic's own nRF52840 Dongle (PCA10059) support is written but untested.
 
 ## Install
 

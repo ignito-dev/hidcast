@@ -21,6 +21,7 @@ macro_rules! dlog {
 
 mod ble;
 mod board;
+mod clock;
 mod cmd;
 mod keypage;
 mod led;
@@ -65,16 +66,14 @@ async fn main(spawner: Spawner) {
     // events. USB's HFXO is requested from the MPSL below instead of here
     // (same as RMK / the nrf-sdc examples, which leave this at Internal).
     config.hfclk_source = HfclkSource::Internal;
-    // Not every clone fits the 32.768 kHz crystal: calibrated RC by default.
-    // Must match `ble::lfclk_cfg()` (MPSL restarts LFCLK with that source).
-    #[cfg(not(feature = "lfxo"))]
-    {
-        config.lfclk_source = LfclkSource::InternalRC;
-    }
-    #[cfg(feature = "lfxo")]
-    {
-        config.lfclk_source = LfclkSource::ExternalXtal;
-    }
+    // The 32.768 kHz crystal if this board has one (probed at boot), else
+    // the calibrated RC. Must match `ble::lfclk_cfg` (the MPSL restarts the
+    // LFCLK with that source).
+    let lf = clock::choose();
+    config.lfclk_source = match lf {
+        hidcast_proto::usb::LfClock::Crystal => LfclkSource::ExternalXtal,
+        hidcast_proto::usb::LfClock::Rc => LfclkSource::InternalRC,
+    };
     config.gpiote_interrupt_priority = APP_IRQ_PRIORITY;
     config.time_interrupt_priority = APP_IRQ_PRIORITY;
     // Don't touch UICR APPROTECT (embassy's default `Allowed` writes UICR and
@@ -88,7 +87,7 @@ async fn main(spawner: Spawner) {
     static MPSL: StaticCell<MultiprotocolServiceLayer<'static>> = StaticCell::new();
     let mpsl_p = mpsl::Peripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
     let mpsl: Option<&'static MultiprotocolServiceLayer<'static>> =
-        MultiprotocolServiceLayer::new(mpsl_p, Irqs, ble::lfclk_cfg()).ok().map(|m| &*MPSL.init(m));
+        MultiprotocolServiceLayer::new(mpsl_p, Irqs, ble::lfclk_cfg(lf)).ok().map(|m| &*MPSL.init(m));
     if let Some(m) = mpsl {
         ble::stage(1);
         spawner.spawn(ble::mpsl_task(m).unwrap());
@@ -122,6 +121,7 @@ async fn main(spawner: Spawner) {
 
     let provisioned = keypage::is_provisioned();
     dlog!("hidcast-fw {} board={} key page: {:?}", env!("CARGO_PKG_VERSION"), board::PROFILE.name, keypage::get().as_ref().map(|k| k.dev_id));
+    dlog!("low-frequency clock: {}", lf.name());
     let led = led::Led::new();
 
     spawner.spawn(cmd::dispatcher().unwrap());
