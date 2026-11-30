@@ -6,7 +6,8 @@
 //!   [`mock`] receiver used in tests.
 //! - [`ble`]: btleplug implementation and [`ble::scan`].
 //! - [`link`]: the [`Link`] actor and its [`LinkHandle`].
-//! - [`layout`]: character → key tables for `type_text`.
+//! - [`layout`]: character → key tables for `type_text` (re-exported from
+//!   `hidcast-capture`, where mobile builds can reach them without BLE).
 //!
 //! ```no_run
 //! # async fn demo(dev_id: u64, psk: [u8; 32]) -> Result<(), hidcast_link::LinkError> {
@@ -20,12 +21,11 @@
 //! ```
 
 pub mod ble;
-pub mod layout;
 pub mod link;
 pub mod mock;
 pub mod transport;
 
-pub use layout::{Layout, LayoutError};
+pub use hidcast_capture::layout::{self, Layout, LayoutError};
 pub use link::{DisconnectReason, Link, LinkConfig, LinkEvent, LinkHandle, MouseSource};
 pub use transport::{Connection, Connector, Transport};
 /// Re-exported: carried by [`LinkEvent::TargetOs`].

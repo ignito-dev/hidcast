@@ -5,17 +5,28 @@ edition.workspace = true
 license.workspace = true
 description = "HIDCast macros (TOML), soft keys and the macro runner"
 
+[features]
+default = ["desktop"]
+# The macro runner over a `hidcast_link::LinkHandle` (tokio, btleplug) and the
+# config-dir paths. Mobile builds (hidcast-core) turn it off and keep the
+# model, parser, validation and soft keys.
+desktop = ["dep:hidcast-link", "dep:tokio", "dep:tokio-util", "dep:directories"]
+
 [dependencies]
 hidcast-proto = { path = "../hidcast-proto" }
 hidcast-capture = { path = "../hidcast-capture" }
-hidcast-link = { path = "../hidcast-link" }
-tokio = { version = "1.54.1", features = ["sync", "time", "macros"] }
-tokio-util = "0.7.20"
+hidcast-link = { path = "../hidcast-link", optional = true }
+tokio = { version = "1.54.1", features = ["sync", "time", "macros"], optional = true }
+tokio-util = { version = "0.7.20", optional = true }
 serde = { version = "1", features = ["derive"] }
 toml = "1.2.3"
 thiserror = "2.0.12"
-directories = "6.0.0"
+directories = { version = "6.0.0", optional = true }
 log = "0.4.27"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["sync", "time", "rt", "rt-multi-thread", "macros", "test-util"] }
+
+[[test]]
+name = "run_mock"
+required-features = ["desktop"]

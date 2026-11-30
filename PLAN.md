@@ -358,6 +358,10 @@ It reports the result over the sealed session.
 
 ## 6b. Future: iOS and Android apps
 
+**The iOS app now has its own detailed plan: [IOS_PLAN.md](IOS_PLAN.md).** The notes below are
+the original sketch; where they differ, IOS_PLAN.md wins (e.g. BLE goes through CoreBluetooth in
+Swift, not btleplug).
+
 The dongle and protocol don't change. The phone or tablet is just another BLE central holding a
 receiver's key.
 

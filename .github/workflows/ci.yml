@@ -32,6 +32,21 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  # The mobile core: iOS type-check on Linux is cheap; the macOS job builds
+  # the real XCFramework and compiles the generated Swift against it.
+  ios-core:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+      - run: PROFILE=dev scripts/build-ios-core.sh
+      - name: Compile the Swift package for the iOS simulator
+        working-directory: ios/HIDCastCore
+        run: xcodebuild build -scheme HIDCastCore -destination 'generic/platform=iOS Simulator' -quiet
+
   firmware:
     runs-on: ubuntu-latest
     strategy:

@@ -1,6 +1,7 @@
 //! Host keyboard/mouse capture for HIDCast.
 //!
 //! - [`keymap`]: OS key codes → USB HID usages.
+//! - [`layout`]: character → keystroke tables for typing text on the target.
 //! - [`hotkey`]: configurable toggle chord (`"Ctrl+Shift+F12"`).
 //! - [`router`]: the OS-independent brain ([`Router`]), which implements
 //!   [`EventSink`]: decides pass/swallow per event, tracks grab state, runs
@@ -29,6 +30,7 @@ use std::sync::Arc;
 
 pub mod hotkey;
 pub mod keymap;
+pub mod layout;
 pub mod router;
 
 mod backend;

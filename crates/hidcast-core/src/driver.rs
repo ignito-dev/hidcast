@@ -1,0 +1,947 @@
+//! The sans-IO session driver: everything the desktop link actor does
+//! (`hidcast-link`), minus the I/O and the async runtime.
+//!
+//! The platform owns Bluetooth and a timer and feeds the driver:
+//!
+//! ```text
+//! platform                                driver
+//! connected to the receiver ───────────▶ on_connected(now)
+//! RX notification ─────────────────────▶ on_notify(frame, now)
+//! every ~10 ms ────────────────────────▶ tick(now)
+//! while the stack can take a write ────▶ next_frame(now) → write it (TX, without response)
+//! after any of the above ──────────────▶ poll_event() → update the UI / act
+//!   Event::CloseConnection ───────────▶ cancel the connection
+//! disconnected (any cause) ────────────▶ on_disconnected(now)
+//!   Event::Disconnected{reconnect_in_ms} → schedule the next connect (None = stop)
+//! ```
+//!
+//! One driver per receiver, kept across reconnects: it counts consecutive
+//! rejections and owns the reconnect backoff, so every platform behaves the
+//! same. Time is a monotonic millisecond clock chosen by the platform.
+//!
+//! **Pacing.** Desired state (keyboard snapshot, consumer and system usages,
+//! mouse accumulator) is turned into frames only when [`Driver::next_frame`]
+//! is called and the frame budget allows: a token bucket of
+//! [`DriverConfig::frame_burst`] frames refilled every
+//! [`DriverConfig::frame_interval_ms`]. iOS reports no completion for
+//! writes without response, so this budget (plus the platform's
+//! "can send" flag) is what keeps a backlog from building: bursts of key
+//! changes collapse into the newest snapshot and mouse motion stays in its
+//! accumulator until there's room, exactly like the desktop link.
+
+use std::collections::VecDeque;
+use std::fmt;
+
+use hidcast_capture::HidKey;
+use hidcast_capture::layout::{Layout, LayoutError, Stroke};
+use hidcast_macros::{Macro, MacroError, Step};
+use hidcast_proto::crypto::Psk;
+use hidcast_proto::frame::{KIND_HANDSHAKE, MAX_FRAME_LEN};
+use hidcast_proto::hid::{KeyboardReport, KeyboardState, MouseAccumulator};
+use hidcast_proto::msg::{DeviceMsg, DeviceStatus, HEARTBEAT_INTERVAL_MS, HostMsg, NONCE_LEN, RejectReason, TargetOs};
+use hidcast_proto::session::{HostEndpoint, SessionError};
+
+// ------------------------------------------------------------ public types ---
+
+#[derive(Clone)]
+pub struct DriverConfig {
+    pub dev_id: u64,
+    pub psk: Psk,
+    /// Idle keep-alive interval (default [`HEARTBEAT_INTERVAL_MS`]).
+    pub heartbeat_ms: u64,
+    /// One frame of budget is added this often (default 8 ms, about two
+    /// frames per iOS connection interval).
+    pub frame_interval_ms: u64,
+    /// Most frames sent back to back after an idle spell (default 2, like the
+    /// desktop link's `max_in_flight`).
+    pub frame_burst: u64,
+    /// Hello → active (default 3 s).
+    pub handshake_timeout_ms: u64,
+    /// How long a job waits for the receiver's `SyncAck` (default 1 s).
+    pub sync_timeout_ms: u64,
+    /// Typing: pause after each key press and each release (default 10 ms).
+    pub key_delay_ms: u64,
+    /// Chords: how long the full chord is held (default 30 ms).
+    pub chord_hold_ms: u64,
+    /// Reconnect backoff: starts here and doubles up to `backoff_max_ms`.
+    pub backoff_min_ms: u64,
+    pub backoff_max_ms: u64,
+    /// Wait at least this long after `RateLimited` or a fatal-looking reject.
+    pub rate_limited_backoff_ms: u64,
+    /// Give up after this many consecutive `Reject(UnknownDevice |
+    /// NotProvisioned | Version)` (default 3). Rejects are plaintext, so a
+    /// single one may be forged.
+    pub fatal_rejects: u32,
+}
+
+impl DriverConfig {
+    pub fn new(dev_id: u64, psk: Psk) -> Self {
+        Self {
+            dev_id,
+            psk,
+            heartbeat_ms: HEARTBEAT_INTERVAL_MS as u64,
+            frame_interval_ms: 8,
+            frame_burst: 2,
+            handshake_timeout_ms: 3_000,
+            sync_timeout_ms: 1_000,
+            key_delay_ms: 10,
+            chord_hold_ms: 30,
+            backoff_min_ms: 250,
+            backoff_max_ms: 5_000,
+            rate_limited_backoff_ms: 2_000,
+            fatal_rejects: 3,
+        }
+    }
+}
+
+impl fmt::Debug for DriverConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DriverConfig")
+            .field("dev_id", &format_args!("{:016x}", self.dev_id))
+            .field("frame_interval_ms", &self.frame_interval_ms)
+            .field("frame_burst", &self.frame_burst)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a connection ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndReason {
+    /// The platform couldn't find or connect to the receiver.
+    ConnectFailed(String),
+    HandshakeTimeout,
+    HandshakeFailed(String),
+    Rejected(RejectReason),
+    /// The receiver started a new handshake mid-session (it restarted).
+    ReceiverRestarted,
+    /// The connection dropped.
+    LinkLost,
+    /// [`Driver::shutdown`].
+    Closed,
+}
+
+impl EndReason {
+    /// Retrying is unlikely to help (wrong receiver, unprovisioned, version).
+    pub fn is_fatal(&self) -> bool {
+        matches!(
+            self,
+            EndReason::Rejected(RejectReason::UnknownDevice | RejectReason::NotProvisioned | RejectReason::Version(_))
+        )
+    }
+}
+
+impl fmt::Display for EndReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EndReason::ConnectFailed(e) => write!(f, "couldn't connect: {e}"),
+            EndReason::HandshakeTimeout => f.write_str("the receiver didn't answer (wrong key, or busy)"),
+            EndReason::HandshakeFailed(e) => write!(f, "handshake failed: {e}"),
+            EndReason::Rejected(RejectReason::RateLimited) => f.write_str("the receiver is rate-limiting handshakes"),
+            EndReason::Rejected(RejectReason::UnknownDevice) => {
+                f.write_str("the receiver holds a different key (was it set up again?)")
+            }
+            EndReason::Rejected(RejectReason::NotProvisioned) => f.write_str("the receiver isn't set up"),
+            EndReason::Rejected(RejectReason::Version(v)) => write!(f, "the receiver speaks protocol v{v}"),
+            EndReason::ReceiverRestarted => f.write_str("the receiver restarted"),
+            EndReason::LinkLost => f.write_str("connection lost"),
+            EndReason::Closed => f.write_str("disconnected"),
+        }
+    }
+}
+
+pub type JobId = u64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobOutcome {
+    Done,
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// Handshake complete; input flows.
+    Active,
+    /// The driver wants this connection closed (handshake failed, rejected,
+    /// shutdown finished). Cancel it, then call [`Driver::on_disconnected`].
+    CloseConnection,
+    /// The connection ended. Connect again after `reconnect_in_ms`, or stop
+    /// trying when it's `None`. `rescan`: the connection never became
+    /// active, so forget a cached peripheral and scan again (the right
+    /// receiver may be a different advertiser than the one that failed).
+    Disconnected { reason: EndReason, reconnect_in_ms: Option<u64>, rescan: bool },
+    /// Keyboard LEDs set by the target ([`hidcast_proto::hid::led`] bits).
+    Leds(u8),
+    Status(DeviceStatus),
+    /// Smoothed RSSI (dBm) the receiver measures on our packets.
+    LinkQuality(i8),
+    /// The receiver's guess at the target's OS.
+    TargetOs(TargetOs),
+    /// `done` of `total` (macro steps, or characters for typing).
+    JobProgress { job: JobId, done: u32, total: u32 },
+    JobDone { job: JobId, outcome: JobOutcome },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DriverError {
+    #[error(transparent)]
+    Layout(#[from] LayoutError),
+    #[error(transparent)]
+    Macro(#[from] MacroError),
+    #[error("not connected to the receiver")]
+    NotActive,
+}
+
+// ------------------------------------------------------------------ driver ---
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Phase {
+    Disconnected,
+    Handshaking { deadline: u64 },
+    Active,
+    /// We asked the platform to close; waiting for `on_disconnected`.
+    Closing,
+}
+
+#[derive(Default)]
+struct Desired {
+    kb: KeyboardReport,
+    consumer: u16,
+    system: u8,
+    kb_dirty: bool,
+    consumer_dirty: bool,
+    system_dirty: bool,
+    release_all: bool,
+    identify: bool,
+}
+
+impl Desired {
+    fn set_kb(&mut self, r: KeyboardReport) {
+        self.kb = r;
+        self.kb_dirty = true;
+    }
+    fn set_consumer(&mut self, u: u16) {
+        self.consumer = u;
+        self.consumer_dirty = true;
+    }
+    fn set_system(&mut self, u: u8) {
+        self.system = u;
+        self.system_dirty = true;
+    }
+    fn release_all(&mut self) {
+        *self = Desired { identify: self.identify, release_all: true, ..Default::default() };
+    }
+}
+
+pub struct Driver {
+    cfg: DriverConfig,
+    host: HostEndpoint,
+    phase: Phase,
+    /// Plaintext handshake frames and replies: sent first, not paced.
+    outbox: VecDeque<Vec<u8>>,
+    events: VecDeque<Event>,
+    want: Desired,
+    /// Keys the user holds (interactive input), before the ⌘/Ctrl swap.
+    keys: KeyboardState,
+    swap_ctrl_gui: bool,
+    mouse: MouseAccumulator,
+    credit: u64,
+    last_refill: u64,
+    last_send: u64,
+    sync_next: u32,
+    /// A `Sync` the front job wants sent.
+    sync_request: Option<u32>,
+    jobs: VecDeque<Job>,
+    job_next: JobId,
+    stopping: bool,
+    end_reason: Option<EndReason>,
+    was_active: bool,
+    rejects: u32,
+    backoff: u64,
+}
+
+impl Driver {
+    pub fn new(cfg: DriverConfig) -> Self {
+        Self {
+            host: HostEndpoint::new(cfg.dev_id, cfg.psk),
+            backoff: cfg.backoff_min_ms,
+            cfg,
+            phase: Phase::Disconnected,
+            outbox: VecDeque::new(),
+            events: VecDeque::new(),
+            want: Desired::default(),
+            keys: KeyboardState::new(),
+            swap_ctrl_gui: false,
+            mouse: MouseAccumulator::new(),
+            credit: 0,
+            last_refill: 0,
+            last_send: 0,
+            sync_next: 1,
+            sync_request: None,
+            jobs: VecDeque::new(),
+            job_next: 1,
+            stopping: false,
+            end_reason: None,
+            was_active: false,
+            rejects: 0,
+        }
+    }
+
+    pub fn config(&self) -> &DriverConfig {
+        &self.cfg
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.phase == Phase::Active
+    }
+
+    /// A chord, typing or macro job is running or queued.
+    pub fn is_busy(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    // ---------------------------------------------------- platform events ---
+
+    /// The platform connected to the receiver (services and the RX
+    /// subscription are ready). Queues the `Hello`.
+    pub fn on_connected(&mut self, now: u64) {
+        self.outbox.clear();
+        self.end_reason = None;
+        self.was_active = false;
+        self.stopping = false;
+        let mut nonce = [0u8; NONCE_LEN];
+        if let Err(e) = getrandom::fill(&mut nonce) {
+            self.close(EndReason::HandshakeFailed(format!("random number generator: {e}")));
+            return;
+        }
+        let mut out = [0u8; MAX_FRAME_LEN];
+        match self.host.start(&nonce, &mut out) {
+            Ok(hello) => self.outbox.push_back(hello.to_vec()),
+            Err(e) => {
+                self.close(EndReason::HandshakeFailed(format!("{e:?}")));
+                return;
+            }
+        }
+        self.phase = Phase::Handshaking { deadline: now + self.cfg.handshake_timeout_ms };
+        self.credit = self.cfg.frame_interval_ms * self.cfg.frame_burst;
+        self.last_refill = now;
+        self.last_send = now;
+    }
+
+    /// The platform couldn't connect (receiver not found, connect failed).
+    pub fn on_connect_failed(&mut self, now: u64, message: &str) {
+        self.end_reason = Some(EndReason::ConnectFailed(message.to_string()));
+        self.was_active = false;
+        self.on_disconnected(now);
+    }
+
+    /// The connection is gone, for whatever reason. Emits
+    /// [`Event::Disconnected`] with when to try again.
+    pub fn on_disconnected(&mut self, _now: u64) {
+        let reason = self.end_reason.take().unwrap_or(if self.stopping { EndReason::Closed } else { EndReason::LinkLost });
+        let was_active = std::mem::take(&mut self.was_active);
+        self.phase = Phase::Disconnected;
+        self.outbox.clear();
+        self.mouse = MouseAccumulator::new();
+        self.fail_jobs("the connection to the receiver was lost");
+        // Re-asserted after a reconnect (the receiver released everything
+        // when this session died), as on the desktop.
+        self.want.release_all = false;
+        self.want.identify = false;
+        if was_active {
+            self.rejects = 0;
+            self.backoff = self.cfg.backoff_min_ms;
+        }
+        let rescan = !was_active && !matches!(reason, EndReason::ConnectFailed(_) | EndReason::Closed);
+        let mut retry = !self.stopping && reason != EndReason::Closed;
+        let fatal = reason.is_fatal();
+        if fatal {
+            self.rejects += 1;
+            if self.rejects >= self.cfg.fatal_rejects.max(1) {
+                retry = false;
+            }
+        }
+        let reconnect_in_ms = retry.then(|| {
+            let mut wait = self.backoff;
+            if fatal || reason == EndReason::Rejected(RejectReason::RateLimited) {
+                wait = wait.max(self.cfg.rate_limited_backoff_ms);
+            }
+            self.backoff = (self.backoff * 2).min(self.cfg.backoff_max_ms);
+            wait
+        });
+        self.events.push_back(Event::Disconnected { reason, reconnect_in_ms, rescan });
+    }
+
+    /// One RX notification from the receiver.
+    pub fn on_notify(&mut self, frame: &[u8], now: u64) {
+        let mut f = frame.to_vec();
+        let mut out = [0u8; MAX_FRAME_LEN];
+        match self.phase {
+            Phase::Handshaking { .. } => match self.host.on_frame(&mut f, &mut out) {
+                Ok(p) => {
+                    if p.reply_len > 0 {
+                        self.outbox.push_back(out[..p.reply_len].to_vec());
+                    }
+                    if p.became_active {
+                        self.became_active(now);
+                    }
+                }
+                Err(SessionError::Rejected(r)) => self.close(EndReason::Rejected(r)),
+                Err(e) => self.close(EndReason::HandshakeFailed(format!("{e:?}"))),
+            },
+            Phase::Active => {
+                // Challenge / Reject only ever answer a Hello: one arriving
+                // now is forged or stale, and would reset the endpoint.
+                if f.first() == Some(&KIND_HANDSHAKE) {
+                    log::warn!("ignoring unauthenticated handshake frame during an active session");
+                    return;
+                }
+                match self.host.on_frame(&mut f, &mut out) {
+                    Ok(_) if !self.host.is_active() => self.close(EndReason::ReceiverRestarted),
+                    Ok(p) => {
+                        if let Some(m) = p.msg {
+                            self.on_device_msg(m, now);
+                        }
+                    }
+                    Err(SessionError::Rejected(r)) => self.close(EndReason::Rejected(r)),
+                    // Corrupt, replayed or out-of-state: drop it, keep going.
+                    Err(e) => log::warn!("dropping bad frame from receiver: {e:?}"),
+                }
+            }
+            Phase::Disconnected | Phase::Closing => {}
+        }
+    }
+
+    /// Call every ~10 ms while connected: timeouts and job timing.
+    pub fn tick(&mut self, now: u64) {
+        match self.phase {
+            Phase::Handshaking { deadline } if now >= deadline => self.close(EndReason::HandshakeTimeout),
+            Phase::Active => self.advance_jobs(now),
+            _ => {}
+        }
+    }
+
+    /// The next frame to write (TX characteristic, write without response),
+    /// or `None` if nothing is due or the frame budget is spent. Call it in
+    /// a loop while the platform can take another write.
+    pub fn next_frame(&mut self, now: u64) -> Option<Vec<u8>> {
+        if let Some(f) = self.outbox.pop_front() {
+            return Some(f);
+        }
+        if self.phase != Phase::Active {
+            return None;
+        }
+        self.advance_jobs(now);
+        let cap = self.cfg.frame_interval_ms * self.cfg.frame_burst.max(1);
+        self.credit = (self.credit + now.saturating_sub(self.last_refill)).min(cap);
+        self.last_refill = now;
+        if self.credit < self.cfg.frame_interval_ms {
+            return None;
+        }
+        let msg = self.pick(now)?;
+        let mut out = [0u8; MAX_FRAME_LEN];
+        let frame = match self.host.seal(&msg, &mut out) {
+            Ok(f) => f.to_vec(),
+            Err(e) => {
+                self.close(EndReason::HandshakeFailed(format!("seal: {e:?}")));
+                return None;
+            }
+        };
+        self.credit -= self.cfg.frame_interval_ms;
+        self.last_send = now;
+        if self.stopping && msg == HostMsg::ReleaseAll {
+            self.close(EndReason::Closed);
+        }
+        Some(frame)
+    }
+
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    // ------------------------------------------------------- user input ---
+
+    /// The ⌘/Ctrl (GUI/Ctrl) swap for interactive keys (not for jobs, whose
+    /// keys are spelled out).
+    pub fn set_swap_ctrl_gui(&mut self, on: bool) {
+        if self.swap_ctrl_gui != on {
+            self.swap_ctrl_gui = on;
+            if self.keys.any_pressed() {
+                self.push_keys();
+            }
+        }
+    }
+
+    pub fn key_down(&mut self, k: HidKey) {
+        self.key(k, true);
+    }
+
+    pub fn key_up(&mut self, k: HidKey) {
+        self.key(k, false);
+    }
+
+    fn key(&mut self, k: HidKey, down: bool) {
+        match k {
+            HidKey::Keyboard(u) => {
+                let changed = if down { self.keys.press(u) } else { self.keys.release(u) };
+                if changed {
+                    self.push_keys();
+                }
+            }
+            HidKey::Consumer(u) => {
+                if down {
+                    self.want.set_consumer(u);
+                } else if self.want.consumer == u {
+                    self.want.set_consumer(0);
+                }
+            }
+            HidKey::System(u) => {
+                if down {
+                    self.want.set_system(u);
+                } else if self.want.system == u {
+                    self.want.set_system(0);
+                }
+            }
+        }
+    }
+
+    fn push_keys(&mut self) {
+        let r = self.keys.report();
+        self.want.set_kb(if self.swap_ctrl_gui { r.swap_ctrl_gui() } else { r });
+    }
+
+    /// Relative pointer motion (target pixels / mickeys).
+    pub fn mouse_move(&mut self, dx: i32, dy: i32) {
+        if self.is_active() {
+            self.mouse.add_motion(dx, dy);
+        }
+    }
+
+    /// `mask`: [`hidcast_proto::hid::button`] bits.
+    pub fn mouse_button(&mut self, mask: u8, down: bool) {
+        self.mouse.set_button(mask, down);
+    }
+
+    /// Scroll in detents: `wheel` > 0 away from the user, `pan` > 0 right.
+    pub fn scroll(&mut self, wheel: i32, pan: i32) {
+        if self.is_active() {
+            self.mouse.add_scroll(wheel, pan);
+        }
+    }
+
+    /// Release every key and button on the target (sent ahead of anything
+    /// else). Also forgets locally held keys and buttons.
+    pub fn release_all(&mut self) {
+        self.keys.clear();
+        self.mouse = MouseAccumulator::new();
+        self.want.release_all();
+    }
+
+    /// Blink the receiver's LED.
+    pub fn identify(&mut self) {
+        self.want.identify = true;
+    }
+
+    /// Cancel jobs, send `ReleaseAll`, then ask the platform to close
+    /// ([`Event::CloseConnection`]); no reconnect afterwards. Use it when the
+    /// app leaves the foreground or the user disconnects.
+    pub fn shutdown(&mut self) {
+        self.stopping = true;
+        self.cancel_all();
+        self.release_all();
+        match self.phase {
+            Phase::Active => {} // ReleaseAll goes out first, then we close.
+            Phase::Handshaking { .. } => self.close(EndReason::Closed),
+            Phase::Disconnected | Phase::Closing => {}
+        }
+    }
+
+    // ------------------------------------------------------------- jobs ---
+
+    /// Press `keys` in order (each acknowledged), hold, release.
+    pub fn send_chord(&mut self, keys: &[HidKey]) -> Result<JobId, DriverError> {
+        self.require_active()?;
+        Ok(self.push_job(vec![Src::Chord(keys.to_vec())], 1, false, 0))
+    }
+
+    /// Type `text` with the target's `layout`. Nothing is queued if any
+    /// character is unsupported. `key_delay_ms`: pause after each press and
+    /// release (`None` = [`DriverConfig::key_delay_ms`]).
+    pub fn type_text(&mut self, text: &str, layout: Layout, key_delay_ms: Option<u64>) -> Result<JobId, DriverError> {
+        let strokes = layout.strokes(text)?;
+        self.require_active()?;
+        let total = strokes.len() as u32;
+        let delay = key_delay_ms.unwrap_or(self.cfg.key_delay_ms);
+        Ok(self.push_job(vec![Src::Type { strokes, next: 0, delay }], total, true, 0))
+    }
+
+    /// Play a macro (validated against `layout` first). `step_gap_ms`: an
+    /// extra pause after each step that isn't a delay.
+    pub fn run_macro(&mut self, m: &Macro, layout: Layout, step_gap_ms: u64) -> Result<JobId, DriverError> {
+        hidcast_macros::validate(m, layout)?;
+        self.require_active()?;
+        let mut src = Vec::with_capacity(m.steps.len() * 2);
+        for s in &m.steps {
+            src.push(match s {
+                Step::Chord(k) => Src::Chord(k.clone()),
+                Step::Press(k) => Src::Press(k.clone()),
+                Step::Release(k) => Src::Release(k.clone()),
+                Step::Type(t) => Src::Type { strokes: layout.strokes(t)?, next: 0, delay: self.cfg.key_delay_ms },
+                Step::Delay(d) => Src::Delay(d.as_millis() as u64),
+            });
+        }
+        Ok(self.push_job(src, m.steps.len() as u32, false, step_gap_ms))
+    }
+
+    /// Stop a running or queued job. A running one releases everything.
+    pub fn cancel(&mut self, job: JobId) {
+        if self.jobs.front().is_some_and(|j| j.id == job) {
+            self.fail_front(JobOutcome::Cancelled);
+        } else if let Some(i) = self.jobs.iter().position(|j| j.id == job) {
+            self.jobs.remove(i);
+            self.events.push_back(Event::JobDone { job, outcome: JobOutcome::Cancelled });
+        }
+    }
+
+    pub fn cancel_all(&mut self) {
+        while let Some(j) = self.jobs.back().map(|j| j.id) {
+            self.cancel(j);
+        }
+    }
+
+    // --------------------------------------------------------- internals ---
+
+    fn require_active(&self) -> Result<(), DriverError> {
+        if self.is_active() { Ok(()) } else { Err(DriverError::NotActive) }
+    }
+
+    fn close(&mut self, reason: EndReason) {
+        if matches!(self.phase, Phase::Closing | Phase::Disconnected) && self.end_reason.is_some() {
+            return;
+        }
+        self.end_reason = Some(reason);
+        self.phase = Phase::Closing;
+        self.outbox.clear();
+        self.events.push_back(Event::CloseConnection);
+    }
+
+    fn became_active(&mut self, now: u64) {
+        self.phase = Phase::Active;
+        self.was_active = true;
+        let w = &mut self.want;
+        w.kb_dirty = !w.kb.is_empty();
+        w.consumer_dirty = w.consumer != 0;
+        w.system_dirty = w.system != 0;
+        self.last_send = now;
+        self.events.push_back(Event::Active);
+    }
+
+    fn on_device_msg(&mut self, m: DeviceMsg, now: u64) {
+        match m {
+            DeviceMsg::Leds(l) => self.events.push_back(Event::Leds(l)),
+            DeviceMsg::Status(s) => self.events.push_back(Event::Status(s)),
+            DeviceMsg::LinkQuality { rssi } => self.events.push_back(Event::LinkQuality(rssi)),
+            DeviceMsg::TargetOs(os) => self.events.push_back(Event::TargetOs(os)),
+            DeviceMsg::SyncAck(n) => {
+                if let Some(job) = self.jobs.front_mut()
+                    && let Wait::Sync { id, .. } = job.wait
+                    && seq_le(id, n)
+                {
+                    job.wait = Wait::None;
+                    self.advance_jobs(now);
+                }
+            }
+            DeviceMsg::EnteringBootloader | DeviceMsg::Confirm => {}
+        }
+    }
+
+    /// Highest priority first, like the desktop link.
+    fn pick(&mut self, now: u64) -> Option<HostMsg> {
+        let w = &mut self.want;
+        Some(if w.release_all {
+            w.release_all = false;
+            HostMsg::ReleaseAll
+        } else if w.kb_dirty {
+            w.kb_dirty = false;
+            HostMsg::Keyboard(w.kb)
+        } else if w.consumer_dirty {
+            w.consumer_dirty = false;
+            HostMsg::Consumer(w.consumer)
+        } else if w.system_dirty {
+            w.system_dirty = false;
+            HostMsg::System(w.system)
+        } else if let Some(n) = self.sync_request.take() {
+            HostMsg::Sync(n)
+        } else if w.identify {
+            w.identify = false;
+            HostMsg::Identify
+        } else if let Some(m) = self.mouse.take() {
+            HostMsg::Mouse(m)
+        } else if now >= self.last_send + self.cfg.heartbeat_ms {
+            HostMsg::Heartbeat
+        } else {
+            return None;
+        })
+    }
+
+    fn push_job(&mut self, src: Vec<Src>, total: u32, per_stroke: bool, gap: u64) -> JobId {
+        let id = self.job_next;
+        self.job_next += 1;
+        let n = src.len();
+        let mut q = VecDeque::with_capacity(n * 2);
+        for (i, s) in src.into_iter().enumerate() {
+            let pause = gap > 0 && i + 1 < n && !matches!(s, Src::Delay(_));
+            q.push_back(s);
+            if pause {
+                q.push_back(Src::Gap(gap));
+            }
+        }
+        self.jobs.push_back(Job {
+            id,
+            total,
+            done: 0,
+            started: false,
+            per_stroke,
+            src: q,
+            ops: VecDeque::new(),
+            held: Held::default(),
+            wait: Wait::None,
+            finishing: false,
+        });
+        id
+    }
+
+    fn advance_jobs(&mut self, now: u64) {
+        if self.phase != Phase::Active {
+            return;
+        }
+        loop {
+            let Some(job) = self.jobs.front_mut() else { return };
+            match job.wait {
+                Wait::Sync { deadline, .. } => {
+                    if now >= deadline {
+                        self.fail_front(JobOutcome::Failed("the receiver didn't acknowledge in time".into()));
+                        continue;
+                    }
+                    return;
+                }
+                Wait::Until(t) if now < t => return,
+                _ => job.wait = Wait::None,
+            }
+            if !job.started {
+                job.started = true;
+                self.events.push_back(Event::JobProgress { job: job.id, done: 0, total: job.total });
+            }
+            let Some(op) = job.next_op(self.cfg.chord_hold_ms) else {
+                let id = job.id;
+                self.jobs.pop_front();
+                self.events.push_back(Event::JobDone { job: id, outcome: JobOutcome::Done });
+                continue;
+            };
+            match op {
+                Op::Kb(r) => self.want.set_kb(r),
+                Op::Consumer(u) => self.want.set_consumer(u),
+                Op::System(u) => self.want.set_system(u),
+                Op::ReleaseAll => self.want.release_all(),
+                Op::Sync => {
+                    let id = self.sync_next;
+                    self.sync_next = self.sync_next.wrapping_add(1);
+                    self.sync_request = Some(id);
+                    job.wait = Wait::Sync { id, deadline: now + self.cfg.sync_timeout_ms };
+                }
+                Op::Sleep(ms) => job.wait = Wait::Until(now + ms),
+                Op::Progress => {
+                    job.done += 1;
+                    self.events.push_back(Event::JobProgress { job: job.id, done: job.done, total: job.total });
+                }
+            }
+        }
+    }
+
+    fn fail_front(&mut self, outcome: JobOutcome) {
+        if let Some(j) = self.jobs.pop_front() {
+            self.sync_request = None;
+            self.want.release_all();
+            self.events.push_back(Event::JobDone { job: j.id, outcome });
+        }
+    }
+
+    fn fail_jobs(&mut self, why: &str) {
+        let had = !self.jobs.is_empty();
+        for j in self.jobs.drain(..) {
+            self.events.push_back(Event::JobDone { job: j.id, outcome: JobOutcome::Failed(why.to_string()) });
+        }
+        self.sync_request = None;
+        if had {
+            // Whatever the job held must not be re-asserted on reconnect.
+            self.want.release_all();
+        }
+    }
+}
+
+/// `a` is at or before `b` in wrapping u32 sequence space.
+fn seq_le(a: u32, b: u32) -> bool {
+    (b.wrapping_sub(a) as i32) >= 0
+}
+
+// --------------------------------------------------------------- job model ---
+
+enum Src {
+    Chord(Vec<HidKey>),
+    Press(Vec<HidKey>),
+    Release(Vec<HidKey>),
+    Type { strokes: Vec<Stroke>, next: usize, delay: u64 },
+    Delay(u64),
+    /// The extra pause between macro steps (no progress).
+    Gap(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Kb(KeyboardReport),
+    Consumer(u16),
+    System(u8),
+    ReleaseAll,
+    /// Ask for a `SyncAck` and wait for it.
+    Sync,
+    Sleep(u64),
+    Progress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    None,
+    Sync { id: u32, deadline: u64 },
+    Until(u64),
+}
+
+/// Keys held by macro `press` steps.
+#[derive(Default, Clone)]
+struct Held {
+    kb: KeyboardState,
+    consumer: u16,
+    system: u8,
+}
+
+impl Held {
+    fn any(&self) -> bool {
+        self.kb.any_pressed() || self.consumer != 0 || self.system != 0
+    }
+
+    fn set(&mut self, k: HidKey, down: bool) -> Op {
+        match k {
+            HidKey::Keyboard(u) => {
+                if down {
+                    self.kb.press(u);
+                } else {
+                    self.kb.release(u);
+                }
+                Op::Kb(self.kb.report())
+            }
+            HidKey::Consumer(u) => {
+                self.consumer = if down { u } else if self.consumer == u { 0 } else { self.consumer };
+                Op::Consumer(self.consumer)
+            }
+            HidKey::System(u) => {
+                self.system = if down { u } else if self.system == u { 0 } else { self.system };
+                Op::System(self.system)
+            }
+        }
+    }
+}
+
+struct Job {
+    id: JobId,
+    total: u32,
+    done: u32,
+    started: bool,
+    /// Progress counts typed characters (a typing job) rather than steps.
+    per_stroke: bool,
+    src: VecDeque<Src>,
+    ops: VecDeque<Op>,
+    held: Held,
+    wait: Wait,
+    finishing: bool,
+}
+
+impl Job {
+    fn next_op(&mut self, chord_hold: u64) -> Option<Op> {
+        loop {
+            if let Some(op) = self.ops.pop_front() {
+                return Some(op);
+            }
+            if !self.expand(chord_hold) {
+                return None;
+            }
+        }
+    }
+
+    /// Turn the next piece of source into ops. `false` when there's nothing left.
+    fn expand(&mut self, chord_hold: u64) -> bool {
+        let ops = &mut self.ops;
+        let Some(src) = self.src.front_mut() else {
+            if !self.finishing && self.held.any() {
+                self.finishing = true;
+                self.held = Held::default();
+                ops.extend([Op::ReleaseAll, Op::Sync]);
+                return true;
+            }
+            return false;
+        };
+        let mut pop = true;
+        let press = matches!(src, Src::Press(_));
+        match src {
+            Src::Chord(keys) => {
+                let before = self.held.clone();
+                let (mut consumer, mut system) = (false, false);
+                for &k in keys.iter() {
+                    consumer |= matches!(k, HidKey::Consumer(_));
+                    system |= matches!(k, HidKey::System(_));
+                    ops.extend([self.held.set(k, true), Op::Sync]);
+                }
+                ops.push_back(Op::Sleep(chord_hold));
+                self.held = before;
+                ops.push_back(Op::Kb(self.held.kb.report()));
+                if consumer {
+                    ops.push_back(Op::Consumer(self.held.consumer));
+                }
+                if system {
+                    ops.push_back(Op::System(self.held.system));
+                }
+                ops.extend([Op::Sync, Op::Progress]);
+            }
+            Src::Press(keys) | Src::Release(keys) => {
+                for &k in keys.iter() {
+                    ops.extend([self.held.set(k, press), Op::Sync]);
+                }
+                ops.push_back(Op::Progress);
+            }
+            Src::Type { strokes, next, delay } => {
+                if let Some(s) = strokes.get(*next) {
+                    *next += 1;
+                    let down = KeyboardReport { modifiers: s.modifiers, keys: [s.usage, 0, 0, 0, 0, 0] };
+                    ops.extend([
+                        Op::Kb(down),
+                        Op::Sync,
+                        Op::Sleep(*delay),
+                        Op::Kb(KeyboardReport::EMPTY),
+                        Op::Sync,
+                        Op::Sleep(*delay),
+                    ]);
+                    if self.per_stroke {
+                        ops.push_back(Op::Progress);
+                    }
+                    pop = false;
+                } else if !self.per_stroke {
+                    ops.push_back(Op::Progress);
+                }
+            }
+            Src::Delay(ms) => ops.extend([Op::Sleep(*ms), Op::Progress]),
+            Src::Gap(ms) => ops.push_back(Op::Sleep(*ms)),
+        }
+        if pop {
+            self.src.pop_front();
+        }
+        true
+    }
+}
