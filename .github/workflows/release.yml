@@ -16,7 +16,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   # Every app build in this workflow fails unless it bundles release firmware
-  # of the current version for every board (crates/hidcast-app/build.rs).
+  # of the current version for every supported board (crates/hidcast-app/build.rs).
   HIDCAST_REQUIRE_RELEASE_FIRMWARE: "1"
 
 permissions:

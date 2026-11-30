@@ -41,6 +41,60 @@ pub fn reset_to_bootloader() -> ! {
     cortex_m::peripheral::SCB::sys_reset()
 }
 
+/// The update window: a press of the reset button (or a short of the reset
+/// pad) restarts the firmware, and a second one within a few seconds starts
+/// the bootloader instead. The LED shows the window (`led.rs`).
+///
+/// The bootloader has a double reset of its own, but its window is 0.5 s and
+/// it gives no sign: hard to hit on a button, harder on a pad.
+///
+/// Whoever can press the button can also open the case, so this gives away
+/// nothing that physical access doesn't already (the bootloader shows the
+/// flash, key page included, to the computer the board is plugged into).
+/// Nothing on USB or Bluetooth can cause a pin reset.
+///
+/// The mark has to survive a pin reset, which clears GPREGRET but not RAM.
+/// It lives in the first word of our RAM, which every `memory.x` keeps out
+/// of the linker's RAM region, so nothing else of ours is ever there. The
+/// MBR uses only the 8 bytes below it, and the Adafruit bootloader, which
+/// runs between the two resets, only RAM from 0x2000_7F7C up.
+pub mod update_window {
+    use hidcast_proto::usb::ResetInfo;
+
+    const MARK: *mut u32 = 0x2000_0008 as *mut u32;
+    /// "Reset by the pin a moment ago." Any other value means no.
+    const ARMED: u32 = 0x5550_4421;
+
+    /// Call once at boot, with the reset cause. Returns whether the window
+    /// is now open; doesn't return if this was the second press.
+    pub fn open(info: ResetInfo) -> bool {
+        // SAFETY: a word of RAM reserved for this in memory.x.
+        let was_armed = unsafe { core::ptr::read_volatile(MARK) } == ARMED;
+        // Whatever comes next, a later reset must find it clear: a crash or
+        // a watchdog reset inside the window must not count as a press.
+        unsafe { core::ptr::write_volatile(MARK, 0) };
+        if info.resetreas & ResetInfo::RESETPIN == 0 {
+            return false;
+        }
+        if was_armed {
+            super::reset_to_bootloader()
+        }
+        unsafe { core::ptr::write_volatile(MARK, ARMED) };
+        true
+    }
+
+    /// The window is over: the next press is a first press again.
+    pub fn close() {
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile(MARK, 0) };
+    }
+}
+
+/// See [`update_window`].
+pub fn close_update_window() {
+    update_window::close()
+}
+
 /// nRF52840 POWER.GPREGRET2, used for the panic marker. Bit 0 is left clear
 /// (the nRF5 SDK bootloader uses it as "skip CRC").
 const POWER_GPREGRET2: *mut u32 = 0x4000_0520 as *mut u32;

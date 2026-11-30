@@ -87,6 +87,9 @@ async fn main(spawner: Spawner) {
     config.debug = Debug::NotConfigured;
     // Capture why we reset before anything else touches POWER.
     board::init_reset_info();
+    // A second press of the reset button inside the update window goes to
+    // the bootloader from here; a first press opens the window.
+    let update_window = board::update_window::open(board::reset_info());
     let p = embassy_nrf::init(config);
 
     // MPSL first: it takes over the clocks.
@@ -128,7 +131,7 @@ async fn main(spawner: Spawner) {
     let provisioned = keypage::is_provisioned();
     dlog!("hidcast-fw {} board={} key page: {:?}", env!("CARGO_PKG_VERSION"), board::PROFILE.name, keypage::get().as_ref().map(|k| k.dev_id));
     dlog!("low-frequency clock: {} (crystal check: {:?} ppm)", lf.name(), clock::crystal_ppm());
-    let led = led::Led::new();
+    let led = led::Led::new(p.PWM0);
 
     spawner.spawn(cmd::dispatcher().unwrap());
     spawner.spawn(cmd::link_failsafe().unwrap());
@@ -155,5 +158,5 @@ async fn main(spawner: Spawner) {
     }
 
     // Main loop: status LED + watchdog feed.
-    led::run(led, wdt_handle, provisioned).await
+    led::run(led, wdt_handle, provisioned, update_window).await
 }

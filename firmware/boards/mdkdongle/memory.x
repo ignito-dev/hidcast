@@ -10,7 +10,6 @@
  *              settings 0xFF000
  *
  * Must match hidcast_proto::board::MDK_DONGLE (checked by build.rs).
- * Not yet tested on hardware.
  *
  * RAM starts at +8: the MBR keeps its IRQ-forward address in the first word
  * of RAM.
@@ -18,5 +17,6 @@
 MEMORY
 {
   FLASH : ORIGIN = 0x00001000, LENGTH = 0x000AB000
-  RAM   : ORIGIN = 0x20000008, LENGTH = 0x0003FFF8
+  /* 0x20000008: the update window's mark (src/board.rs), kept out of RAM. */
+  RAM   : ORIGIN = 0x20000010, LENGTH = 0x0003FFF0
 }

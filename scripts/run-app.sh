@@ -4,9 +4,9 @@
 # Bluetooth grants to the bundle + signature, so they survive rebuilds
 # (unlike `cargo run`, where the grants belong to your terminal).
 #
-#   scripts/run-app.sh            # debug build, bundles nicenano dev firmware
+#   scripts/run-app.sh            # debug build, bundles mdkdongle dev firmware
 #   RELEASE=1 scripts/run-app.sh  # release build, bundles release firmware
-#                                 # for every board
+#                                 # for every supported board
 #
 # Signing identity, first match wins:
 #   $HIDCAST_SIGN_IDENTITY
@@ -19,7 +19,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
 profile=debug; flags=()
-firmware=(./firmware/build.sh nicenano)
+firmware=(./firmware/build.sh mdkdongle)
 if [[ "${RELEASE:-}" == 1 ]]; then
   profile=release; flags=(--release)
   # Dev firmware is for the debug loop only (see firmware/build.sh): a
