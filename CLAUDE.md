@@ -29,6 +29,42 @@ Rules:
 
 The full release process is in `docs/GUIDE.md` ("Release builds").
 
+## Git workflow (follow it without being asked)
+
+The owner wants every change to go through a branch and a pull request, and does not want to
+have to ask for each step. So for any change to this repository, do all of this yourself:
+
+1. **Start from a fresh `main`.** `git switch main && git pull --ff-only`, then
+   `git switch -c <short-topic>` (for example `fix-caps-lock`, `saved-receivers-dialog`).
+   Never commit on `main`.
+2. **One topic per branch.** A second, unrelated change gets its own branch and pull request,
+   started from `main` again. Small pull requests are the point: easy to read, easy to undo.
+3. **Commit** with the version bump the rules above ask for, then **push the branch**
+   (`git push -u origin HEAD`) and **open a pull request** against `main`. The description says
+   what changed, what was tested and what was not.
+4. **Wait for CI.** Fix failures on the same branch. A pull request is not done while a check
+   is red.
+5. **Merge when CI is green**, unless the owner asked to hold it (for example to test a build on
+   hardware first). Use a rebase merge, which keeps each commit; squash instead if the branch
+   has fix-up commits that mean nothing on their own. Merging is not releasing.
+6. **Tidy up.** GitHub deletes the branch on merge. Locally: `git switch main`,
+   `git pull --ff-only`, `git branch -D <short-topic>`.
+7. **Say what happened**: the pull request link, that it is merged, and anything still untested.
+
+A release happens only when the owner asks for one: a `v<version>` tag on `main`
+(`docs/GUIDE.md`, "Release builds").
+
+What keeps this in place:
+
+- `.githooks/pre-commit` and `.githooks/pre-push` refuse commits on `main` and pushes to it.
+  They work once a clone has run `git config core.hooksPath .githooks`. Check with
+  `git config --get core.hooksPath` when you start work in a clone, and set it if it is missing.
+  `HIDCAST_ALLOW_MAIN=1` overrides a hook; use it only when the owner asks.
+- On GitHub, merged branches are deleted automatically and merge commits are off (history stays
+  linear). Branch protection is not available: the repository is private on the free plan. So
+  nothing on GitHub's side stops a push to `main`; the hooks and these rules do.
+- CI runs on pull requests and on `main`. A branch without a pull request gets no CI.
+
 ## Commit messages and pull requests
 
 - No AI attribution: never add a `Co-Authored-By: Claude …` trailer to commits, and no

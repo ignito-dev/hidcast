@@ -351,6 +351,24 @@ moves weekly).
   (`brew install llvm`, then add `$(brew --prefix llvm)/bin`). A Linux cross-check from macOS
   needs the packages above for the target (pkg-config), so it is done in CI instead.
 
+## How changes get in
+
+Every change goes through a branch and a pull request; `main` only changes by merging one.
+
+```sh
+git config core.hooksPath .githooks     # once per clone: refuses commits on main and pushes to it
+git switch main && git pull --ff-only
+git switch -c short-name-for-the-change
+# ...edit, commit...
+git push -u origin HEAD
+gh pr create --fill                     # CI runs on the pull request
+gh pr merge --rebase                    # when CI is green; GitHub deletes the branch
+git switch main && git pull --ff-only
+```
+
+Merging is not releasing: a release is a `v<version>` tag on `main` (below). The rules Claude
+follows for this are in [CLAUDE.md](../CLAUDE.md).
+
 ## Release builds
 
 `.github/workflows/release.yml` builds everything on a `v*` tag and makes a **draft** GitHub
