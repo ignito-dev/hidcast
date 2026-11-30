@@ -27,7 +27,7 @@ jobs:
     if: github.event_name == 'push' || inputs.tap_version == ''
     runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: thumbv7em-none-eabihf
@@ -42,7 +42,7 @@ jobs:
           BINDGEN_EXTRA_CLANG_ARGS: --sysroot=/usr/lib/arm-none-eabi
         # "all": one build per directory in firmware/boards.
         run: FLAVOR=release ./firmware/build.sh all
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: firmware-release
           path: |
@@ -58,10 +58,10 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: firmware-release
           path: fw
@@ -81,7 +81,7 @@ jobs:
           [[ -x "$iscc" ]] || choco install innosetup -y --no-progress
           "$iscc" "//DAppVersion=$VERSION" "//DSourceExe=..\\..\\target\\release\\hidcast.exe" \
             "//DOutputDir=..\\..\\dist" packaging/windows/hidcast.iss
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: windows
           path: dist/*.exe
@@ -110,14 +110,14 @@ jobs:
       APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: firmware-release
           path: firmware/dist/release
@@ -183,7 +183,7 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/notary.p8"
           [[ -z "${KEYCHAIN:-}" ]] || security delete-keychain "$KEYCHAIN"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: macos-${{ matrix.arch }}
           path: dist/*.dmg
@@ -193,7 +193,7 @@ jobs:
     needs: firmware
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: System deps (BlueZ D-Bus, audio, GUI)
         run: |
@@ -202,7 +202,7 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
             libfontconfig-dev libfreetype-dev
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: firmware-release
           path: fw
@@ -232,7 +232,7 @@ jobs:
           The window needs a Vulkan driver (e.g. mesa-vulkan-drivers).
           EOF
           tar -C dist -czf "dist/$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: linux
           path: dist/*.tar.gz
@@ -245,8 +245,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true
@@ -291,7 +291,7 @@ jobs:
       VERSION: ${{ inputs.tap_version }}
       TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Cask from the release checksums
         env:
           GH_TOKEN: ${{ github.token }}
