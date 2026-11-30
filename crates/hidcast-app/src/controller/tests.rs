@@ -477,10 +477,23 @@ fn rescan_marks_in_range() {
     let r = rig();
     wait(&r.h, "released", |s| s.phase == Phase::Released);
     r.h.send(UiCommand::Rescan);
-    let s = wait(&r.h, "scan", |s| s.receivers.first().is_some_and(|v| v.in_range));
+    // The signal strength, not `in_range`: a linked receiver is in range
+    // before any scan.
+    let s = wait(&r.h, "scan", |s| s.receivers.first().is_some_and(|v| v.rssi.is_some()));
     assert_eq!(s.receivers[0].rssi, Some(-55));
+    assert!(s.receivers[0].in_range);
     // The scan RSSI is for the picker only; the top bar waits for the live value.
     assert!(!s.rssi_live);
+}
+
+/// The linked receiver counts as in range without a search: a search
+/// can't find it, because it stops advertising while connected.
+#[test]
+fn the_linked_receiver_is_in_range() {
+    let r = rig();
+    let s = wait(&r.h, "link up", |s| s.link_up);
+    assert!(s.receivers[0].in_range);
+    assert_eq!(s.receivers[0].rssi, None, "no search has run");
 }
 
 /// A saved receiver that is nowhere near (an old key, a dongle put away).

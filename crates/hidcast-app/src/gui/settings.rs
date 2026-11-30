@@ -22,7 +22,7 @@ use hidcast_capture::HotkeyConfig;
 
 /// The sheet's height outside its scrolling body: window margins, padding,
 /// title and footer (px).
-pub(super) const SHEET_CHROME: f32 = 176.;
+const SHEET_CHROME: f32 = 176.;
 
 /// Recording a new hotkey.
 #[derive(Clone)]
@@ -162,22 +162,18 @@ impl HidcastView {
         if let (Some(id), Some(name)) = (s.target_dev_id, s.target.clone()) {
             let cmd = self.cmd.clone();
             let layout = self.layout_menu("settings-layout", s.layout, move |l, _| cmd.send(UiCommand::SetLayout { dev_id: id, layout: l }));
-            // Also for a receiver that isn't plugged into this computer
-            // (the receiver panel's Forget needs it on USB): one that is
-            // gone, or an entry kept for a key it may no longer hold.
-            let view = cx.entity().downgrade();
-            let n = name.clone();
-            let busy = s.local_job.as_ref().is_some_and(|j| j.running());
-            let forget = Button::new("settings-forget").danger().outline().small().label("Forget…").disabled(busy).on_click(move |_, window, cx| {
-                let n = n.clone();
-                let _ = view.update(cx, |this, cx| this.confirm_forget(n, UiCommand::ForgetReceiver(id), window, cx));
-            });
             col = col
                 .child(widgets::hairline(p))
                 .child(section(&format!("Receiver “{name}”")))
                 .child(row("Keyboard layout of the other computer", div().flex().child(layout).into_any_element()))
-                .child(target_settings(&self.cmd, id, &s).render(p))
-                .child(row(&format!("Delete its key from {}", copy::host(s.platform)), forget.into_any_element()));
+                .child(target_settings(&self.cmd, id, &s).render(p));
+        }
+
+        // --- Every saved receiver, to forget one: also one that isn't
+        // selected or plugged in (the receiver panel's Forget needs it on
+        // USB), such as one that is gone or an entry kept for an old key.
+        if let Some(list) = self.saved_receivers(p, cx) {
+            col = col.child(widgets::hairline(p)).child(section(&format!("Receivers saved on {}", copy::host(s.platform)))).child(list);
         }
 
         // --- Keys.
