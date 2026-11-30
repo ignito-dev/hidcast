@@ -99,17 +99,27 @@ pub fn fw_info(i: &DeviceInfo) -> FwInfo {
 
 /// The desktop's USB for the controller. `GET_INFO` results are cached per
 /// attached device, so a poll is one USB enumeration plus a look at the
-/// mounted drives and serial ports.
+/// mounted drives and serial ports. A write empties the cache: Windows can
+/// give a rewritten receiver the same device id when it comes back on the
+/// same port, and polls pause during a job, so the old entry would survive.
 #[derive(Default)]
 pub struct DesktopUsb {
     info_cache: Mutex<HashMap<String, FwInfo>>,
 }
 
+fn cache_key(d: &detect::HidcastUsb) -> String {
+    format!("{:?}", d.info.id())
+}
+
 impl DesktopUsb {
+    fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, FwInfo>> {
+        self.info_cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn running(&self) -> Vec<Detected> {
         let devs = detect::find_hidcast_devices();
-        let mut cache = self.info_cache.lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<String> = devs.iter().map(|d| format!("{:?}", d.info.id())).collect();
+        let mut cache = self.cache();
+        let keys: Vec<String> = devs.iter().map(cache_key).collect();
         cache.retain(|k, _| keys.contains(k));
         devs.iter()
             .zip(keys)
@@ -182,6 +192,7 @@ impl LocalUsb for DesktopUsb {
     }
 
     fn write(&self, target: &Detected, board: &str, mode: &WriteMode, progress: &mut dyn FnMut(f32)) -> Result<(), String> {
+        self.cache().clear();
         let profile = Self::profile(board)?;
         let fw: FlashImage =
             firmware::bundled(profile).ok_or_else(|| format!("no bundled firmware for {board}"))?.image;
@@ -205,7 +216,11 @@ impl LocalUsb for DesktopUsb {
         let t0 = Instant::now();
         loop {
             match Receiver::open_device(&d).and_then(|r| r.get_info()) {
-                Ok(i) => return Ok(fw_info(&i)),
+                Ok(i) => {
+                    let i = fw_info(&i);
+                    self.cache().insert(cache_key(&d), i.clone());
+                    return Ok(i);
+                }
                 Err(e) if t0.elapsed() > Duration::from_secs(3) => return Err(format!("reading it: {e}")),
                 Err(_) => std::thread::sleep(Duration::from_millis(200)),
             }
