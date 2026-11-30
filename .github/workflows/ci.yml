@@ -16,7 +16,7 @@ jobs:
         os: [blacksmith-4vcpu-ubuntu-2604, blacksmith-6vcpu-macos-26, blacksmith-4vcpu-windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -44,7 +44,7 @@ jobs:
   ios-core:
     runs-on: blacksmith-6vcpu-macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios, aarch64-apple-ios-sim
@@ -62,7 +62,7 @@ jobs:
         board: [nicenano, pca10059, mdkdongle]
         flavor: [dev, release]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: thumbv7em-none-eabihf
@@ -77,7 +77,7 @@ jobs:
           # nrf-sdc/nrf-mpsl bindgen doesn't pass a sysroot; older clang
           # (Ubuntu's 18) then can't find newlib's stdint.h.
           BINDGEN_EXTRA_CLANG_ARGS: --sysroot=/usr/lib/arm-none-eabi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: firmware-${{ matrix.board }}-${{ matrix.flavor }}
           path: firmware/dist/**/hidcast-${{ matrix.board }}.*
