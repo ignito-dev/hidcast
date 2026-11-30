@@ -1,0 +1,20 @@
+#!/bin/sh
+# No commits on main: every change goes through a branch and a pull request
+# (CLAUDE.md, "Git workflow"). Turned on once per clone with
+#   git config core.hooksPath .githooks
+# HIDCAST_ALLOW_MAIN=1 lets one through.
+branch=$(git symbolic-ref --quiet --short HEAD) || exit 0
+if [ "$branch" = "main" ] && [ -z "$HIDCAST_ALLOW_MAIN" ]; then
+  cat >&2 <<'EOF'
+Not committed: you are on main.
+
+Changes go through a branch and a pull request. Your changes are still here;
+move them to a new branch and commit there:
+
+    git switch -c short-name-for-the-change
+    git commit ...
+
+(HIDCAST_ALLOW_MAIN=1 git commit ... commits on main anyway.)
+EOF
+  exit 1
+fi

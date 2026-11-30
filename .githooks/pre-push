@@ -1,0 +1,24 @@
+#!/bin/sh
+# No pushes to main: it only changes by merging a pull request on GitHub
+# (CLAUDE.md, "Git workflow"). Tags and other branches pass. Turned on once
+# per clone with
+#   git config core.hooksPath .githooks
+# HIDCAST_ALLOW_MAIN=1 lets one through.
+#
+# Git gives one line per ref on stdin: <local ref> <local sha> <remote ref> <remote sha>.
+while read -r _local_ref _local_sha remote_ref _remote_sha; do
+  if [ "$remote_ref" = "refs/heads/main" ] && [ -z "$HIDCAST_ALLOW_MAIN" ]; then
+    cat >&2 <<'EOF'
+Not pushed: this would change main directly.
+
+main only changes by merging a pull request. Push your branch and open one:
+
+    git push -u origin HEAD
+    gh pr create --fill
+
+(HIDCAST_ALLOW_MAIN=1 git push ... pushes to main anyway.)
+EOF
+    exit 1
+  fi
+done
+exit 0
