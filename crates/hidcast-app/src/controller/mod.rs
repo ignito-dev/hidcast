@@ -31,6 +31,8 @@ pub mod usage;
 pub mod usb_view;
 #[cfg(test)]
 mod tests;
+#[cfg(test)] mod review_f0323d0_switch;
+#[cfg(test)] mod review_f0323d0_terminal_macros;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
