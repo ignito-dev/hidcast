@@ -22,7 +22,7 @@ use hidcast_capture::HotkeyConfig;
 
 /// The sheet's height outside its scrolling body: window margins, padding,
 /// title and footer (px).
-const SHEET_CHROME: f32 = 176.;
+pub(super) const SHEET_CHROME: f32 = 176.;
 
 /// Recording a new hotkey.
 #[derive(Clone)]

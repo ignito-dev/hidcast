@@ -483,6 +483,57 @@ fn rescan_marks_in_range() {
     assert!(!s.rssi_live);
 }
 
+/// A saved receiver that is nowhere near (an old key, a dongle put away).
+fn stale(n: u64) -> ReceiverInfo {
+    ReceiverInfo { dev_id: 0x5000 + n, psk: [n as u8; 32], name: format!("old-{n}"), layout: Layout::EnUs, ..Default::default() }
+}
+
+/// Several receivers are saved and none is chosen: the only one the scan
+/// finds is selected and connected, without a visit to the picker.
+#[test]
+fn the_only_receiver_in_range_is_selected() {
+    let saved = vec![stale(1), bench1(), stale(2)];
+    let r = rig_full(Arc::new(Granted), vec![], |_| {}, Arc::new(Fixed(saved)), Arc::new(local::NoLocalUsb));
+    let s = wait(&r.h, "link up", |s| s.link_up);
+    assert_eq!(s.target.as_deref(), Some("bench-1"));
+    assert_eq!(s.target_dev_id, Some(ID));
+    let chosen: Vec<_> = s.receivers.iter().filter(|v| v.selected).map(|v| v.name.as_str()).collect();
+    assert_eq!(chosen, ["bench-1"]);
+}
+
+/// With `autoconnect` off nothing is chosen for the user.
+#[test]
+fn no_receiver_is_selected_without_autoconnect() {
+    let saved = vec![stale(1), bench1()];
+    let r = rig_cfg(
+        KeyPlatform::Other,
+        Arc::new(Granted),
+        vec![],
+        |_| {},
+        Arc::new(Fixed(saved)),
+        Arc::new(local::NoLocalUsb),
+        Arc::new(NoAppStore),
+        FakeSession::default(),
+        |c| c.autoconnect = false,
+    );
+    r.h.send(UiCommand::Rescan);
+    let s = wait(&r.h, "scan", |s| s.receivers.iter().any(|v| v.in_range));
+    assert_eq!(s.target, None);
+    assert!(!s.link_up);
+}
+
+#[test]
+fn only_in_range_needs_exactly_one() {
+    let saved = [stale(1), bench1(), stale(2)];
+    let scan = |ids: &[u64]| ids.iter().map(|&id| (id, Some(-60))).collect::<HashMap<_, _>>();
+    assert_eq!(only_in_range(&saved, &scan(&[ID])), Some(ID));
+    assert_eq!(only_in_range(&saved, &scan(&[])), None);
+    assert_eq!(only_in_range(&saved, &scan(&[ID, stale(2).dev_id])), None, "two in range: the user chooses");
+    // A receiver that answers but isn't saved here doesn't count.
+    assert_eq!(only_in_range(&saved, &scan(&[0x9999])), None);
+    assert_eq!(only_in_range(&saved, &scan(&[0x9999, ID])), Some(ID));
+}
+
 #[test]
 fn live_rssi_follows_the_session() {
     let r = rig();

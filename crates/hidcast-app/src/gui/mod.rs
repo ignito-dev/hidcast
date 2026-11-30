@@ -441,6 +441,18 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             s.phase = Phase::Captured;
         }
         "settings-target" => with_os(&mut s, Some(TargetOs::Windows), None, SwapSetting::Auto),
+        // Saved receivers that are long gone, one with a name too long for its row.
+        "receivers" => {
+            let gone = ["Workshop PC", "Line 3 controller in the old packing hall (previous key)", "HIDCast 3", "Test bench", "HIDCast 4"];
+            s.receivers.extend(gone.iter().enumerate().map(|(i, name)| ReceiverView {
+                dev_id: 0x5000 + i as u64,
+                name: name.to_string(),
+                layout: Layout::EnUs,
+                rssi: None,
+                in_range: false,
+                selected: false,
+            }));
+        }
         "send-keys-recent" => {
             with_os(&mut s, Some(TargetOs::Windows), None, SwapSetting::Auto);
             let now = crate::controller::usage::now_secs();
