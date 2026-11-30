@@ -22,7 +22,7 @@ permissions:
 jobs:
   firmware:
     if: github.event_name == 'push' || inputs.tap_version == ''
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,7 +52,7 @@ jobs:
 
   windows:
     needs: firmware
-    runs-on: windows-latest
+    runs-on: blacksmith-4vcpu-windows-2025
     defaults:
       run:
         shell: bash
@@ -88,7 +88,7 @@ jobs:
 
   macos:
     needs: firmware
-    runs-on: macos-latest
+    runs-on: blacksmith-6vcpu-macos-26
     strategy:
       fail-fast: false
       matrix:
@@ -190,7 +190,7 @@ jobs:
 
   linux:
     needs: firmware
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -240,7 +240,7 @@ jobs:
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [windows, macos, linux]
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     permissions:
       contents: write
     steps:
@@ -285,7 +285,7 @@ jobs:
   # release. Needs a TAP_TOKEN secret (a token that can push to the tap).
   tap:
     if: github.event_name == 'workflow_dispatch' && inputs.tap_version != ''
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     env:
       VERSION: ${{ inputs.tap_version }}
       TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
