@@ -537,18 +537,24 @@ impl Radio for BleRadio {
 
     async fn scan(&self, known: &[(u64, Psk)], dur: Duration) -> Result<Vec<ScanHit>, String> {
         let found = ble::scan(known, dur).await.map_err(|e| format!("{:#}", ble_hint(e)))?;
-        Ok(found
-            .into_iter()
-            .map(|f| {
-                let name = f.local_name.clone().unwrap_or_else(|| "(no name)".into());
-                match f.kind {
-                    FoundKind::Known { dev_id } => ScanHit { dev_id: Some(dev_id), rssi: f.rssi, label: name },
-                    FoundKind::Unprovisioned => ScanHit { dev_id: None, rssi: f.rssi, label: format!("{name} (unprovisioned)") },
-                    FoundKind::Unknown { .. } => ScanHit { dev_id: None, rssi: f.rssi, label: format!("{name} (not in your key store)") },
-                }
-            })
-            .collect())
+        Ok(found.into_iter().filter_map(|f| scan_hit(f.kind, f.local_name, f.rssi)).collect())
     }
+}
+
+/// What the window lists for one peripheral a search turned up.
+///
+/// One that sent no HIDCast advertising data is left out. That is not
+/// another receiver: the OS also reports the receiver this computer is
+/// connected to, from its cache and without that data, and it would show
+/// up as a nearby receiver with an unknown key (seen on macOS).
+fn scan_hit(kind: FoundKind, name: Option<String>, rssi: Option<i16>) -> Option<ScanHit> {
+    let name = name.unwrap_or_else(|| "(no name)".into());
+    Some(match kind {
+        FoundKind::Known { dev_id } => ScanHit { dev_id: Some(dev_id), rssi, label: name },
+        FoundKind::Unprovisioned => ScanHit { dev_id: None, rssi, label: format!("{name} (unprovisioned)") },
+        FoundKind::Unknown { proto: None } => return None,
+        FoundKind::Unknown { proto: Some(_) } => ScanHit { dev_id: None, rssi, label: format!("{name} (not in your key store)") },
+    })
 }
 
 /// This OS's capture permission checks.
@@ -789,6 +795,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         (KeyStore::open(Some(d.clone()), Some(d.join("keys.json"))).unwrap(), d)
+    }
+
+    #[test]
+    fn scan_hits_for_the_window() {
+        let hit = |k| scan_hit(k, Some("HIDCast".into()), Some(-50));
+        let h = hit(FoundKind::Known { dev_id: 7 }).unwrap();
+        assert_eq!((h.dev_id, h.label.as_str()), (Some(7), "HIDCast"));
+        assert_eq!(hit(FoundKind::Unprovisioned).unwrap().label, "HIDCast (unprovisioned)");
+        assert_eq!(hit(FoundKind::Unknown { proto: Some(2) }).unwrap().label, "HIDCast (not in your key store)");
+        // No advertising data: the OS's cached entry for a connected receiver.
+        assert!(hit(FoundKind::Unknown { proto: None }).is_none());
+        assert_eq!(scan_hit(FoundKind::Unprovisioned, None, None).unwrap().label, "(no name) (unprovisioned)");
     }
 
     #[test]
