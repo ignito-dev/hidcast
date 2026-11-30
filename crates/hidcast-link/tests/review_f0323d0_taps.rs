@@ -128,12 +128,14 @@ async fn back_to_back_tap_on_an_idle_link_reaches_the_target() {
     let (link, mut ev) = start(&rx, None);
     active(&mut ev).await;
     rx.clear_log();
+    assert_eq!(link.stats().max_in_flight, 0, "both write slots are free when the tap arrives");
 
     link.set_keyboard(kb(&[CAPS_LOCK]));
     link.set_keyboard(KeyboardReport::EMPTY);
     sleep(Duration::from_millis(500)).await;
 
-    assert_eq!(link.stats().max_in_flight, 1, "the link was never short of a write slot");
+    // Press and release go out back to back, one write slot each.
+    assert_eq!(link.stats().max_in_flight, 2);
     assert_eq!(keyboards(&rx.received()), vec![kb(&[CAPS_LOCK]), KeyboardReport::EMPTY]);
 }
 

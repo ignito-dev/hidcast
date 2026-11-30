@@ -1,18 +1,33 @@
 //! The link actor: connect → handshake → coalescing sender, with heartbeat
 //! and auto-reconnect.
 //!
-//! The actor keeps the *desired* state (latest keyboard snapshot, consumer
-//! and system usages) and only turns it into frames when the write queue has
-//! room (at most [`LinkConfig::max_in_flight`] frames queued or being
-//! written). A burst of updates therefore collapses into the newest snapshot,
-//! and mouse motion stays in its accumulator ([`MouseSource`]) until a write
-//! slot frees up, so a slow link never builds a backlog of stale motion.
-//! Keys and buttons are full state snapshots, so a lost frame heals with the
-//! next one. When nothing else is due, a `Heartbeat` goes out every
-//! [`LinkConfig::heartbeat`].
+//! Input is turned into frames only when the write queue has room (at most
+//! [`LinkConfig::max_in_flight`] frames queued or being written). What waits
+//! for room is treated in two ways:
 //!
-//! Frames go to the transport strictly in order through one writer task; the
-//! completion of each write is the pacing signal.
+//! - **Key and button transitions are kept, in order.** Every change of the
+//!   keyboard snapshot, the consumer usage and the system usage waits in one
+//!   queue ([`TransitionQueue`]), and the mouse source keeps button changes
+//!   apart, so a tap or click made faster than the link can send still
+//!   arrives as a press and a release. Only a queue that is full falls back
+//!   to the final state of each interface. Reports are full state snapshots,
+//!   so that loses transitions but never leaves a key held.
+//! - **Mouse motion is added up.** It stays in its accumulator
+//!   ([`MouseSource`]) until a write slot frees up, so a slow link never
+//!   builds a backlog of stale motion.
+//!
+//! None of it outlives the session: input made while disconnected is never
+//! replayed, a new session only asserts what is held at that moment.
+//!
+//! Chords and typed text ([`LinkHandle::send_chord`],
+//! [`LinkHandle::type_text`]) own the keyboard, consumer and system reports
+//! while they run; see [`LinkHandle::set_keyboard`] for what happens to live
+//! input in the meantime.
+//!
+//! When nothing else is due, a `Heartbeat` goes out every
+//! [`LinkConfig::heartbeat`]. Frames go to the transport strictly in order
+//! through one writer task; the completion of each write is the pacing
+//! signal.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -23,25 +38,45 @@ use futures::StreamExt;
 use hidcast_capture::{HidKey, MouseHandle};
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::frame::{KIND_HANDSHAKE, MAX_FRAME_LEN};
-use hidcast_proto::hid::{KeyboardReport, KeyboardState, MouseAccumulator, MouseReport};
+use hidcast_proto::hid::{KeyboardReport, KeyboardState, MouseAccumulator, MouseReport, Transition, TransitionQueue};
 use hidcast_proto::msg::{DeviceMsg, DeviceStatus, HEARTBEAT_INTERVAL_MS, HostMsg, NONCE_LEN, RejectReason, TargetOs};
 use hidcast_proto::session::{HostEndpoint, SessionError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
-use hidcast_capture::layout::Layout;
+use hidcast_capture::layout::{Layout, Stroke};
 use crate::transport::{Connection, Connector, Transport};
 use crate::{LinkError, Result};
 
 // ------------------------------------------------------------ public types ---
 
 /// Where the link pulls coalesced mouse state from when it has room to send.
+///
+/// The source must not merge a button's press with its release (see
+/// [`MouseAccumulator`]): the link sends whatever [`take`](Self::take)
+/// returns and cannot bring back an edge the source dropped.
 pub trait MouseSource: Send + Sync + 'static {
     /// One report's worth of pending state, or `None` if nothing is pending.
+    /// Reports come out in the order the changes were made.
     fn take(&self) -> Option<MouseReport>;
     fn is_pending(&self) -> bool;
+    /// A button change is pending, not just motion. The link asks before it
+    /// queues a key transition: reports are then taken, until this is false,
+    /// to go out ahead of the key (a click made before a key press must
+    /// reach the target first). Motion has no such place in the order and
+    /// can wait in the source.
+    ///
+    /// A source that can't tell the two apart answers like
+    /// [`is_pending`](Self::is_pending), the default: the order is still
+    /// right, at the price of pending motion being sent as its own report
+    /// ahead of the key.
+    fn has_button_change(&self) -> bool {
+        self.is_pending()
+    }
 }
 
+// `MouseHandle` reports pending state without saying what kind, so it uses
+// the default `has_button_change`.
 impl MouseSource for MouseHandle {
     fn take(&self) -> Option<MouseReport> {
         MouseHandle::take(self)
@@ -57,6 +92,9 @@ impl MouseSource for Mutex<MouseAccumulator> {
     }
     fn is_pending(&self) -> bool {
         self.lock().unwrap_or_else(|e| e.into_inner()).is_pending()
+    }
+    fn has_button_change(&self) -> bool {
+        self.lock().unwrap_or_else(|e| e.into_inner()).has_button_change()
     }
 }
 
@@ -226,13 +264,31 @@ struct Stats {
     max_in_flight: AtomicUsize,
 }
 
+/// Transitions the actor keeps while it waits for a write slot. A tap is two
+/// of them, so this is some seconds of fast typing into a stalled link;
+/// beyond that the queue falls back to the final state.
+const QUEUE_LEN: usize = 64;
+
+/// Most reports taken from the mouse source in one go to keep button changes
+/// ahead of a key transition. A source holds fewer than this at a time; the
+/// limit bounds the loop while another thread keeps adding to it. What is
+/// left then simply goes out after the queue.
+const MOUSE_SEAL_MAX: usize = 32;
+
 enum Cmd {
-    Keyboard(KeyboardReport),
-    Consumer(u16),
-    System(u8),
+    /// Live input: the keyboard, consumer or system state the user holds now.
+    Live(Transition),
     MouseDirty,
     ReleaseAll,
     Identify,
+    /// A chord or typing job starts: it owns the keyboard, consumer and
+    /// system reports until `JobEnd`.
+    JobBegin,
+    /// The next state the running job wants on the target.
+    Job(Transition),
+    /// The job is over: live input owns the reports again. `release`: it
+    /// didn't finish, so the target is told to release everything first.
+    JobEnd { release: bool },
     Sync(oneshot::Sender<Result<u32>>),
     EnterBootloader(oneshot::Sender<Result<()>>),
     Shutdown(oneshot::Sender<()>),
@@ -263,7 +319,12 @@ impl Link {
             active: active_tx,
             mouse,
             stats: stats.clone(),
-            want: Desired::default(),
+            live: Live::default(),
+            out: TransitionQueue::new(),
+            job: false,
+            mouse_marked: false,
+            release_all: false,
+            identify: false,
             sync_next: 1,
             sync_unsent: Vec::new(),
             sync_awaiting: Vec::new(),
@@ -299,21 +360,47 @@ impl LinkHandle {
         let _ = self.tx.send(c);
     }
 
-    /// New full keyboard state. Only the newest unsent snapshot is sent.
+    /// Live input: the full keyboard state held now.
+    ///
+    /// Every change reaches the target, in the order it was made, also when
+    /// the next one arrives before the link could send it (a snapshot equal
+    /// to the previous one is not sent again). Two exceptions:
+    ///
+    /// - While the link is not active only the latest state is kept, and
+    ///   asserted when a session starts. Keys typed meanwhile are not
+    ///   replayed.
+    /// - While [`send_chord`](Self::send_chord) or
+    ///   [`type_text`](Self::type_text) runs, that job alone decides what the
+    ///   keyboard, consumer and system reports say (otherwise a held
+    ///   modifier would change the text, and the job's releases would let go
+    ///   of keys the user still holds). Live state is only remembered, and
+    ///   sent when the job ends. A key pressed and released entirely during
+    ///   a job is therefore never sent.
+    ///
+    /// The same holds for [`set_consumer`](Self::set_consumer) and
+    /// [`set_system`](Self::set_system).
     pub fn set_keyboard(&self, r: KeyboardReport) {
-        self.cmd(Cmd::Keyboard(r));
+        self.cmd(Cmd::Live(Transition::Keyboard(r)));
     }
+    /// Live input: the Consumer usage held now (0 = none).
     pub fn set_consumer(&self, usage: u16) {
-        self.cmd(Cmd::Consumer(usage));
+        self.cmd(Cmd::Live(Transition::Consumer(usage)));
     }
+    /// Live input: the System Control usage held now (0 = none).
     pub fn set_system(&self, usage: u8) {
-        self.cmd(Cmd::System(usage));
+        self.cmd(Cmd::Live(Transition::System(usage)));
     }
     /// The [`MouseSource`] has new state; the link pulls it when it has room.
+    /// Call it after every change that leaves the source pending (or at
+    /// least after the first since the source was last empty, like
+    /// [`hidcast_capture::Output::MouseDirty`]): where this call falls among
+    /// the `set_*` calls is how the link knows a button changed before a key.
     pub fn mouse_dirty(&self) {
         self.cmd(Cmd::MouseDirty);
     }
-    /// Release every key and button on the target (sent ahead of anything else).
+    /// Release every key and button on the target (sent ahead of anything
+    /// else). Forgets the live state too: nothing is held until the next
+    /// `set_*` call.
     pub fn release_all(&self) {
         self.cmd(Cmd::ReleaseAll);
     }
@@ -362,55 +449,22 @@ impl LinkHandle {
         }
     }
 
-    async fn snapshot(&self, r: KeyboardReport) -> Result<()> {
-        self.set_keyboard(r);
-        self.sync().await.map(|_| ())
-    }
-
     /// Press `keys` in order (each press acknowledged), hold the chord for
-    /// [`LinkConfig::chord_hold`], then release everything.
+    /// [`LinkConfig::chord_hold`], then release them.
+    ///
+    /// The chord is sent on its own, not on top of keys held through
+    /// [`set_keyboard`](Self::set_keyboard); those are held again once it is
+    /// over. If it fails, or the future is dropped part-way, the target is
+    /// told to release everything first.
     pub async fn send_chord(&self, keys: &[HidKey]) -> Result<()> {
         let _g = self.op_lock.lock().await;
         if !self.is_active() {
             return Err(LinkError::NotActive);
         }
-        let r = self.chord_inner(keys).await;
-        if r.is_err() {
-            self.release_all();
-        }
+        let mut job = Job::begin(self);
+        let r = job.chord(keys).await;
+        job.finished = r.is_ok();
         r
-    }
-
-    async fn chord_inner(&self, keys: &[HidKey]) -> Result<()> {
-        let mut kb = KeyboardState::new();
-        let (mut consumer, mut system) = (false, false);
-        for k in keys {
-            match *k {
-                HidKey::Keyboard(u) => {
-                    kb.press(u);
-                    self.set_keyboard(kb.report());
-                }
-                HidKey::Consumer(u) => {
-                    consumer = true;
-                    self.set_consumer(u);
-                }
-                HidKey::System(u) => {
-                    system = true;
-                    self.set_system(u);
-                }
-            }
-            self.sync().await?;
-        }
-        let hold = hidcast_capture::chord_hold_ms(keys, self.cfg.chord_hold.as_millis() as u64);
-        sleep(Duration::from_millis(hold)).await;
-        self.set_keyboard(KeyboardReport::EMPTY);
-        if consumer {
-            self.set_consumer(0);
-        }
-        if system {
-            self.set_system(0);
-        }
-        self.sync().await.map(|_| ())
     }
 
     /// Type `text` using the target's keyboard `layout`. The whole string is
@@ -418,6 +472,11 @@ impl LinkHandle {
     /// Every key goes down and back up (so repeated characters register),
     /// each step acknowledged by the receiver and followed by
     /// [`LinkConfig::key_delay`].
+    ///
+    /// Keys held through [`set_keyboard`](Self::set_keyboard) don't take
+    /// part (a held Shift doesn't change the text) and are held again once
+    /// the text is typed. If typing fails, or the future is dropped
+    /// part-way, the target is told to release everything first.
     pub async fn type_text(&self, text: &str, layout: Layout) -> Result<()> {
         self.type_text_paced(text, layout, self.cfg.key_delay).await
     }
@@ -431,20 +490,10 @@ impl LinkHandle {
         if !self.is_active() {
             return Err(LinkError::NotActive);
         }
-        for s in strokes {
-            let down = KeyboardReport { modifiers: s.modifiers, keys: [s.usage, 0, 0, 0, 0, 0] };
-            if let Err(e) = self.snapshot(down).await {
-                self.release_all();
-                return Err(e);
-            }
-            sleep(key_delay).await;
-            if let Err(e) = self.snapshot(KeyboardReport::EMPTY).await {
-                self.release_all();
-                return Err(e);
-            }
-            sleep(key_delay).await;
-        }
-        Ok(())
+        let mut job = Job::begin(self);
+        let r = job.strokes(&strokes, key_delay).await;
+        job.finished = r.is_ok();
+        r
     }
 
     /// Ask the receiver to reboot into its bootloader (UF2 drive / Nordic
@@ -479,18 +528,106 @@ impl LinkHandle {
     }
 }
 
+/// A chord or typing job in progress. From [`begin`](Self::begin) until it
+/// is dropped, the actor sends only what the job asks for on the keyboard,
+/// consumer and system reports ([`LinkHandle::set_keyboard`] says why).
+///
+/// Dropping it hands the reports back to live input, also when the caller's
+/// future is cancelled part-way. Unless the job `finished`, some of its keys
+/// may still be down, so the target is told to release everything first.
+struct Job<'a> {
+    link: &'a LinkHandle,
+    finished: bool,
+}
+
+impl<'a> Job<'a> {
+    /// The caller holds `op_lock`, so there is one job at a time.
+    fn begin(link: &'a LinkHandle) -> Self {
+        link.cmd(Cmd::JobBegin);
+        Self { link, finished: false }
+    }
+
+    fn set(&self, t: Transition) {
+        self.link.cmd(Cmd::Job(t));
+    }
+
+    /// Put `t` on the target and wait until it reached USB.
+    async fn step(&self, t: Transition) -> Result<()> {
+        self.set(t);
+        self.link.sync().await.map(|_| ())
+    }
+
+    async fn chord(&self, keys: &[HidKey]) -> Result<()> {
+        let mut kb = KeyboardState::new();
+        let (mut consumer, mut system) = (false, false);
+        for k in keys {
+            let t = match *k {
+                HidKey::Keyboard(u) => {
+                    kb.press(u);
+                    Transition::Keyboard(kb.report())
+                }
+                HidKey::Consumer(u) => {
+                    consumer = true;
+                    Transition::Consumer(u)
+                }
+                HidKey::System(u) => {
+                    system = true;
+                    Transition::System(u)
+                }
+            };
+            self.step(t).await?;
+        }
+        let hold = hidcast_capture::chord_hold_ms(keys, self.link.cfg.chord_hold.as_millis() as u64);
+        sleep(Duration::from_millis(hold)).await;
+        self.set(Transition::Keyboard(KeyboardReport::EMPTY));
+        if consumer {
+            self.set(Transition::Consumer(0));
+        }
+        if system {
+            self.set(Transition::System(0));
+        }
+        self.link.sync().await.map(|_| ())
+    }
+
+    async fn strokes(&self, strokes: &[Stroke], key_delay: Duration) -> Result<()> {
+        for s in strokes {
+            let down = KeyboardReport { modifiers: s.modifiers, keys: [s.usage, 0, 0, 0, 0, 0] };
+            self.step(Transition::Keyboard(down)).await?;
+            sleep(key_delay).await;
+            self.step(Transition::Keyboard(KeyboardReport::EMPTY)).await?;
+            sleep(key_delay).await;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Job<'_> {
+    fn drop(&mut self) {
+        self.link.cmd(Cmd::JobEnd { release: !self.finished });
+    }
+}
+
 // ------------------------------------------------------------------- actor ---
 
-#[derive(Default)]
-struct Desired {
+/// What live input last asked for. Kept apart from what is sent: while a job
+/// runs, or with no session, it is only remembered.
+#[derive(Clone, Copy, Default)]
+struct Live {
     kb: KeyboardReport,
     consumer: u16,
     system: u8,
-    kb_dirty: bool,
-    consumer_dirty: bool,
-    system_dirty: bool,
-    release_all: bool,
-    identify: bool,
+}
+
+impl Live {
+    fn set(&mut self, t: Transition) {
+        match t {
+            Transition::Keyboard(r) => self.kb = r,
+            Transition::Consumer(u) => self.consumer = u,
+            Transition::System(u) => self.system = u,
+            // Mouse state lives in the `MouseSource`.
+            Transition::Mouse(_) => {}
+        }
+    }
 }
 
 struct Actor<C> {
@@ -505,7 +642,17 @@ struct Core {
     active: watch::Sender<bool>,
     mouse: Option<Arc<dyn MouseSource>>,
     stats: Arc<Stats>,
-    want: Desired,
+    live: Live,
+    /// Transitions waiting for a write slot, oldest first. Only filled
+    /// during a session, and emptied when the next one starts.
+    out: TransitionQueue<QUEUE_LEN>,
+    /// A chord or typing job owns the keyboard, consumer and system reports.
+    job: bool,
+    /// A `MouseDirty` arrived and the source hasn't been seen empty since:
+    /// what it holds was changed before the commands still to come.
+    mouse_marked: bool,
+    release_all: bool,
+    identify: bool,
     sync_next: u32,
     sync_unsent: Vec<oneshot::Sender<Result<u32>>>,
     sync_awaiting: Vec<(u32, oneshot::Sender<Result<u32>>)>,
@@ -655,12 +802,12 @@ impl Core {
             Some(Cmd::EnterBootloader(tx)) => {
                 let _ = tx.send(Err(LinkError::NotActive));
             }
-            Some(Cmd::MouseDirty) => self.discard_mouse(),
-            Some(c) => self.apply(c),
+            Some(c) => self.apply(c, false),
         }
     }
 
-    fn discard_mouse(&self) {
+    fn discard_mouse(&mut self) {
+        self.mouse_marked = false;
         if let Some(m) = &self.mouse {
             // Bounded: each take drains up to one report's range.
             for _ in 0..64 {
@@ -671,32 +818,44 @@ impl Core {
         }
     }
 
-    fn apply(&mut self, c: Cmd) {
-        let w = &mut self.want;
+    /// `online`: a session is active, so input turns into frames. Otherwise
+    /// only the latest state is kept and nothing is queued: what was typed
+    /// or clicked while disconnected must not be replayed later.
+    fn apply(&mut self, c: Cmd, online: bool) {
         match c {
-            Cmd::Keyboard(r) => {
-                w.kb = r;
-                w.kb_dirty = true;
+            Cmd::Live(t) => {
+                self.live.set(t);
+                // A running job owns these reports; `JobEnd` catches up.
+                if online && !self.job {
+                    self.submit(t);
+                }
             }
-            Cmd::Consumer(u) => {
-                w.consumer = u;
-                w.consumer_dirty = true;
-            }
-            Cmd::System(u) => {
-                w.system = u;
-                w.system_dirty = true;
-            }
+            // Pulled in pump(), or by the next key transition.
+            Cmd::MouseDirty if online => self.mouse_marked = true,
+            Cmd::MouseDirty => self.discard_mouse(),
             Cmd::ReleaseAll => {
-                w.kb = KeyboardReport::EMPTY;
-                w.consumer = 0;
-                w.system = 0;
-                w.kb_dirty = false;
-                w.consumer_dirty = false;
-                w.system_dirty = false;
-                w.release_all = true;
+                self.live = Live::default();
+                self.release_target();
             }
-            Cmd::Identify => w.identify = true,
-            Cmd::MouseDirty => {} // pulled in pump()
+            Cmd::Identify => self.identify = true,
+            Cmd::JobBegin => self.job = true,
+            Cmd::Job(t) => {
+                if online {
+                    self.submit(t);
+                }
+            }
+            Cmd::JobEnd { release } => {
+                self.job = false;
+                if online {
+                    if release {
+                        self.release_target();
+                    }
+                    // Whatever the job left on the target, and whatever the
+                    // user pressed or let go of meanwhile: back to what is
+                    // held now.
+                    self.assert_live();
+                }
+            }
             Cmd::Sync(tx) => self.sync_unsent.push(tx),
             Cmd::EnterBootloader(tx) => {
                 if let Some(old) = self.boot_unsent.replace(tx) {
@@ -705,6 +864,70 @@ impl Core {
             }
             Cmd::Shutdown(tx) => self.shutdown = Some(tx),
         }
+    }
+
+    /// Queue a keyboard, consumer or system transition for the target.
+    fn submit(&mut self, t: Transition) {
+        if !self.out.changes(&t) {
+            return;
+        }
+        self.seal_mouse();
+        self.out.push(t);
+    }
+
+    /// Put pending mouse button changes into the queue, ahead of the key
+    /// transition about to join it.
+    ///
+    /// Mouse state normally waits in its source until everything queued has
+    /// gone out. That is right for motion, and for buttons that changed
+    /// after the keys in the queue. A button that changed *before* a key
+    /// has to stay ahead of it, though: a click into a text field and then a
+    /// letter, or a Ctrl+click whose Ctrl comes up right after.
+    ///
+    /// The source is filled from another thread, so the only ordering there
+    /// is comes from the command stream: a `MouseDirty` received before
+    /// this key means the source changed before it. That is as exact as the
+    /// actor is quick to handle commands (which doesn't depend on write
+    /// slots): a button that changes in the moment between a key's command
+    /// being sent and handled here, while earlier mouse state still waits,
+    /// counts as changed before the key.
+    fn seal_mouse(&mut self) {
+        if !self.mouse_marked {
+            return;
+        }
+        let Some(m) = &self.mouse else { return };
+        for _ in 0..MOUSE_SEAL_MAX {
+            if !m.has_button_change() {
+                break;
+            }
+            let Some(r) = m.take() else { break };
+            self.out.push(Transition::Mouse(r));
+        }
+    }
+
+    /// One report from the mouse source, for a free write slot.
+    fn take_mouse(&mut self) -> Option<MouseReport> {
+        let m = self.mouse.as_ref()?;
+        let r = m.take();
+        if !m.is_pending() {
+            self.mouse_marked = false;
+        }
+        r
+    }
+
+    /// Send the live state (a no-op for what the target holds already).
+    fn assert_live(&mut self) {
+        let Live { kb, consumer, system } = self.live;
+        for t in [Transition::Keyboard(kb), Transition::Consumer(consumer), Transition::System(system)] {
+            self.submit(t);
+        }
+    }
+
+    /// Tell the target to release everything, ahead of anything else. What
+    /// was queued for it is dropped.
+    fn release_target(&mut self) {
+        self.out.reset();
+        self.release_all = true;
     }
 
     fn fail_syncs(&mut self) {
@@ -766,13 +989,15 @@ impl Core {
         transport: Arc<dyn Transport>,
         notifications: &mut futures::stream::BoxStream<'static, Vec<u8>>,
     ) -> DisconnectReason {
-        // Re-assert held state after a reconnect (the receiver released
-        // everything when the old session died).
-        let w = &mut self.want;
-        w.kb_dirty = !w.kb.is_empty();
-        w.consumer_dirty = w.consumer != 0;
-        w.system_dirty = w.system != 0;
-        w.release_all = false;
+        // The target holds nothing now (the receiver released everything
+        // when the old session died), and nothing queued for that session
+        // may be replayed in this one: only what is held at this moment goes
+        // out. A job that is still winding down asserts it when it ends.
+        self.out.reset();
+        self.release_all = false;
+        if !self.job {
+            self.assert_live();
+        }
 
         let (wtx, mut wrx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (dtx, mut drx) = mpsc::unbounded_channel::<Result<()>>();
@@ -810,9 +1035,9 @@ impl Core {
                     match c {
                         None => self.commands_closed = true,
                         Some(c) => {
-                            self.apply(c);
+                            self.apply(c, true);
                             while let Ok(c) = self.cmd_rx.try_recv() {
-                                self.apply(c);
+                                self.apply(c, true);
                             }
                         }
                     }
@@ -831,27 +1056,33 @@ impl Core {
     }
 
     /// Queue frames while there is room, highest priority first.
+    ///
+    /// Queued transitions go before a `Sync` (which vouches for them) and
+    /// before the mouse source: what is in the queue was done before what
+    /// the source still holds (`seal_mouse`).
     fn pump(&mut self, host: &mut HostEndpoint, tx: &mut Sender) -> Result<(), DisconnectReason> {
         while tx.in_flight < self.cfg.max_in_flight {
-            let w = &mut self.want;
-            let msg = if w.release_all {
-                w.release_all = false;
+            let msg = if self.release_all {
+                self.release_all = false;
                 HostMsg::ReleaseAll
             } else if let Some(b) = self.boot_unsent.take() {
                 if let Some(old) = self.boot_awaiting.replace(b) {
                     let _ = old.send(Err(LinkError::Stopped));
                 }
                 HostMsg::EnterBootloader
-            } else if w.kb_dirty {
-                w.kb_dirty = false;
-                self.stats.keyboard.fetch_add(1, Ordering::Relaxed);
-                HostMsg::Keyboard(w.kb)
-            } else if w.consumer_dirty {
-                w.consumer_dirty = false;
-                HostMsg::Consumer(w.consumer)
-            } else if w.system_dirty {
-                w.system_dirty = false;
-                HostMsg::System(w.system)
+            } else if let Some(t) = self.out.pop() {
+                match t {
+                    Transition::Keyboard(r) => {
+                        self.stats.keyboard.fetch_add(1, Ordering::Relaxed);
+                        HostMsg::Keyboard(r)
+                    }
+                    Transition::Consumer(u) => HostMsg::Consumer(u),
+                    Transition::System(u) => HostMsg::System(u),
+                    Transition::Mouse(m) => {
+                        self.stats.mouse.fetch_add(1, Ordering::Relaxed);
+                        HostMsg::Mouse(m)
+                    }
+                }
             } else if !self.sync_unsent.is_empty() {
                 let n = self.sync_next;
                 self.sync_next = self.sync_next.wrapping_add(1);
@@ -859,10 +1090,10 @@ impl Core {
                     self.sync_awaiting.push((n, s));
                 }
                 HostMsg::Sync(n)
-            } else if w.identify {
-                w.identify = false;
+            } else if self.identify {
+                self.identify = false;
                 HostMsg::Identify
-            } else if let Some(m) = self.mouse.as_ref().and_then(|m| m.take()) {
+            } else if let Some(m) = self.take_mouse() {
                 self.stats.mouse.fetch_add(1, Ordering::Relaxed);
                 HostMsg::Mouse(m)
             } else if Instant::now() >= tx.last_send + self.cfg.heartbeat {
