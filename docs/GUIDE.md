@@ -62,7 +62,7 @@ cargo run -p hidcast-app -- receivers set-layout line3 en-GB   # target keyboard
 cargo run -p hidcast-app -- scan
 cargo run -p hidcast-app -- send --identify       # dongle LED blinks fast
 cargo run -p hidcast-app                           # the app window
-cargo run -p hidcast-app -- connect                # same, terminal only
+cargo run -p hidcast-app -- connect                # same, terminal only (no macro keys)
 ```
 
 > After each flash macOS shows **"Disk Not Ejected Properly: NICENANO"**. That's expected: the
@@ -76,7 +76,7 @@ cargo run -p hidcast-app -- connect                # same, terminal only
 | Action | Keys |
 |---|---|
 | Control the target / give control back | **double‑tap Right Alt** (Right ⌥ Option on Mac) |
-| Command layer (while controlling) | double‑tap Right Alt, then: **Del**/**Backspace** = Ctrl+Alt+Del · **L** = lock (Win+L) · **1–9** = macro · **Esc** = return control |
+| Command layer (while controlling) | double‑tap Right Alt, then: **Del**/**Backspace** = Ctrl+Alt+Del · **L** = lock (Win+L) · **1–9** = macro (in the window; `hidcast connect` has no macro keys, use `hidcast send --macro`) · **Esc** = return control |
 | **Emergency release** | hold **both Shift keys for 3 seconds** |
 
 Control also returns to this computer automatically if the Bluetooth link drops or the app stops
@@ -98,7 +98,8 @@ hidcast send --text "hello\n"            # uses the receiver's layout (en-US, en
 - **Settings** (the gear): the take-control hotkey (pick a preset, or record your own
   combination), sounds, open HIDCast at login, and for the selected receiver its keyboard
   layout, target computer (automatic, Windows, Mac or Linux) and the ⌘/Ctrl swap. Also where
-  keys are kept and a button that opens the log folder.
+  keys are kept and a button that opens the log folder. **Forget…** deletes the selected
+  receiver's key from this computer, also when the receiver isn't plugged in here.
 - **Macros:** "Send keys" lists the soft keys you use most and the recent ones, plus your
   macros. The macro editor adds, edits and reorders steps, sets the command key (1–9), the
   systems a macro runs on and "Ask before running", and has a test run. Macros are saved in
@@ -106,8 +107,10 @@ hidcast send --text "hello\n"            # uses the receiver's layout (en-US, en
 - **Type text:** type the clipboard, a text file (pick one or drop it on the window) or a few
   lines you enter. A preview shows the first lines, highlights characters the receiver's layout
   can't type, and estimates the time. Options per receiver: speed, Enter or skip blank lines,
-  and a wait after each line. A progress bar with **Stop** shows while it types; Stop lets go of
-  every key at once.
+  and a wait after each line. A progress bar with **Stop** shows while it types; Stop ends it at
+  once and releases the key it was on, while keys you are holding yourself stay held. If the
+  target computer is asleep, or the receiver isn't plugged into a running computer, HIDCast says
+  so and sends nothing.
 - **Replace key** gives a receiver plugged into this computer a new key. If it already runs the
   firmware bundled with the app, only the 4 KiB key page is written (16 UF2 blocks); otherwise
   (or over Nordic DFU) the whole image is. `hidcast flash` does the same; `--full` forces the
@@ -174,7 +177,8 @@ the measured error.
   OS keychain instead, choose "System keychain" under Settings → Where keys are kept (it moves the
   existing keys), or put `key_store = "keychain"` in `settings.toml` in the same folder.
   Every keystroke is encrypted and authenticated with keys derived from it, and
-  replayed packets are rejected.
+  replayed packets are rejected. A key file elsewhere (`--keystore-file PATH`) is also readable
+  only by you; its folder keeps the permissions it has, unless HIDCast has to create it.
 - The dongle has no command to change its key; that takes a reflash, which needs physical access.
 - **Physical access = key access.** In its bootloader (double‑tap RST), the dongle's flash, key
   included, is readable over USB by whatever it is plugged into. If a dongle is lost, `hidcast

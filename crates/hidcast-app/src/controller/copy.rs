@@ -7,6 +7,7 @@
 //! everywhere: "Take control" and "Return control".
 
 use hidcast_capture::HotkeyConfig;
+use hidcast_proto::msg::DeviceStatus;
 
 use super::target::{self, SwapSetting, TargetOs};
 use super::{KeyPlatform, Phase, UiState, banner};
@@ -267,6 +268,33 @@ pub fn auto_release_hint(s: &UiState) -> String {
     } else {
         format!("{} to take control again.", banner::cap_first(&s.hotkey_short))
     }
+}
+
+/// Why keys sent now would not reach the target computer, going by what the
+/// receiver last reported about its USB side. `None`: nothing known to be
+/// in the way (also when it has not reported anything).
+///
+/// The receiver can't wake a sleeping computer, so the user has to.
+pub fn target_unreachable(usb: Option<DeviceStatus>) -> Option<&'static str> {
+    let u = usb?;
+    if !u.usb_configured {
+        Some(
+            "The receiver isn't connected to a running computer. Check that it is plugged into the computer you want to control, and that the computer is on.",
+        )
+    } else if u.usb_suspended {
+        Some("The target computer is asleep. Wake it with its own keyboard or power button, then try again.")
+    } else {
+        None
+    }
+}
+
+/// What to say when the receiver did not confirm that keys reached the
+/// target: the reason if its USB state gives one, else what to do about not
+/// knowing.
+pub fn not_delivered(usb: Option<DeviceStatus>) -> &'static str {
+    target_unreachable(usb).unwrap_or(
+        "The receiver did not confirm that the keys reached the target computer. Check what arrived there before you send it again.",
+    )
 }
 
 /// Window title: "HIDCast", "HIDCast: controlling Line 4", or "HIDCast:

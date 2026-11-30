@@ -84,7 +84,7 @@ fn write_atomic_alone_keeps_parent_mode() {
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1700)).unwrap();
     assert_eq!(mode(&shared), 0o1700);
     use crate::store::{FileSecrets, SecretStore};
-    let s = FileSecrets { path: key_file.clone() };
+    let s = FileSecrets::at(key_file.clone());
     assert_eq!(s.get(1).unwrap(), None);
     assert_eq!(mode(&shared), 0o1700, "the read path was expected to leave a 1700 directory alone");
     s.set(1, &[1; 32]).unwrap();

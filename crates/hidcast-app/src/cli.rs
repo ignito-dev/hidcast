@@ -1167,8 +1167,8 @@ fn send_cmd(mut a: SendCmd, store: &KeyStore, macros_path: &Path) -> Result<()> 
     eprintln!("Connecting to {:?} ({})...", meta.name, meta.dev_id);
     rt.block_on(async {
         let connector = hidcast_link::ble::BleConnector::new(dev_id, psk).await.map_err(|e| anyhow!("{e}"))?;
-        let (link, mut events) = hidcast_link::Link::spawn(connector, cfg, None);
-        tokio::spawn(async move { while events.recv().await.is_some() {} });
+        let (link, events) = hidcast_link::Link::spawn(connector, cfg, None);
+        let seen = crate::control::spawn_event_logger(&rt, events);
         let r = async {
             link.wait_active(Duration::from_secs(a.base.connect_timeout))
                 .await
@@ -1207,7 +1207,7 @@ fn send_cmd(mut a: SendCmd, store: &KeyStore, macros_path: &Path) -> Result<()> 
         }
         .await;
         link.shutdown().await;
-        r
+        r.map_err(|e| crate::control::send_error(e, &seen))
     })
 }
 
