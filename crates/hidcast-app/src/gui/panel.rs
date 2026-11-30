@@ -310,7 +310,7 @@ impl HidcastView {
         let n4 = name.clone();
         let forget = Button::new("forget").danger().outline().small().label("Forget…").on_click(move |_, window, cx| {
             let n = n4.clone();
-            let _ = view.update(cx, |v, cx| v.confirm_forget(n, window, cx));
+            let _ = view.update(cx, |v, cx| v.confirm_forget(n, UiCommand::ForgetLocal, window, cx));
         });
         let settings = d.dev_id().map(|id| TargetSettings::stored(&self.cmd, id, d.os_override, d.swap, s.platform));
         let name_row = div().flex().items_center().gap(px(6.)).child(div().truncate().min_w_0().child(name.clone())).child(rename);
@@ -377,11 +377,15 @@ impl HidcastView {
         });
     }
 
-    fn confirm_forget(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// "Forget “name”?", then `forget` ([`UiCommand::ForgetLocal`] for the
+    /// receiver plugged in here, [`UiCommand::ForgetReceiver`] for a saved
+    /// one). A deleted key can't be brought back, hence the question.
+    pub(super) fn confirm_forget(&mut self, name: String, forget: UiCommand, window: &mut Window, cx: &mut Context<Self>) {
         let p = Palette::get(cx);
         let cmd = self.cmd.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             let c = cmd.clone();
+            let forget = forget.clone();
             dialog
                 .w(px(420.))
                 .bg(p.raised)
@@ -394,7 +398,7 @@ impl HidcastView {
                         .gap(px(8.))
                         .child(Button::new("forget-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
                         .child(Button::new("forget-go").danger().label("Forget").on_click(move |_, window, cx| {
-                            c.send(UiCommand::ForgetLocal);
+                            c.send(forget.clone());
                             window.close_dialog(cx);
                         })),
                 )

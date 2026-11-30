@@ -3,6 +3,8 @@
 //! - **Secrets** (the 256-bit PSK), by default, live in `keys.json` in the
 //!   config directory: owner-only permissions (0600, directory 0700), like SSH
 //!   keys. No OS prompts. Any program running as the same user can read it.
+//!   A key file somewhere else (`--keystore-file`) is owner-only too, but its
+//!   directory is the user's and keeps the permissions it has.
 //! - Opt-in: the OS keychain via `keyring` (service `"hidcast"`, user = dev_id
 //!   as 16 hex digits) — `key_store = "keychain"` in `settings.toml`. On macOS
 //!   unsigned/dev builds trigger a password prompt on every rebuild.
@@ -79,7 +81,7 @@ impl Settings {
         }
     }
     pub fn save(&self, config_dir: &Path) -> Result<()> {
-        write_atomic(&config_dir.join(SETTINGS_FILE), toml::to_string_pretty(self)?.as_bytes(), false)
+        write_atomic(&config_dir.join(SETTINGS_FILE), toml::to_string_pretty(self)?.as_bytes(), Access::Normal)
     }
 }
 
@@ -138,15 +140,30 @@ impl SecretStore for KeyringSecrets {
     }
 }
 
-/// PSKs in a JSON file `{ "<dev_id hex>": "<psk hex>" }`, owner-only
-/// (0600; parent directory 0700 on Unix). Keys are not encrypted at rest.
+/// PSKs in a JSON file `{ "<dev_id hex>": "<psk hex>" }`, owner-only (0600
+/// on Unix). Keys are not encrypted at rest.
 pub struct FileSecrets {
-    pub path: PathBuf,
+    path: PathBuf,
+    /// The file's directory is HIDCast's own (the config directory), so it
+    /// is kept owner-only as well (0700 on Unix). A key file the user placed
+    /// somewhere else sits in a directory that is theirs to manage, perhaps
+    /// shared with other people: its permissions are left alone.
+    owns_dir: bool,
 }
 
 impl FileSecrets {
+    /// The key file of the config directory `dir`.
+    pub fn in_config_dir(dir: &Path) -> Self {
+        Self { path: dir.join(KEYS_FILE), owns_dir: true }
+    }
+
+    /// A key file at a path the user chose (`--keystore-file`).
+    pub fn at(path: PathBuf) -> Self {
+        Self { path, owns_dir: false }
+    }
+
     fn load(&self) -> Result<BTreeMap<String, String>> {
-        tighten_permissions(&self.path);
+        tighten_permissions(&self.path, self.owns_dir);
         match std::fs::read_to_string(&self.path) {
             Ok(s) if s.trim().is_empty() => Ok(BTreeMap::new()),
             Ok(s) => serde_json::from_str(&s).with_context(|| format!("parsing {}", self.path.display())),
@@ -155,7 +172,7 @@ impl FileSecrets {
         }
     }
     fn save(&self, m: &BTreeMap<String, String>) -> Result<()> {
-        write_atomic(&self.path, serde_json::to_string_pretty(m)?.as_bytes(), true)
+        write_atomic(&self.path, serde_json::to_string_pretty(m)?.as_bytes(), Access::Private { own_dir: self.owns_dir })
     }
 }
 
@@ -183,27 +200,37 @@ impl SecretStore for FileSecrets {
     }
 }
 
-/// Unix: make sure the key file is 0600 and its directory 0700, even if
-/// something loosened them. No-op elsewhere (per-user profile ACLs apply).
-fn tighten_permissions(path: &Path) {
+/// Unix: make sure the key file is 0600, and its directory 0700 when the
+/// directory is HIDCast's own (`owns_dir`), even if something loosened them.
+/// No-op elsewhere (per-user profile ACLs apply).
+fn tighten_permissions(path: &Path, owns_dir: bool) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let fix = |p: &Path, mode: u32| {
-            if let Ok(md) = std::fs::metadata(p)
-                && md.permissions().mode() & 0o077 != 0
-            {
-                log::warn!("tightening permissions on {}", p.display());
-                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
-            }
-        };
-        fix(path, 0o600);
-        if let Some(dir) = path.parent() {
-            fix(dir, 0o700);
+        tighten(path, 0o600);
+        if owns_dir && let Some(dir) = parent_dir(path) {
+            tighten(dir, 0o700);
         }
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = (path, owns_dir);
+}
+
+/// Set `p` to `mode` if anyone but the owner has access to it now.
+#[cfg(unix)]
+fn tighten(p: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(md) = std::fs::metadata(p)
+        && md.permissions().mode() & 0o077 != 0
+    {
+        log::warn!("tightening permissions on {}", p.display());
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
+    }
+}
+
+/// The directory `path` is in, unless that is just the current directory
+/// (a bare file name).
+fn parent_dir(path: &Path) -> Option<&Path> {
+    path.parent().filter(|d| !d.as_os_str().is_empty())
 }
 
 /// Key file first; keys still in the OS keychain from older versions are
@@ -248,32 +275,135 @@ impl SecretStore for MigratingSecrets {
     }
 }
 
-fn write_atomic(path: &Path, data: &[u8], private: bool) -> Result<()> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+/// Who may read a file [`write_atomic`] writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    /// Settings and metadata: whatever the user's umask gives.
+    Normal,
+    /// Secrets: the file is owner-only. With `own_dir` its directory is
+    /// HIDCast's own and kept owner-only too; otherwise the directory is
+    /// only given a mode when it has to be created.
+    Private { own_dir: bool },
+}
+
+/// Replace `path` with `data` in one step: readers see the old contents or
+/// the new, never a part, and a failure leaves the old file as it was.
+///
+/// The data goes to a new file next to `path`, which then takes its place.
+/// That file is always created here and never an existing one reused: one
+/// left behind (or planted, in a directory other people can write to) could
+/// have looser permissions, or a second name somewhere else through which
+/// the keys could still be read after the rename.
+fn write_atomic(path: &Path, data: &[u8], access: Access) -> Result<()> {
+    let private = matches!(access, Access::Private { .. });
+    let own_dir = matches!(access, Access::Private { own_dir: true });
+    if let Some(dir) = parent_dir(path) {
+        let created = create_dir(dir, private).with_context(|| format!("creating {}", dir.display()))?;
+        // A directory created just now got its mode from `create_dir`. One
+        // that was there already is tightened only when it is ours.
         #[cfg(unix)]
-        if private {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        if private {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+        if !created && own_dir {
+            tighten(dir, 0o700);
         }
         #[cfg(not(unix))]
-        let _ = private;
+        let _ = (created, own_dir);
+    }
+    let (mut f, tmp) = create_temp(path, private)?;
+    let r = (|| {
         use std::io::Write;
-        let mut f = opts.open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
         f.write_all(data)?;
         f.sync_all()?;
+        // Closed before the rename: Windows doesn't replace with an open file.
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+    r.with_context(|| format!("replacing {}", path.display()))
+}
+
+/// Make sure the directory `dir` exists. Returns whether it was created
+/// here; if so, for a `private` file it is owner-only (0700 on Unix), like
+/// `~/.ssh`. Missing directories above it get the usual permissions.
+fn create_dir(dir: &Path, private: bool) -> std::io::Result<bool> {
+    if dir.is_dir() {
+        return Ok(false);
+    }
+    if let Some(up) = parent_dir(dir) {
+        std::fs::create_dir_all(up)?;
+    }
+    #[cfg(unix)]
+    let b = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut b = std::fs::DirBuilder::new();
+        if private {
+            b.mode(0o700);
+        }
+        b
+    };
+    #[cfg(not(unix))]
+    let b = {
+        let _ = private;
+        std::fs::DirBuilder::new()
+    };
+    match b.create(dir) {
+        Ok(()) => Ok(true),
+        // Someone else created it in the meantime: theirs, not ours.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// A new, empty file next to `path` for [`write_atomic`] (the same
+/// directory, so the rename stays on one file system), and its path.
+fn create_temp(path: &Path, private: bool) -> Result<(std::fs::File, PathBuf)> {
+    let name = path.file_name().ok_or_else(|| anyhow!("{} is not a file path", path.display()))?;
+    let mut taken = None;
+    // A name that is taken is never reused; another one is tried. More than
+    // a few collisions on 64 random bits means someone is making them.
+    for _ in 0..8 {
+        let mut salt = [0u8; 8];
+        getrandom::fill(&mut salt).map_err(|e| anyhow!("no random numbers for a temporary file name: {e}"))?;
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".{}.tmp", to_hex(&salt)));
+        let tmp = path.with_file_name(tmp_name);
+        match create_exclusive(&tmp, private) {
+            Ok(f) => return Ok((f, tmp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => taken = Some((tmp, e)),
+            Err(e) => return Err(e).with_context(|| format!("writing {}", tmp.display())),
+        }
+    }
+    let (tmp, e) = taken.expect("the loop ran");
+    Err(e).with_context(|| format!("writing {}", tmp.display()))
+}
+
+/// Create `p` for writing. Fails if anything has that name already: a file,
+/// or a symbolic link (which is not followed). A `private` file is 0600 on
+/// Unix whatever the umask says.
+fn create_exclusive(p: &Path, private: bool) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(p)?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        // On the handle: it is this very file, whatever happens to the name.
+        if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            drop(f);
+            let _ = std::fs::remove_file(p);
+            return Err(e);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    Ok(f)
 }
 
 /// Copy every key in `ids` from `from` to `to`; if any copy fails, remove
@@ -309,7 +439,7 @@ pub fn copy_keys(from: &dyn SecretStore, to: &dyn SecretStore, ids: &[u64]) -> R
 /// saved, then the old copies are removed (best effort). On failure nothing
 /// changes. Returns the number of keys moved.
 pub fn switch_key_store(config_dir: &Path, to: KeyStoreKind) -> Result<usize> {
-    let file = || FileSecrets { path: config_dir.join(KEYS_FILE) };
+    let file = || FileSecrets::in_config_dir(config_dir);
     let (from, dest, cleanup): (Box<dyn SecretStore>, Box<dyn SecretStore>, Box<dyn SecretStore>) = match to {
         KeyStoreKind::Keychain => (
             Box::new(MigratingSecrets { file: file(), legacy: Box::new(KeyringSecrets) }),
@@ -333,7 +463,7 @@ pub fn switch_key_store_with(
     if settings.key_store == to {
         return Ok(0);
     }
-    let ids: Vec<u64> = KeyStore::new(config_dir.to_path_buf(), Box::new(FileSecrets { path: PathBuf::new() }))
+    let ids: Vec<u64> = KeyStore::new(config_dir.to_path_buf(), Box::new(FileSecrets::at(PathBuf::new())))
         .list()?
         .iter()
         .filter_map(|m| m.dev_id().ok())
@@ -442,16 +572,20 @@ impl KeyStore {
     /// (tests, headless setups); otherwise `settings.toml` decides: the
     /// default owner-only key file (migrating any keys left in the OS
     /// keychain), or the OS keychain.
+    ///
+    /// The config directory (the default one or `config_dir`) is HIDCast's
+    /// and is made owner-only once it holds the key file. The directory of a
+    /// `keystore_file` is not: only the file itself is owner-only.
     pub fn open(config_dir: Option<PathBuf>, keystore_file: Option<PathBuf>) -> Result<Self> {
         let dir = match config_dir {
             Some(d) => d,
             None => default_config_dir()?,
         };
         let secrets: Box<dyn SecretStore> = match keystore_file {
-            Some(path) => Box::new(FileSecrets { path }),
+            Some(path) => Box::new(FileSecrets::at(path)),
             None => match Settings::load(&dir)?.key_store {
                 KeyStoreKind::File => Box::new(MigratingSecrets {
-                    file: FileSecrets { path: dir.join(KEYS_FILE) },
+                    file: FileSecrets::in_config_dir(&dir),
                     legacy: Box::new(KeyringSecrets),
                 }),
                 KeyStoreKind::Keychain => Box::new(KeyringSecrets),
@@ -473,7 +607,7 @@ impl KeyStore {
     }
 
     fn save(&self, m: &MetaFile) -> Result<()> {
-        write_atomic(&self.meta_path, toml::to_string_pretty(m)?.as_bytes(), false)
+        write_atomic(&self.meta_path, toml::to_string_pretty(m)?.as_bytes(), Access::Normal)
     }
 
     pub fn list(&self) -> Result<Vec<ReceiverMeta>> {
@@ -601,16 +735,16 @@ mod tests {
     fn migrates_legacy_keys_into_file_once() {
         let dir = std::env::temp_dir().join(format!("hidcast-migrate-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let legacy = FileSecrets { path: dir.join("legacy.json") };
+        let legacy = FileSecrets::at(dir.join("legacy.json"));
         legacy.set(7, &[9; 32]).unwrap();
         let m = MigratingSecrets {
-            file: FileSecrets { path: dir.join("keys.json") },
-            legacy: Box::new(FileSecrets { path: dir.join("legacy.json") }),
+            file: FileSecrets::in_config_dir(&dir),
+            legacy: Box::new(FileSecrets::at(dir.join("legacy.json"))),
         };
         assert_eq!(m.get(7).unwrap(), Some([9; 32]));
         // Now only in the key file.
         assert_eq!(legacy.get(7).unwrap(), None);
-        assert_eq!(FileSecrets { path: dir.join("keys.json") }.get(7).unwrap(), Some([9; 32]));
+        assert_eq!(FileSecrets::in_config_dir(&dir).get(7).unwrap(), Some([9; 32]));
         assert_eq!(m.get(8).unwrap(), None);
         #[cfg(unix)]
         {
@@ -639,7 +773,7 @@ mod tests {
     fn temp_store(tag: &str) -> (KeyStore, PathBuf) {
         let dir = std::env::temp_dir().join(format!("hidcast-store-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let secrets = FileSecrets { path: dir.join("keys.json") };
+        let secrets = FileSecrets::in_config_dir(&dir);
         (KeyStore::new(dir.clone(), Box::new(secrets)), dir)
     }
 
@@ -673,7 +807,7 @@ mod tests {
         assert_eq!(s.psk(0x0123_4567_89AB_CDEF).unwrap(), None);
         assert_eq!(s.list().unwrap().len(), 1);
         // Reopen from disk.
-        let s2 = KeyStore::new(dir.clone(), Box::new(FileSecrets { path: dir.join("keys.json") }));
+        let s2 = KeyStore::new(dir.clone(), Box::new(FileSecrets::in_config_dir(&dir)));
         assert_eq!(s2.list().unwrap()[0].name, "press-2");
         assert_eq!(s2.psk(0x0123_0000_0000_0001).unwrap(), Some([2; 32]));
         std::fs::remove_dir_all(&dir).ok();
@@ -754,8 +888,8 @@ mod tests {
         let (s, dir) = temp_store("switch");
         s.add(1, &[1; 32], "a", "nicenano").unwrap();
         s.add(2, &[2; 32], "b", "nicenano").unwrap();
-        let file = FileSecrets { path: dir.join("keys.json") };
-        let other = FileSecrets { path: dir.join("other.json") };
+        let file = FileSecrets::in_config_dir(&dir);
+        let other = FileSecrets::at(dir.join("other.json"));
         let n = switch_key_store_with(&dir, KeyStoreKind::Keychain, &file, &other, &file).unwrap();
         assert_eq!(n, 2);
         assert_eq!(Settings::load(&dir).unwrap().key_store, KeyStoreKind::Keychain);
@@ -768,6 +902,166 @@ mod tests {
         assert_eq!(file.get(1).unwrap(), Some([1; 32]));
         assert_eq!(Settings::load(&dir).unwrap().key_store, KeyStoreKind::File);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Unix permissions of the key file, its directory and the file it is
+    /// written through.
+    #[cfg(unix)]
+    mod permissions {
+        use super::super::*;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        fn mode(p: &Path) -> u32 {
+            std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+        }
+
+        fn chmod(p: &Path, mode: u32) {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        /// A fresh directory with mode 0775 (set explicitly: creation is
+        /// subject to the umask).
+        fn shared_dir(tag: &str) -> PathBuf {
+            let d = std::env::temp_dir().join(format!("hidcast-store-perm-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            chmod(&d, 0o775);
+            d
+        }
+
+        fn names(dir: &Path) -> Vec<String> {
+            let mut v: Vec<String> =
+                std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        }
+
+        #[test]
+        fn config_dir_is_kept_owner_only() {
+            let root = shared_dir("config");
+            // One that exists with the usual permissions (created by a
+            // settings save, say) is tightened with the first key.
+            let old = root.join("existing");
+            std::fs::create_dir(&old).unwrap();
+            chmod(&old, 0o755);
+            let s = FileSecrets::in_config_dir(&old);
+            s.set(1, &[1; 32]).unwrap();
+            assert_eq!((mode(&old), mode(&old.join(KEYS_FILE))), (0o700, 0o600));
+            // Loosened later: tightened again by a read.
+            chmod(&old, 0o755);
+            assert_eq!(s.get(1).unwrap(), Some([1; 32]));
+            assert_eq!(mode(&old), 0o700);
+            // One that doesn't exist yet is created owner-only, under
+            // directories with the usual permissions.
+            let new = root.join("a/b");
+            FileSecrets::in_config_dir(&new).set(1, &[1; 32]).unwrap();
+            assert_eq!((mode(&new), mode(&new.join(KEYS_FILE))), (0o700, 0o600));
+            assert_ne!(mode(&root.join("a")) & 0o700, 0);
+            assert_eq!(mode(&root), 0o775, "the directory above is not ours");
+            std::fs::remove_dir_all(&root).ok();
+        }
+
+        #[test]
+        fn missing_directory_of_a_custom_key_file_is_created_owner_only() {
+            let shared = shared_dir("custom-new");
+            let dir = shared.join("secrets");
+            let s = FileSecrets::at(dir.join("my-keys.json"));
+            assert_eq!(s.get(1).unwrap(), None);
+            assert!(!dir.exists(), "a read creates nothing");
+            s.set(1, &[1; 32]).unwrap();
+            assert_eq!((mode(&dir), mode(&dir.join("my-keys.json"))), (0o700, 0o600));
+            assert_eq!(mode(&shared), 0o775);
+            // Opened up by its owner afterwards: that is their decision now.
+            chmod(&dir, 0o750);
+            s.set(2, &[2; 32]).unwrap();
+            assert_eq!((mode(&dir), mode(&dir.join("my-keys.json"))), (0o750, 0o600));
+            std::fs::remove_dir_all(&shared).ok();
+        }
+
+        /// A temporary file left behind (or planted) in a directory others
+        /// can write to: world-accessible, and with a second name elsewhere.
+        /// Writing through it would publish every key under that name.
+        #[test]
+        fn stale_linked_temp_file_is_never_written() {
+            let shared = shared_dir("stale-tmp");
+            let key_file = shared.join("keys.json");
+            let stale = shared.join("keys.tmp");
+            std::fs::write(&stale, "stale").unwrap();
+            chmod(&stale, 0o666);
+            let leak = shared.join("elsewhere");
+            std::fs::hard_link(&stale, &leak).unwrap();
+
+            let s = FileSecrets::at(key_file.clone());
+            s.set(1, &[0xAB; 32]).unwrap();
+            s.set(2, &[0xCD; 32]).unwrap();
+
+            let md = std::fs::metadata(&key_file).unwrap();
+            assert_eq!(md.permissions().mode() & 0o7777, 0o600);
+            assert_eq!(md.nlink(), 1, "the key file has another name");
+            assert_ne!(md.ino(), std::fs::metadata(&leak).unwrap().ino());
+            assert_eq!(std::fs::read_to_string(&leak).unwrap(), "stale");
+            assert_eq!(s.get(2).unwrap(), Some([0xCD; 32]));
+            assert_eq!(names(&shared), ["elsewhere", "keys.json", "keys.tmp"], "no temporary file is left after a save");
+            assert_eq!(mode(&shared), 0o775);
+            std::fs::remove_dir_all(&shared).ok();
+        }
+
+        #[test]
+        fn exclusive_create_never_opens_what_exists() {
+            let dir = shared_dir("exclusive");
+            let taken = dir.join("taken");
+            std::fs::write(&taken, "theirs").unwrap();
+            chmod(&taken, 0o666);
+            let e = create_exclusive(&taken, true).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!((std::fs::read_to_string(&taken).unwrap().as_str(), mode(&taken)), ("theirs", 0o666));
+            // A symbolic link is not followed, even to a file that does not
+            // exist yet.
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(dir.join("target"), &link).unwrap();
+            let e = create_exclusive(&link, true).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+            assert!(!dir.join("target").exists());
+            // A free name: created owner-only, and not when asked again.
+            let free = dir.join("free");
+            drop(create_exclusive(&free, true).unwrap());
+            assert_eq!(mode(&free), 0o600);
+            assert!(create_exclusive(&free, true).is_err());
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn temp_files_are_new_each_time_and_next_to_the_file() {
+            let dir = shared_dir("temp-names");
+            let path = dir.join("keys.json");
+            let (a, pa) = create_temp(&path, true).unwrap();
+            let (b, pb) = create_temp(&path, true).unwrap();
+            assert_ne!(pa, pb);
+            for p in [&pa, &pb] {
+                assert_eq!(p.parent(), Some(dir.as_path()));
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                assert!(n.starts_with(".keys.json.") && n.ends_with(".tmp"), "{n}");
+                assert_eq!(mode(p), 0o600);
+            }
+            drop((a, b));
+            // Settings and metadata are not secret: the umask decides.
+            let (_, pc) = create_temp(&dir.join("settings.toml"), false).unwrap();
+            assert_eq!(mode(&pc) & 0o111, 0);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn failed_write_leaves_the_old_state_and_no_temp_file() {
+            let dir = shared_dir("failed");
+            // Something a rename can't replace: a directory with a file in it.
+            let path = dir.join("keys.json");
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("x"), "x").unwrap();
+            assert!(write_atomic(&path, b"{}", Access::Private { own_dir: false }).is_err());
+            assert_eq!(names(&dir), ["keys.json"]);
+            assert_eq!(names(&path), ["x"]);
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// A store whose writes fail after `ok` successes.
@@ -799,8 +1093,8 @@ mod tests {
         let (s, dir) = temp_store("switch-fail");
         s.add(1, &[1; 32], "a", "nicenano").unwrap();
         s.add(2, &[2; 32], "b", "nicenano").unwrap();
-        let file = FileSecrets { path: dir.join("keys.json") };
-        let flaky = Flaky { inner: FileSecrets { path: dir.join("other.json") }, ok: std::cell::Cell::new(1) };
+        let file = FileSecrets::in_config_dir(&dir);
+        let flaky = Flaky { inner: FileSecrets::at(dir.join("other.json")), ok: std::cell::Cell::new(1) };
         assert!(switch_key_store_with(&dir, KeyStoreKind::Keychain, &file, &flaky, &file).is_err());
         assert_eq!(Settings::load(&dir).unwrap().key_store, KeyStoreKind::File);
         assert_eq!(file.get(1).unwrap(), Some([1; 32]));
