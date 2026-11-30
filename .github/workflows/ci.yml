@@ -52,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        board: [nicenano, pca10059]
+        board: [nicenano, pca10059, mdkdongle]
         flavor: [dev, release]
     steps:
       - uses: actions/checkout@v4

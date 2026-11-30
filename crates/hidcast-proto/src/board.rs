@@ -77,7 +77,35 @@ pub const PCA10059: BoardProfile = BoardProfile {
     led: Some(Pin { port: 0, pin: 12, active_low: true }),
 };
 
-pub const ALL: &[BoardProfile] = &[NICENANO, PCA10059];
+/// makerdiary nRF52840 MDK USB Dongle (also sold as "GeeekPi nRF52840 MDK USB
+/// Dongle"), hardware v1.1, with makerdiary's UF2 Bootloader 0.7.1 "nosd"
+/// (shipped since July 2023). Not yet tested on hardware.
+///
+/// From makerdiary's published bootloader image, schematic and docs
+/// (github.com/makerdiary/nrf52840-mdk-usb-dongle):
+/// - `INFO_UF2.TXT`: `Board-ID: nRF52840-MDK-USB-DONGLE`, drive `UF2BOOT`,
+///   USB 2886:F00F. Adafruit's own build for this board says
+///   `nRF52840-Dongle-v1`, so both are matched.
+/// - No SoftDevice: MBR at 0x0, application at 0x1000, bootloader at 0xF4000.
+/// - The key page sits at 0xAC000, like the nice!nano: below the UF2 write
+///   limit of every Adafruit-based bootloader version (0xAD000 in 0.6.0,
+///   0xEA000 in 0.7.x for the nRF52840), so it is writable whichever
+///   bootloader a dongle shipped with.
+/// - RGB LED, common anode, active low: green P0.22, red P0.23, blue P0.24.
+///   The button is wired to RESET (P0.18): double-tap it for the bootloader.
+/// - A 32.768 kHz crystal (Y2) is fitted, so the firmware uses it (`lfxo`).
+pub const MDK_DONGLE: BoardProfile = BoardProfile {
+    name: "mdkdongle",
+    match_board_ids: &["nRF52840-MDK-USB-DONGLE", "nRF52840-Dongle-v1"],
+    bootloader: Bootloader::AdafruitUf2 { family_id: UF2_FAMILY_NRF52840, gpregret_magic: 0x57 },
+    app_start: 0x0000_1000,
+    app_end: 0x000A_C000,
+    key_page: 0x000A_C000,
+    // Blue, like the nice!nano's user LED.
+    led: Some(Pin { port: 0, pin: 24, active_low: true }),
+};
+
+pub const ALL: &[BoardProfile] = &[NICENANO, PCA10059, MDK_DONGLE];
 
 pub fn by_name(name: &str) -> Option<&'static BoardProfile> {
     ALL.iter().find(|b| b.name == name)
@@ -100,5 +128,7 @@ mod tests {
             assert!(b.key_page + PAGE_SIZE <= FLASH_SIZE, "{}", b.name);
         }
         assert_eq!(by_board_id("nRF52840-nicenano").unwrap().name, "nicenano");
+        assert_eq!(by_board_id("nRF52840-MDK-USB-DONGLE").unwrap().name, "mdkdongle");
+        assert_eq!(by_board_id("nRF52840-Dongle-v1").unwrap().name, "mdkdongle");
     }
 }

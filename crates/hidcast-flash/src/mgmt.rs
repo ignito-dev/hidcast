@@ -164,6 +164,7 @@ mod tests {
             last_reset: Default::default(),
             flavor: Some(usb::Flavor::Release),
             target_os: None,
+            lf_clock: Some(usb::LfClock::Crystal),
         };
         let mut buf = [0u8; DEVICE_INFO_MAX_LEN];
         let enc = postcard::to_slice(&info, &mut buf).unwrap();

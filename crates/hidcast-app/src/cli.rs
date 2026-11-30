@@ -735,6 +735,10 @@ fn info(s: &SelectArgs, store: &KeyStore) -> Result<()> {
         ),
         None => println!("flavor:   unknown (firmware too old to report it)"),
     }
+    match i.lf_clock {
+        Some(c) => println!("clock:    {}", c.name()),
+        None => println!("clock:    unknown (firmware too old to report it; it uses the internal RC oscillator)"),
+    }
     println!(
         "reset:    {} (RESETREAS 0x{:08x}{})",
         i.last_reset.describe(),

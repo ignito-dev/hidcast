@@ -4,15 +4,21 @@
 
 use hidcast_proto::board::{self, BoardProfile, Bootloader};
 
-#[cfg(all(feature = "board-nicenano", feature = "board-pca10059"))]
+#[cfg(any(
+    all(feature = "board-nicenano", feature = "board-pca10059"),
+    all(feature = "board-nicenano", feature = "board-mdkdongle"),
+    all(feature = "board-pca10059", feature = "board-mdkdongle"),
+))]
 compile_error!("enable only one board-* feature (use --no-default-features)");
 
 #[cfg(feature = "board-nicenano")]
 pub const PROFILE: &BoardProfile = &board::NICENANO;
 #[cfg(all(feature = "board-pca10059", not(feature = "board-nicenano")))]
 pub const PROFILE: &BoardProfile = &board::PCA10059;
+#[cfg(all(feature = "board-mdkdongle", not(any(feature = "board-nicenano", feature = "board-pca10059"))))]
+pub const PROFILE: &BoardProfile = &board::MDK_DONGLE;
 
-#[cfg(not(any(feature = "board-nicenano", feature = "board-pca10059")))]
+#[cfg(not(any(feature = "board-nicenano", feature = "board-pca10059", feature = "board-mdkdongle")))]
 compile_error!("enable one board-* feature");
 
 /// GPREGRET value that makes this board's bootloader stay in DFU/UF2 mode.

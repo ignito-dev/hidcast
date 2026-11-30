@@ -60,6 +60,7 @@ pub fn device_info() -> DeviceInfo {
         last_reset: crate::board::reset_info(),
         flavor: Some(FLAVOR),
         target_os: Some(super::os::target_os()),
+        lf_clock: Some(crate::clock::chosen()),
     }
 }
 
