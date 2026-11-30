@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # Build the receiver firmware and produce a raw .bin per board.
 #
-#   ./build.sh                 # nicenano (default features)
-#   ./build.sh pca10059
-#   ./build.sh nicenano usb-log   # extra features after the board name
-#   FLAVOR=release ./build.sh nicenano   # release: no test-mode, no
+#   ./build.sh                 # mdkdongle
+#   ./build.sh nicenano        # any directory in boards/
+#   ./build.sh mdkdongle usb-log   # extra features after the board name
+#   FLAVOR=release ./build.sh mdkdongle  # release: no test-mode, no
 #                                        # bootloader-anytime, panic -> reset
-#   FLAVOR=release ./build.sh all        # every board: one build per
-#                                        # directory in boards/
+#   FLAVOR=release ./build.sh all        # every supported board (below)
 #
 # Output, in dist/ for a dev build and in dist/release/ for a release build:
 # hidcast-<board>.bin (raw image, starts at the board's app base address
@@ -21,16 +20,20 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-board="${1:-nicenano}"
+# The boards HIDCast supports: what "all" builds, so what packaging and the
+# release workflow bundle. Keep in step with hidcast_proto::board::SUPPORTED:
+# the app's build checks what it bundles against that list, so a board
+# missing here doesn't go unnoticed. The other directories in boards/ still
+# build by name.
+supported=(mdkdongle)
+
+board="${1:-mdkdongle}"
 shift || true
 extra=("$@")
 
-# "all": the directories in boards/ are the board list for packaging and the
-# release workflow. The app's build checks what it bundles against
-# hidcast_proto::board::ALL, so a board missing here doesn't go unnoticed.
 if [[ "${board}" == "all" ]]; then
-  for dir in boards/*/; do
-    bash "./$(basename "$0")" "$(basename "${dir}")" "${extra[@]+"${extra[@]}"}"
+  for b in "${supported[@]}"; do
+    bash "./$(basename "$0")" "${b}" "${extra[@]+"${extra[@]}"}"
   done
   exit 0
 fi
@@ -46,7 +49,8 @@ case "${flavor}" in
   # never deploy a dev build).
   dev) features="board-${board},test-mode,panic-bootloader,bootloader-anytime" ;;
   # Release: none of the above. The bootloader is reachable only over an
-  # authenticated BLE session (`hidcast flash --update` does that) or RST x2.
+  # authenticated BLE session (`hidcast flash --update` does that) or by two
+  # presses of the reset button.
   release) features="board-${board}" ;;
   *) echo "FLAVOR must be dev or release" >&2; exit 2 ;;
 esac

@@ -25,14 +25,16 @@ has its own plan, [IOS_PLAN.md](IOS_PLAN.md).
 
 ## 1. Hardware and key decisions
 
-**Boards.** A board is supported through a profile in `crates/hidcast-proto/src/board.rs`
-(bootloader, flash layout, LED pin) and a `firmware/boards/<name>/memory.x`.
+**Boards.** A board has a profile in `crates/hidcast-proto/src/board.rs` (bootloader, flash
+layout, LED pins, reset control) and a `firmware/boards/<name>/memory.x`. `board::SUPPORTED` lists
+the boards the app bundles firmware for and sets up, and `firmware/build.sh all` builds; for now
+that is one. The others stay in the tree and build by name, and CI builds them.
 
 | Board | Profile | Bootloader | Status |
 |---|---|---|---|
-| nice!nano v2 and clones | `nicenano` | Adafruit UF2 (seen: 0.6.0, with S140 6.1.1 in flash) | Works with macOS and iOS hosts. A Windows laptop (Intel Bluetooth) can't find the tested clone: its 32 MHz crystal runs about 100 ppm fast, which puts the radio about 250 kHz off frequency (§7). |
-| makerdiary nRF52840 MDK USB Dongle | `mdkdongle` | makerdiary UF2 0.7.1 "nosd" | Sets up and runs; set up from a Windows host and controlled a Mac. |
-| Nordic nRF52840 Dongle (PCA10059) | `pca10059` | Nordic Open USB bootloader (Secure DFU over CDC ACM) | Written, not tested on hardware. |
+| makerdiary nRF52840 MDK USB Dongle | `mdkdongle` | makerdiary UF2 0.7.1 "nosd" | **Supported.** Set up from macOS and Windows hosts. RGB status LED, reset button. |
+| nice!nano v2 and clones | `nicenano` | Adafruit UF2 (seen: 0.6.0, with S140 6.1.1 in flash) | Not supported. Works with macOS and iOS hosts, but a Windows laptop (Intel Bluetooth) can't find the tested clone: its 32 MHz crystal runs about 100 ppm fast, which puts the radio about 250 kHz off frequency (§7). |
+| Nordic nRF52840 Dongle (PCA10059) | `pca10059` | Nordic Open USB bootloader (Secure DFU over CDC ACM) | Not supported. Written, not tested on hardware. |
 
 | Topic | Decision | Why |
 |---|---|---|
@@ -40,7 +42,7 @@ has its own plan, [IOS_PLAN.md](IOS_PLAN.md).
 | Firmware stack | **Embassy** (`embassy-nrf` 0.11, `embassy-usb` 0.6) + **TrouBLE** (`trouble-host` 0.8) on **`nrf-sdc`/`nrf-mpsl` 0.4** | Pure-Rust async. Nordic's link-layer controller is linked statically, so the firmware is one application image per board, with no SoftDevice to flash. Where the image starts depends on the board (§3). |
 | Flashing | **A `Flasher` per bootloader.** UF2: the app finds the mounted drive by its `INFO_UF2.TXT` and copies a generated `.uf2` to it. Nordic Open USB bootloader: Secure DFU over the serial port (a port of `nrfdfu-rs`). | No debug probe needed. The bootloader is never overwritten, so a dongle can always be recovered: double-tap RST to GND (UF2), or the RESET button (PCA10059). |
 | Board profiles | One table shared by the firmware and the flasher: bootloader kind, the UF2 `Board-ID`s that identify the board, application start and end, key page address, LED pin. `firmware/build.rs` checks each `memory.x` against it. | Clones vary, and the linker layout must not drift from what the flasher assumes |
-| Firmware distribution | The app bundles the firmware for every board (`include_bytes!`, `crates/hidcast-app/build.rs`). Packaged builds fail unless they bundle release firmware of the current version for every board (§2). | One executable does everything |
+| Firmware distribution | The app bundles the firmware for every supported board (`include_bytes!`, `crates/hidcast-app/build.rs`). Packaged builds fail unless they bundle release firmware of the current version for each of them (§2). | One executable does everything |
 | USB on the target | **Separate HID interfaces**: boot keyboard, boot mouse, consumer + system control, plus a vendor (0xFF) interface for management | Boot protocol works in BIOS/UEFI. Boot drivers can't handle report IDs, so each device gets its own interface. |
 | BLE service | Custom 128-bit GATT service, **not** HID-over-GATT | Otherwise the host OS would claim the dongle as its own keyboard |
 | Security | Application-layer **pre-shared key (PSK)** written with the firmware, then a per-session HKDF key exchange and **ChaCha20-Poly1305** with replay counters. No OS-level BLE pairing. | Cross-platform BLE pairing through btleplug is unreliable. This design treats the radio link as hostile. |
@@ -109,7 +111,17 @@ the key page, so there the app sends the known key again (it needs the key in it
 - `hidcast flash --update` and `hidcast bootloader` try USB first and fall back to Bluetooth.
   They only do this for a dongle on the host's own USB (its `dev_id` is read with `GET_INFO`),
   so the bootloader mounts on the host, not on a target PC.
-- Always available: double-tap RST to GND, or the RESET button.
+- Always available: two pin resets (two presses of the reset button, or two shorts of RST to
+  GND). Within 0.5 s the bootloader's own double reset catches them. Firmware 2.5.0 adds an
+  **update window**: after a pin reset the firmware marks a word of RAM that it keeps out of its
+  linker region (a pin reset clears GPREGRET but not RAM), shows the window on the LED for 3 s
+  and then clears the mark; a pin reset that finds the mark goes to the bootloader. Only a pin
+  reset counts, so a crash or a watchdog reset inside the window does not. Nothing on USB or
+  Bluetooth can cause one.
+- On the MDK dongle the button is P0.18, the chip's reset pin. As shipped it is a plain input,
+  and the bootloader starts when it is held while plugging in. embassy-nrf makes it the reset
+  pin on the firmware's first boot (it writes UICR `PSELRESET`, which only a full UICR erase
+  undoes), so afterwards the button is a reset button and the hold no longer works.
 
 **Firmware flavors.** `firmware/build.sh` makes a *dev* build unless `FLAVOR=release` is set.
 Dev firmware has the USB bootloader request, the panic behaviour above and test requests
@@ -117,7 +129,7 @@ Dev firmware has the USB bootloader request, the panic behaviour above and test 
 left on a target PC. Every image carries a flavor marker, `GET_INFO` reports the flavor, and
 `hidcast flash` warns before writing a dev image. The app's build script warns when a release
 build bundles dev firmware, and with `HIDCAST_REQUIRE_RELEASE_FIRMWARE=1` (set by packaging and
-the release workflow) it fails unless every board in `board::ALL` is bundled as release firmware
+the release workflow) it fails unless every board in `board::SUPPORTED` is bundled as release firmware
 of the version in `firmware/Cargo.toml`.
 
 ---
@@ -315,7 +327,22 @@ after the others.
 
 ### Status LED
 
-One LED, patterns from `firmware/src/led.rs`:
+From `firmware/src/led.rs`. A board with an RGB LED (`rgb_led` in its profile: the MDK dongle)
+breathes in a colour per state, driven by PWM0 at 4 kHz and updated every 20 ms:
+
+| Light | Meaning |
+|---|---|
+| Yellow, slow breathing | No valid key page |
+| Blue, slow breathing | Advertising |
+| Cyan, quick breathing | A central is connected without a session |
+| Green, slow breathing | Session active |
+| Red, slow breathing | Bluetooth not running |
+| Magenta, quick breathing | The update window (3 s after a pin reset) |
+| White, fast blink | Identify (2 s) |
+| Red, fast blink | A failed authentication (0.3 s) |
+
+Every colour is much dimmer while USB is suspended or not configured. A board with a single LED
+blinks patterns instead:
 
 | Pattern | Meaning |
 |---|---|
@@ -323,7 +350,7 @@ One LED, patterns from `firmware/src/led.rs`:
 | Short blip every 2 s | Advertising |
 | Double blink every second | Bluetooth not running, or a central is connected without a session |
 | On, with a short off-blink every 2 s | Session active |
-| Fast blink | Identify (2 s); a 0.3 s burst is a failed authentication |
+| Fast blink | Identify (2 s); a 0.3 s burst is a failed authentication; 3 s is the update window |
 
 ### Compatibility rules
 
@@ -346,8 +373,8 @@ someone plugs them into a host again. So:
   advertisement reveals nothing stable.
 - **No forward secrecy.** Anyone who obtains the PSK can decrypt recorded sessions.
 - **Physical access = key access.** In its bootloader, a dongle serves its flash, key page
-  included, to whatever it is plugged into (`CURRENT.UF2`), and double-tap RST gets there
-  without any software. The debug port is not protected either (§2). A lost dongle's key is
+  included, to whatever it is plugged into (`CURRENT.UF2`), and two presses of the reset
+  button get there without any software. The debug port is not protected either (§2). A lost dongle's key is
   dead: forget it on every host.
 - Release firmware keeps the target PC's software out of the bootloader; dev firmware doesn't
   (§2).

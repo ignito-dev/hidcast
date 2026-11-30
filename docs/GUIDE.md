@@ -34,11 +34,17 @@ Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC
 
 ## Supported dongles
 
+One board is supported for now: the app bundles firmware for it and sets up only it.
+
 | Board | Bootloader | Status |
 |---|---|---|
-| nice!nano / "SuperMini nRF52840" clones (tested: [Annadue nRF52840 board](https://www.amazon.co.uk/dp/B0DGWWZGPD)) | Adafruit UF2 (shows up as a `NICENANO` drive) | ✅ macOS and iOS; ❌ a Windows laptop can't find the tested board: its radio is off frequency (see below) |
-| [GeeekPi / makerdiary nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) | makerdiary UF2 0.7.1 (shows up as a `UF2BOOT` drive; hold the button while plugging in) | ✅ macOS and Windows: set up from the Windows app and controlled a Mac (`mdkdongle`) |
-| Nordic nRF52840 Dongle (PCA10059) | Nordic Open USB bootloader | written, untested |
+| [GeeekPi / makerdiary nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) (`mdkdongle`) | makerdiary UF2 0.7.1 (shows up as a `UF2BOOT` drive) | ✅ supported: set up from macOS and Windows |
+| nice!nano / "SuperMini nRF52840" clones (tested: [Annadue nRF52840 board](https://www.amazon.co.uk/dp/B0DGWWZGPD)) | Adafruit UF2 (`NICENANO` drive) | not supported: works from macOS and iOS, but a Windows laptop can't find the tested board, whose radio is off frequency (see below) |
+| Nordic nRF52840 Dongle (PCA10059) | Nordic Open USB bootloader | not supported: written, never run on hardware |
+
+The firmware for the unsupported boards still builds (`./firmware/build.sh nicenano`), and
+`hidcast flash --board nicenano --firmware <image>` still writes it, for development. The window
+says "Board not supported" for them.
 
 ## Quick start (from source)
 
@@ -54,8 +60,8 @@ rustup target add thumbv7em-none-eabihf && rustup component add llvm-tools
 FLAVOR=release ./firmware/build.sh all
 export HIDCAST_FIRMWARE_DIR=firmware/dist/release
 
-# 2. Plug a dongle into THIS computer. If it doesn't show up as a drive,
-#    short its RST pad to GND twice quickly.
+# 2. Plug a dongle into THIS computer. A new one: hold its button while plugging it in.
+#    One that already runs HIDCast: press its button twice (see "Dongle light and button").
 cargo run -p hidcast-app -- devices
 cargo run -p hidcast-app -- flash --name line3     # generates + stores a key, flashes, verifies
 cargo run -p hidcast-app -- receivers set-layout line3 en-GB   # target keyboard layout
@@ -67,7 +73,7 @@ cargo run -p hidcast-app                           # the app window
 cargo run -p hidcast-app -- connect                # same, terminal only (no macro keys)
 ```
 
-> After each flash macOS shows **"Disk Not Ejected Properly: NICENANO"**. That's expected: the
+> After each flash macOS shows **"Disk Not Ejected Properly: UF2BOOT"**. That's expected: the
 > bootloader restarts the moment the last block arrives, so the drive vanishes without an eject.
 
 > **Don't run `connect` with the dongle plugged into the same computer.** The app would capture
@@ -84,7 +90,7 @@ in `firmware/Cargo.toml`, and when a `--release` build bundles development firmw
 
 ### Working on the firmware
 
-`./firmware/build.sh nicenano` (no `FLAVOR`) makes a development build in `firmware/dist`. With
+`./firmware/build.sh mdkdongle` (no `FLAVOR`) makes a development build in `firmware/dist`. With
 `HIDCAST_FIRMWARE_DIR` unset, `cargo run -p hidcast-app` bundles it. `hidcast flash` takes
 `firmware/dist/hidcast-<board>.bin` (in the current folder, or in the source tree it was built
 from) ahead of the bundled image whenever that file exists, and prints which file it uses and
@@ -226,15 +232,36 @@ The window logs to a file, kept at three files of 2 MB each:
 `-v` logs more detail (`-vv` for everything). The command-line tool logs to the terminal
 (`RUST_LOG` works too).
 
-## Dongle LED
+## Dongle light and button
 
-| Pattern | Meaning |
+The light breathes in a colour that says what the dongle is doing (firmware 2.5.0 or later):
+
+| Light | Meaning |
 |---|---|
-| slow blink | no key: not paired (flash it with `hidcast flash`) |
-| short blip every 2 s | waiting for the app (advertising) |
-| on, off‑blink every 2 s | connected, encrypted session active |
-| double blink | Bluetooth not running (USB only), or something has connected without starting a session |
-| fast | identify (2 s); a short burst means a failed authentication |
+| yellow, slow | not set up: no key yet (set it up in the window, or `hidcast flash`) |
+| blue, slow | set up, waiting for the app |
+| cyan, quick | the app is connecting |
+| green, slow | linked to the app |
+| red, slow | Bluetooth did not start (USB only) |
+| pink, quick | the button was pressed: press it again within 3 seconds for update mode |
+| white, fast blink | identify (2 s) |
+| red, fast blink | a connection was refused (wrong key) |
+
+Every colour is much dimmer while the computer the dongle is plugged into is asleep, off, or
+not a computer (a charger).
+
+**The button** restarts the dongle. Press it again while the light is pink (3 seconds) and the
+dongle starts in update mode instead: it shows up as a `UF2BOOT` drive and the window can write
+firmware and a key to it. Normally you don't need the button: the window and `hidcast flash
+--update` ask a receiver to enter update mode themselves. The button is for when that isn't
+possible, for example for a receiver whose key this computer doesn't have.
+
+- With firmware older than 2.5.0 the two presses must be within half a second.
+- A **new** dongle, before HIDCast is on it, reaches update mode by holding the button while
+  plugging it in. That stops working once HIDCast runs on it: the first start makes the button
+  the chip's reset line, permanently.
+- In update mode a dongle shows its whole memory, key included, to the computer it is plugged
+  into. So do this on your own computer, not on the one you control.
 
 ### If a computer can't find the dongle
 
@@ -275,7 +302,7 @@ the measured error.
   replayed packets are rejected. A key file elsewhere (`--keystore-file PATH`) is also readable
   only by you; its folder keeps the permissions it has, unless HIDCast has to create it.
 - The dongle has no command to change its key; that takes a reflash, which needs physical access.
-- **Physical access = key access.** In its bootloader (double‑tap RST), the dongle's flash, key
+- **Physical access = key access.** In its bootloader (two presses of its button), the dongle's flash, key
   included, is readable over USB by whatever it is plugged into. If a dongle is lost, `hidcast
   receivers forget` it.
 - **Deploy release firmware.** The released apps bundle it, and so does the quick start above
@@ -338,10 +365,10 @@ releasing.
 - **Every firmware change needs a new firmware version.** The app treats a receiver running the
   same version and flavor as up to date, so replacing a key then writes only the key.
 
-- Release firmware for every board (Linux, `FLAVOR=release ./firmware/build.sh all`: one build
-  per folder in `firmware/boards`), bundled into every app build. The workflow sets
-  `HIDCAST_REQUIRE_RELEASE_FIRMWARE=1`, which fails an app build unless it bundles release
-  firmware of the current version for every board.
+- Release firmware for every supported board (Linux, `FLAVOR=release ./firmware/build.sh all`),
+  bundled into every app build. The workflow sets `HIDCAST_REQUIRE_RELEASE_FIRMWARE=1`, which
+  fails an app build unless it bundles release firmware of the current version for every
+  supported board.
 - Windows: the portable `HIDCast-<ver>-windows-x64.exe` and an Inno Setup installer
   (`packaging/windows/hidcast.iss`).
 - macOS: separate `HIDCast-<ver>-macos-arm64.dmg` and `…-macos-x86_64.dmg` (a universal app

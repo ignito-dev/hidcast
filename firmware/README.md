@@ -1,6 +1,6 @@
 # HIDCast receiver firmware
 
-Build: `./build.sh nicenano`, `./build.sh pca10059` or `./build.sh mdkdongle` (extra features after the board, e.g. `usb-log`), or `./build.sh all` for every board that has a folder in `boards/`.
+Build: `./build.sh mdkdongle` (extra features after the board, e.g. `usb-log`), or `./build.sh all` for every supported board, which for now is that one. `./build.sh nicenano` and `./build.sh pca10059` still build the boards that are not supported.
 
 Flavors: without `FLAVOR`, the script makes a development build in `dist/`: it enters the bootloader on a USB request and after a panic, and has the test-typing and fingerprint requests. The computer such a dongle is plugged into can restart it and read its key from the bootloader, so it is for the bench only. `FLAVOR=release ./build.sh all` makes the images to deploy, in `dist/release/`; that is the folder the app's release builds bundle (`HIDCAST_FIRMWARE_DIR`).
 

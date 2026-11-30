@@ -374,7 +374,7 @@ fn devices() -> Result<()> {
         for o in &inv.other_usb {
             println!("  {:04x}:{:04x} {}", o.vid, o.pid, o.product.as_deref().unwrap_or(""));
         }
-        println!("  To flash one, double-tap its RST pad to GND so it mounts as a UF2 drive.");
+        println!("  To flash one, press its button twice quickly (no button: short RST to GND twice) so it mounts as a UF2 drive.");
     }
     Ok(())
 }
@@ -755,7 +755,7 @@ fn enter_bootloader(
     }
     let wait = || {
         wait_for_bootloader(&me, board, &found, Duration::from_secs(15)).map_err(|e| match e {
-            NoBootloader::NotYet => anyhow!("the receiver did not reappear in bootloader mode within 15s; double-tap RST to GND instead"),
+            NoBootloader::NotYet => anyhow!("the receiver did not reappear in bootloader mode within 15s; press its button twice quickly instead"),
             NoBootloader::Other { location } => anyhow!(
                 "a board in bootloader mode appeared at {location}, but it does not identify itself as {}, so it was left \
                  alone. If you are sure it is the receiver, flash it as it is now: `hidcast flash --board NAME`.",
@@ -791,11 +791,11 @@ fn enter_bootloader(
     }
     drop(r);
     let id = dev_id.ok_or_else(|| {
-        anyhow!("the receiver has no key (or its dev_id couldn't be read), so it can't be asked over Bluetooth; double-tap RST to GND instead")
+        anyhow!("the receiver has no key (or its dev_id couldn't be read), so it can't be asked over Bluetooth; press its button twice quickly instead")
     })?;
     let psk = store.psk(id)?.ok_or_else(|| {
         anyhow!(
-            "receiver {} is not in the key store ({}), so it can't be asked over Bluetooth; double-tap RST to GND instead",
+            "receiver {} is not in the key store ({}), so it can't be asked over Bluetooth; press its button twice quickly instead",
             dev_id_hex(id),
             store.describe()
         )

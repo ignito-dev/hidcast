@@ -40,14 +40,24 @@ rather not dig out another keyboard.
 
 Plug a new dongle into your laptop and HIDCast offers to set it up.
 
-### Tested hardware
+### Supported hardware
 
-| Board | Result |
+HIDCast supports one dongle for now, the only one tested from every kind of computer:
+
+**[GeeekPi nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY)** (makerdiary design, UF2 bootloader). Sets up and
+runs from macOS and Windows. Its light shows what it is doing (see the
+[guide](docs/GUIDE.md#dongle-light-and-button)), and its button puts it in update mode.
+
+A new one shows up as a `UF2BOOT` drive when you hold its button while plugging it in. Once
+HIDCast is on it, the button restarts it instead, and two presses put it in update mode.
+
+Two other boards have firmware in the source tree but are not supported, and the app does not set
+them up:
+
+| Board | Why not |
 |---|---|
-| [Annadue nRF52840 Development Board](https://www.amazon.co.uk/dp/B0DGWWZGPD) (nice!nano v2 pinout, UF2 bootloader) | Works when controlling from macOS and from the iPhone app. **A Windows laptop (Intel Bluetooth) can't find it at all.** `hidcast clock-check` shows why: the board's 32 MHz crystal runs about 100 ppm fast, which puts its radio about 250 kHz off frequency, outside Bluetooth's ±150 kHz limit. Apple's radios tolerate that; Intel's doesn't. No firmware can correct it on this chip, and the RC oscillator and 32.768 kHz crystal options made no difference. Avoid this board if a Windows computer will be the controller. |
-| [GeeekPi nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) (makerdiary design, UF2 bootloader) | Sets up and runs. **The Windows laptop that couldn't see the other board finds this one.** Its radio is about 113 kHz off frequency, inside Bluetooth's ±150 kHz limit. Its 32.768 kHz crystal runs about 120 ppm fast, so the firmware uses the internal RC oscillator for timing instead. Controlling from Windows is next to test. It shipped with Nordic's "nRF52 Connectivity" firmware: hold the button while plugging it in to reach the `UF2BOOT` drive. |
-
-Nordic's own nRF52840 Dongle (PCA10059) support is written but untested.
+| [Annadue nRF52840 Development Board](https://www.amazon.co.uk/dp/B0DGWWZGPD) (nice!nano v2 pinout) | Works from macOS and the iPhone app, but **a Windows laptop (Intel Bluetooth) can't find it at all.** `hidcast clock-check` shows why: its 32 MHz crystal runs about 100 ppm fast, which puts its radio about 250 kHz off frequency, outside Bluetooth's ±150 kHz limit. Apple's radios tolerate that; Intel's doesn't. No firmware can correct it on this chip. |
+| Nordic nRF52840 Dongle (PCA10059) | Written, never run on hardware. |
 
 ## Install
 

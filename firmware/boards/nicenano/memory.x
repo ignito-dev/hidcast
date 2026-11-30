@@ -20,5 +20,6 @@
 MEMORY
 {
   FLASH : ORIGIN = 0x00026000, LENGTH = 0x00086000
-  RAM   : ORIGIN = 0x20000008, LENGTH = 0x0003FFF8
+  /* 0x20000008: the update window's mark (src/board.rs), kept out of RAM. */
+  RAM   : ORIGIN = 0x20000010, LENGTH = 0x0003FFF0
 }

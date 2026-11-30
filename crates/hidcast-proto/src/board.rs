@@ -21,6 +21,14 @@ pub struct Pin {
     pub active_low: bool,
 }
 
+/// The three pins of one RGB LED.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RgbLed {
+    pub red: Pin,
+    pub green: Pin,
+    pub blue: Pin,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardProfile {
     /// Short name used in firmware file names and DeviceInfo ("nicenano").
@@ -34,7 +42,23 @@ pub struct BoardProfile {
     pub app_end: u32,
     /// Address of the key page (one 4 KiB page, outside the app image).
     pub key_page: u32,
+    /// A single status LED, used when there is no [`Self::rgb_led`].
     pub led: Option<Pin>,
+    /// An RGB status LED: the firmware shows its state in colour.
+    pub rgb_led: Option<RgbLed>,
+    /// What a person presses to reset the board. The firmware opens its
+    /// update window after a pin reset on every board; this is how to tell
+    /// the user to cause one.
+    pub reset: ResetControl,
+}
+
+/// How a person resets a board by hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetControl {
+    /// A push button wired to the chip's reset pin.
+    Button,
+    /// No button: a reset pad that has to be shorted to ground.
+    Pads,
 }
 
 /// nRF52840 flash is 1 MiB, 4 KiB pages.
@@ -62,6 +86,8 @@ pub const NICENANO: BoardProfile = BoardProfile {
     key_page: 0x000A_C000,
     // Blue user LED on P0.15 (active high) on nice!nano v2; clones may differ.
     led: Some(Pin { port: 0, pin: 15, active_low: false }),
+    rgb_led: None,
+    reset: ResetControl::Pads,
 };
 
 /// Nordic nRF52840 Dongle (PCA10059) with its stock Open USB bootloader.
@@ -75,11 +101,14 @@ pub const PCA10059: BoardProfile = BoardProfile {
     key_page: 0x000D_E000,
     // LD2 blue on P0.12 (active low). LD1 green P0.06, LD2 red P0.08 / green P1.09.
     led: Some(Pin { port: 0, pin: 12, active_low: true }),
+    rgb_led: None,
+    // SW2, the side button.
+    reset: ResetControl::Button,
 };
 
 /// makerdiary nRF52840 MDK USB Dongle (also sold as "GeeekPi nRF52840 MDK USB
 /// Dongle"), hardware v1.1, with makerdiary's UF2 Bootloader 0.7.1 "nosd"
-/// (shipped since July 2023). Not yet tested on hardware.
+/// (shipped since July 2023). Tested: set up from macOS and Windows.
 ///
 /// From makerdiary's published bootloader image, schematic and docs
 /// (github.com/makerdiary/nrf52840-mdk-usb-dongle):
@@ -92,7 +121,13 @@ pub const PCA10059: BoardProfile = BoardProfile {
 ///   0xEA000 in 0.7.x for the nRF52840), so it is writable whichever
 ///   bootloader a dongle shipped with.
 /// - RGB LED, common anode, active low: green P0.22, red P0.23, blue P0.24.
-///   The button is wired to RESET (P0.18): double-tap it for the bootloader.
+/// - The button is on P0.18, the chip's reset pin. As shipped it is a plain
+///   input and the bootloader starts when it is held while plugging in. The
+///   firmware's first boot makes P0.18 the reset pin for good (embassy-nrf
+///   writes UICR PSELRESET), and from then on the button resets the chip:
+///   holding it while plugging in no longer reaches the bootloader. Two
+///   presses do: within 0.5 s (the bootloader's own double reset), or within
+///   the firmware's 3 s update window (firmware 2.5.0).
 /// - A 32.768 kHz crystal (Y2) is fitted. On the board tested it runs about
 ///   120 ppm fast, so the firmware's boot check picks the RC oscillator.
 pub const MDK_DONGLE: BoardProfile = BoardProfile {
@@ -102,11 +137,29 @@ pub const MDK_DONGLE: BoardProfile = BoardProfile {
     app_start: 0x0000_1000,
     app_end: 0x000A_C000,
     key_page: 0x000A_C000,
-    // Blue, like the nice!nano's user LED.
+    // Blue, like the nice!nano's user LED (unused: the RGB LED is).
     led: Some(Pin { port: 0, pin: 24, active_low: true }),
+    rgb_led: Some(RgbLed {
+        red: Pin { port: 0, pin: 23, active_low: true },
+        green: Pin { port: 0, pin: 22, active_low: true },
+        blue: Pin { port: 0, pin: 24, active_low: true },
+    }),
+    reset: ResetControl::Button,
 };
 
+/// Every board the firmware builds for.
 pub const ALL: &[BoardProfile] = &[NICENANO, PCA10059, MDK_DONGLE];
+
+/// The boards HIDCast supports: the app bundles firmware for these and sets
+/// up only these. For now that is the one board tested end to end from every
+/// host. The nice!nano clone tested can't be found by a Windows host (its
+/// radio is off frequency) and the PCA10059 has never been run.
+pub const SUPPORTED: &[BoardProfile] = &[MDK_DONGLE];
+
+/// Is `name` a board in [`SUPPORTED`]?
+pub fn is_supported(name: &str) -> bool {
+    SUPPORTED.iter().any(|b| b.name == name)
+}
 
 pub fn by_name(name: &str) -> Option<&'static BoardProfile> {
     ALL.iter().find(|b| b.name == name)
@@ -131,5 +184,27 @@ mod tests {
         assert_eq!(by_board_id("nRF52840-nicenano").unwrap().name, "nicenano");
         assert_eq!(by_board_id("nRF52840-MDK-USB-DONGLE").unwrap().name, "mdkdongle");
         assert_eq!(by_board_id("nRF52840-Dongle-v1").unwrap().name, "mdkdongle");
+    }
+
+    #[test]
+    fn supported_boards_are_known() {
+        for b in SUPPORTED {
+            assert_eq!(by_name(b.name), Some(b), "{}", b.name);
+            assert!(is_supported(b.name));
+        }
+        assert!(is_supported("mdkdongle"));
+        assert!(!is_supported("nicenano"));
+        assert!(!is_supported("pca10059"));
+        assert!(!is_supported("nope"));
+    }
+
+    #[test]
+    fn an_rgb_led_has_one_polarity() {
+        // The firmware drives the three channels with one polarity.
+        for b in ALL {
+            if let Some(l) = b.rgb_led {
+                assert!(l.red.active_low == l.green.active_low && l.green.active_low == l.blue.active_low, "{}", b.name);
+            }
+        }
     }
 }
