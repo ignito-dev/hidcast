@@ -519,12 +519,7 @@ pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
 /// One `[status]` line per phase for the CLI (grab/release have their own
 /// `==` lines from the controller).
 fn status_line(s: &UiState) -> Option<String> {
-    let b = banner::banner(s);
-    match &s.phase {
-        Phase::Captured | Phase::CommandLayer => None,
-        Phase::AutoReleased { .. } => Some(format!("[status] {}: {}", b.headline, b.body)),
-        _ => Some(format!("[status] {}", b.headline)),
-    }
+    banner::status_text(s).map(|t| format!("[status] {t}"))
 }
 
 // ---------------------------------------------------- desktop controller deps ---

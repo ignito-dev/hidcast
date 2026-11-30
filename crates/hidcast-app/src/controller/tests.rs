@@ -253,7 +253,7 @@ fn searching_to_captured_to_command_to_released() {
     assert!(s.capture.running);
     let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
     assert!(s.link_up);
-    assert_eq!(banner::banner(&s).tone, banner::Tone::Released);
+    assert_eq!(banner::status_text(&s).as_deref(), Some("Connected to bench-1 · released"));
 
     r.be.double_tap_ralt();
     wait(&r.h, "captured", |s| s.phase == Phase::Captured);
@@ -271,7 +271,7 @@ fn searching_to_captured_to_command_to_released() {
 
     r.be.double_tap_ralt();
     let s = wait(&r.h, "command layer", |s| s.phase == Phase::CommandLayer);
-    assert_eq!(banner::banner(&s).tone, banner::Tone::Command);
+    assert!(banner::is_captured(&s.phase), "the command layer is still captured");
 
     r.be.tap(usage::ESCAPE);
     let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
@@ -303,11 +303,11 @@ fn link_drop_auto_releases() {
     r.mock.drop_link();
     let s = wait(&r.h, "link down while captured", |s| !s.link_up);
     assert_eq!(s.phase, Phase::Captured, "still captured during the grace period");
-    assert!(banner::banner(&s).body.contains("link is down"));
+    assert!(copy::link_line(&s).unwrap().contains("link lost"), "{:?}", copy::link_line(&s));
     let s = wait(&r.h, "auto-released", |s| matches!(s.phase, Phase::AutoReleased { .. }));
     let Phase::AutoReleased { reason, .. } = &s.phase else { unreachable!() };
     assert!(reason.contains("link"), "{reason}");
-    assert_eq!(banner::banner(&s).tone, banner::Tone::Warning);
+    assert!(banner::status_text(&s).unwrap().starts_with("Auto-released: "), "{:?}", banner::status_text(&s));
     wait_grabs(&r.be, &[true, false]);
     // The yellow banner times out into "searching".
     wait(&r.h, "searching", |s| s.phase == Phase::Searching);
