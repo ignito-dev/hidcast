@@ -1,7 +1,9 @@
 //! Pure report logic: per-interface pending queues (coalescing), wire
 //! encodings for boot vs report protocol, the release epoch, and the
 //! test-mode character map. No hardware access here: host unit tests live in
-//! `crates/hidcast-proto/tests/firmware_report.rs` (which includes this file).
+//! `crates/hidcast-proto/tests/` (`firmware_*.rs`, which include this file).
+//! What happens to the queues' contents on their way to USB is tracked next
+//! door, in `delivery.rs`.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -27,11 +29,21 @@ impl Protocol {
 /// Orders "release everything" with the command stream.
 ///
 /// Every command is tagged with the epoch current when its source accepted
-/// it (e.g. when a BLE frame was authenticated). Every release-all bumps the
-/// epoch *synchronously*, before clearing the queues, and the dispatcher only
-/// applies commands whose tag is still current. So once a release has
-/// happened (link lost, watchdog, USB reset), nothing accepted before it can
-/// reach USB, however the tasks involved get scheduled.
+/// it (e.g. when a BLE frame was authenticated). Every failsafe release
+/// (link lost, watchdog, USB reset or suspend) bumps the epoch
+/// *synchronously*, before clearing the queues, and the dispatcher only
+/// applies commands whose tag is still current. So a command accepted before
+/// a release can never be queued after it, however the tasks involved get
+/// scheduled.
+///
+/// The epoch covers the commands still on their way to the queues. What was
+/// already queued, including the rest of a mouse movement that is going out
+/// in pieces and the report a writer is waiting to hand to its endpoint, is
+/// dropped by the release itself (`delivery::Outbox::release_all`). Together:
+/// after a release, the next report handed to each endpoint is the
+/// all-released one. The one thing a release cannot take back is a report an
+/// endpoint already holds, waiting for the target to collect it: that one
+/// still goes out, with the all-released report right behind it.
 pub struct Epoch(AtomicU32);
 
 impl Epoch {
@@ -53,11 +65,26 @@ impl Epoch {
     }
 }
 
+// ------------------------------------------------------------------ queues
+
+/// What a queue did with a report, for the delivery accounting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Push {
+    /// No new entry: the report repeats the newest one, or was added to it.
+    Merged,
+    /// A new entry at the back.
+    Queued,
+    /// The queue was full. The report is in, at the cost of a pending one
+    /// that will now never be sent (the number of entries is unchanged).
+    Overflowed,
+}
+
 // ---------------------------------------------------------------- keyboard
 
 /// Pending keyboard snapshots. Order matters (a press/release pair must not
 /// be coalesced away), so this is a FIFO. A snapshot equal to the previous
-/// one is dropped (the host already has that state); on overflow the oldest snapshot goes (the newest state always wins).
+/// one is dropped (the host already has that state); on overflow the oldest
+/// snapshot goes (the newest state always wins).
 pub struct KbQueue {
     q: Deque<KeyboardReport, 32>,
     last: KeyboardReport,
@@ -68,19 +95,25 @@ impl KbQueue {
         Self { q: Deque::new(), last: KeyboardReport::EMPTY }
     }
 
-    pub fn push(&mut self, r: KeyboardReport) {
+    pub fn push(&mut self, r: KeyboardReport) -> Push {
         if r == self.last {
-            return;
+            return Push::Merged;
         }
-        if self.q.is_full() {
+        let full = self.q.is_full();
+        if full {
             self.q.pop_front();
         }
         let _ = self.q.push_back(r);
         self.last = r;
+        if full { Push::Overflowed } else { Push::Queued }
     }
 
     pub fn pop(&mut self) -> Option<KeyboardReport> {
         self.q.pop_front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.q.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -101,6 +134,12 @@ impl KbQueue {
 /// newest pending report (relative deltas add up), so a slow or stalled host
 /// sees one larger move instead of a backlog. Button changes stay separate
 /// so clicks are never lost, except on overflow where the newest state wins.
+///
+/// An entry can be more than one USB report can carry (boot protocol moves
+/// at most 127 counts per report), so the writer takes it out a chunk at a
+/// time with [`pop_chunk`](Self::pop_chunk). The part not sent yet stays
+/// here, where [`release_all`](Self::release_all) drops it with everything
+/// else: a release can interrupt a long drag between any two reports.
 pub struct MouseQueue {
     q: Deque<MouseReport, 16>,
 }
@@ -110,31 +149,47 @@ impl MouseQueue {
         Self { q: Deque::new() }
     }
 
-    pub fn push(&mut self, m: MouseReport) {
+    pub fn push(&mut self, m: MouseReport) -> Push {
         let full = self.q.is_full();
         if let Some(last) = self.q.back_mut() {
             if last.buttons == m.buttons
                 && let Some(merged) = merge(last, &m)
             {
                 *last = merged;
-                return;
+                return Push::Merged;
             }
             if full {
                 *last = merge_saturating(last, &m);
-                return;
+                return Push::Overflowed;
             }
         }
         let _ = self.q.push_back(m);
+        Push::Queued
     }
 
-    pub fn pop(&mut self) -> Option<MouseReport> {
-        self.q.pop_front()
+    /// The next USB report: up to `limit` counts per axis off the oldest
+    /// entry, with its buttons. Wheel and pan go out whole with an entry's
+    /// first chunk. The entry leaves the queue with its last chunk, so a
+    /// button change queued behind a long move goes out after all of it.
+    pub fn pop_chunk(&mut self, limit: i16) -> Option<MouseReport> {
+        let front = self.q.front_mut()?;
+        let chunk = front.take_chunk(limit);
+        if !front.has_motion() {
+            self.q.pop_front();
+        }
+        Some(chunk)
+    }
+
+    pub fn len(&self) -> usize {
+        self.q.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.q.is_empty()
     }
 
+    /// Drop everything pending, the unsent rest of a movement included, and
+    /// queue an all-released report.
     pub fn release_all(&mut self) {
         self.q.clear();
         let _ = self.q.push_back(MOUSE_RELEASED);
@@ -234,28 +289,35 @@ impl CtlQueue {
         Self { q: Deque::new(), last_consumer: 0, last_system: 0 }
     }
 
-    pub fn push(&mut self, r: CtlReport) {
+    pub fn push(&mut self, r: CtlReport) -> Push {
         let dup = match r {
             CtlReport::Consumer(u) => core::mem::replace(&mut self.last_consumer, u) == u,
             CtlReport::System(u) => core::mem::replace(&mut self.last_system, u) == u,
         };
         if dup {
-            return;
+            return Push::Merged;
         }
-        if self.q.is_full() {
+        let full = self.q.is_full();
+        if full {
             self.q.pop_front();
         }
         let _ = self.q.push_back(r);
+        if full { Push::Overflowed } else { Push::Queued }
     }
 
     pub fn pop(&mut self) -> Option<CtlReport> {
         self.q.pop_front()
     }
 
+    pub fn len(&self) -> usize {
+        self.q.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.q.is_empty()
     }
 
+    /// Drop everything pending and queue both all-released reports.
     pub fn release_all(&mut self) {
         self.q.clear();
         let _ = self.q.push_back(CtlReport::Consumer(0));
