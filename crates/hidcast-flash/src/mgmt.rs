@@ -121,7 +121,7 @@ impl Receiver {
     /// ([`Error::Refused`]).
     pub fn get_clock_sample(&self) -> Result<ClockSample> {
         let data = self.dev_in("GET_CLOCK_SAMPLE", request::GET_CLOCK_SAMPLE, CLOCK_SAMPLE_MAX_LEN)?;
-        postcard::from_bytes(&data).map_err(|e| Error::BadDeviceInfo(format!("clock sample: {e} ({} bytes)", data.len())))
+        ClockSample::decode(&data).map_err(|e| Error::BadDeviceInfo(format!("clock sample: {e} ({} bytes)", data.len())))
     }
 
     /// A vendor IN request only dev firmware answers: a stall is
@@ -167,23 +167,37 @@ pub fn decode_device_info(data: &[u8]) -> Result<DeviceInfo> {
 
 /// How fast the receiver's crystal runs relative to the host's clock, in
 /// parts per million (positive = fast), from `(host seconds, counter)`
-/// readings in time order: the least-squares slope of device time against
-/// host time. The counter may wrap (it is a `u32` of microseconds); readings
-/// must be less than one wrap (~71 min) apart. `None` with fewer than two
-/// readings or no time span.
+/// readings in time order. The counter is a `u32` of microseconds and may
+/// wrap; readings must be less than one wrap (~71 min) apart. `None` with
+/// fewer than two readings or no time span.
 pub fn clock_error_ppm(samples: &[(f64, u32)]) -> Option<f64> {
-    let (t0, first) = *samples.first()?;
-    let mut prev = first;
-    let mut dev_us = 0u64;
-    // Device seconds since the first reading, unwrapped.
-    let pts: Vec<(f64, f64)> = samples
-        .iter()
-        .map(|&(t, c)| {
-            dev_us += u64::from(c.wrapping_sub(prev));
-            prev = c;
-            (t - t0, dev_us as f64 / 1e6)
+    let dev = counter_seconds(samples.iter().map(|s| s.1), 1e6, 32);
+    let pts: Vec<(f64, f64)> = samples.iter().zip(dev).map(|(s, d)| (s.0, d)).collect();
+    rate_error_ppm(&pts)
+}
+
+/// Seconds since the first reading of a free-running counter that nominally
+/// counts at `hz` and wraps at `bits` bits, from readings in time order less
+/// than one wrap apart.
+pub fn counter_seconds(counts: impl IntoIterator<Item = u32>, hz: f64, bits: u32) -> Vec<f64> {
+    let mask = if bits >= 32 { u32::MAX } else { (1 << bits) - 1 };
+    let mut prev = None;
+    let mut total = 0u64;
+    counts
+        .into_iter()
+        .map(|c| {
+            total += u64::from(c.wrapping_sub(prev.unwrap_or(c)) & mask);
+            prev = Some(c);
+            total as f64 / hz
         })
-        .collect();
+        .collect()
+}
+
+/// How fast one clock runs relative to another, in parts per million
+/// (positive = fast), from `(reference seconds, measured seconds)` readings:
+/// the least-squares slope of measured against reference time. `None` with
+/// fewer than two readings or no time span.
+pub fn rate_error_ppm(pts: &[(f64, f64)]) -> Option<f64> {
     let n = pts.len() as f64;
     let mean_x = pts.iter().map(|p| p.0).sum::<f64>() / n;
     let mean_y = pts.iter().map(|p| p.1).sum::<f64>() / n;
@@ -221,6 +235,18 @@ mod tests {
         assert_eq!(clock_error_ppm(&[]), None);
         assert_eq!(clock_error_ppm(&[(0.0, 5)]), None);
         assert_eq!(clock_error_ppm(&[(1.0, 5), (1.0, 9)]), None);
+    }
+
+    #[test]
+    fn low_frequency_counter_wraps_at_24_bits() {
+        // 32.768 kHz counter, 40 ppm slow, read every 0.25 s across a wrap.
+        let start = (1u32 << 24) - 100_000;
+        let host: Vec<f64> = (0..=120).map(|i| f64::from(i) * 0.25).collect();
+        let counts = host.iter().map(|t| (start + (t * 32_768.0 * (1.0 - 40e-6)).round() as u32) & 0x00FF_FFFF);
+        let dev = counter_seconds(counts, 32_768.0, 24);
+        let pts: Vec<(f64, f64)> = host.iter().copied().zip(dev).collect();
+        let got = rate_error_ppm(&pts).unwrap();
+        assert!((got + 40.0).abs() < 2.0, "{got}");
     }
 
     #[test]

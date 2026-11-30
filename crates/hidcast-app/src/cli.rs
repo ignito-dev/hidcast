@@ -52,10 +52,11 @@ pub enum Cmd {
     /// plugged into this computer recorded (dev firmware only), to tune the
     /// target OS classifier.
     OsFingerprint(SelectArgs),
-    /// Development: measure the 32 MHz crystal of the receiver plugged into
-    /// this computer against this computer's clock (dev firmware only). The
-    /// radio's frequency comes from that crystal: too far off and some
-    /// computers can't hear the receiver at all.
+    /// Development: measure both clocks of the receiver plugged into this
+    /// computer against this computer's clock (dev firmware only): the
+    /// 32 MHz crystal the radio's frequency comes from (too far off and some
+    /// computers can't hear the receiver at all), and the 32.768 kHz clock
+    /// Bluetooth takes its timing from.
     ClockCheck {
         /// How long to measure for; longer is more precise.
         #[arg(long, default_value_t = 30)]
@@ -733,19 +734,18 @@ fn os_fingerprint(s: &SelectArgs) -> Result<()> {
     Ok(())
 }
 
-/// Read the receiver's crystal-driven counter for `seconds` and compare its
-/// rate with this computer's clocks.
+/// Read the receiver's two clock counters for `seconds` and compare their
+/// rates with this computer's clocks and with each other.
 fn clock_check(s: &SelectArgs, seconds: u64) -> Result<()> {
-    use hidcast_flash::mgmt::clock_error_ppm;
-    use hidcast_proto::usb::{BLE_MAX_CARRIER_OFFSET_KHZ, BLE_MID_CARRIER_MHZ};
+    use hidcast_flash::mgmt::{counter_seconds, rate_error_ppm};
+    use hidcast_proto::usb::{ClockSample, BLE_MAX_CARRIER_OFFSET_KHZ, BLE_MID_CARRIER_MHZ, LF_COUNTER_BITS, LF_HZ};
     use std::time::{Instant, SystemTime};
 
     let r = Receiver::open(s.serial.as_deref())?;
     let span = Duration::from_secs(seconds.max(5));
-    eprintln!("Measuring the receiver's 32 MHz crystal for {} s...", span.as_secs());
-    // (monotonic seconds, wall-clock seconds, request round trip, counter).
-    let mut raw: Vec<(f64, f64, f64, u32)> = Vec::new();
-    let mut on_crystal = true;
+    eprintln!("Measuring the receiver's clocks for {} s...", span.as_secs());
+    // (monotonic seconds, wall-clock seconds, request round trip, sample).
+    let mut raw: Vec<(f64, f64, f64, ClockSample)> = Vec::new();
     let (start, wall_start) = (Instant::now(), SystemTime::now());
     while start.elapsed() < span {
         let (before, wall_before) = (Instant::now(), SystemTime::now());
@@ -754,14 +754,13 @@ fn clock_check(s: &SelectArgs, seconds: u64) -> Result<()> {
                 "the receiver refused: its firmware has no clock check (dev firmware built from this version does: \
                  `./firmware/build.sh`, then `hidcast flash --update`)"
             ),
-            other => other.context("reading the receiver's counter")?,
+            other => other.context("reading the receiver's counters")?,
         };
         let rtt = before.elapsed().as_secs_f64();
         // The receiver samples somewhere inside the request: use its middle.
         let mono = before.duration_since(start).as_secs_f64() + rtt / 2.0;
         let wall = wall_before.duration_since(wall_start).map(|d| d.as_secs_f64()).unwrap_or(f64::NAN) + rtt / 2.0;
-        on_crystal &= c.crystal;
-        raw.push((mono, wall, rtt, c.micros));
+        raw.push((mono, wall, rtt, c));
         std::thread::sleep(Duration::from_millis(100));
     }
     // Requests that took unusually long have the least certain timing.
@@ -769,19 +768,29 @@ fn clock_check(s: &SelectArgs, seconds: u64) -> Result<()> {
     rtts.sort_by(f64::total_cmp);
     let limit = rtts[rtts.len() / 2] * 2.0;
     raw.retain(|x| x.2 <= limit);
-    let mono: Vec<(f64, u32)> = raw.iter().map(|x| (x.0, x.3)).collect();
-    let wall: Vec<(f64, u32)> = raw.iter().filter(|x| x.1.is_finite()).map(|x| (x.1, x.3)).collect();
-    let ppm = clock_error_ppm(&mono).ok_or_else(|| anyhow!("not enough readings"))?;
-    let khz = ppm * BLE_MID_CARRIER_MHZ / 1000.0;
+    println!("readings:        {} over {:.0} s", raw.len(), span.as_secs_f64());
+    println!("note:            a computer's own clock is typically within about ±20 ppm");
 
-    println!("readings:        {} over {:.0} s", mono.len(), span.as_secs_f64());
-    println!("clock source:    {}", if on_crystal { "32 MHz crystal" } else { "NOT the crystal (internal RC oscillator)" });
-    println!("crystal error:   {ppm:+.0} ppm against this computer's clock");
-    if let Some(w) = clock_error_ppm(&wall) {
+    // Each clock's seconds since the first reading, against the host's.
+    let hf = counter_seconds(raw.iter().map(|x| x.3.micros), 1e6, 32);
+    let against = |dev: &[f64], wall: bool| {
+        let pts: Vec<(f64, f64)> =
+            raw.iter().zip(dev).map(|(x, d)| (if wall { x.1 } else { x.0 }, *d)).filter(|p| p.0.is_finite()).collect();
+        rate_error_ppm(&pts)
+    };
+
+    // The 32 MHz crystal: the radio's frequency.
+    let on_crystal = raw.iter().all(|x| x.3.crystal);
+    let ppm = against(&hf, false).ok_or_else(|| anyhow!("not enough readings"))?;
+    let khz = ppm * BLE_MID_CARRIER_MHZ / 1000.0;
+    println!();
+    println!("Radio frequency clock (sets the frequency the radio transmits on)");
+    println!("  source:        {}", if on_crystal { "32 MHz crystal" } else { "NOT the crystal (internal RC oscillator)" });
+    println!("  error:         {ppm:+.0} ppm against this computer's clock");
+    if let Some(w) = against(&hf, true) {
         println!("                 {w:+.0} ppm against its network-synchronised time");
     }
-    println!("radio offset:    about {khz:+.0} kHz at 2.44 GHz (Bluetooth LE allows ±{BLE_MAX_CARRIER_OFFSET_KHZ:.0} kHz)");
-    println!("note:            a computer's own clock is typically within about ±20 ppm (±50 kHz here)");
+    println!("  radio offset:  about {khz:+.0} kHz at 2.44 GHz (Bluetooth LE allows ±{BLE_MAX_CARRIER_OFFSET_KHZ:.0} kHz)");
     let verdict = if !on_crystal {
         "the radio is not running from the crystal: firmware fault"
     } else if khz.abs() > BLE_MAX_CARRIER_OFFSET_KHZ {
@@ -791,7 +800,43 @@ fn clock_check(s: &SelectArgs, seconds: u64) -> Result<()> {
     } else {
         "within tolerance: the crystal is not the problem"
     };
-    println!("verdict:         {verdict}");
+    println!("  verdict:       {verdict}");
+
+    // The low-frequency clock: when Bluetooth's radio events happen.
+    println!();
+    println!("Timing clock (sets when Bluetooth transmits and listens)");
+    if raw.iter().any(|x| x.3.lf.is_none()) {
+        println!("  not reported: this firmware is too old (update it to measure this clock)");
+        return Ok(());
+    }
+    let lf_samples: Vec<_> = raw.iter().filter_map(|x| x.3.lf).collect();
+    let lf_crystal = lf_samples.iter().all(|l| l.crystal);
+    // What the firmware tells the other side to expect (see firmware `ble::lfclk_cfg`).
+    let declared = if lf_crystal { 50.0 } else { 500.0 };
+    let lf = counter_seconds(lf_samples.iter().map(|l| l.ticks), LF_HZ, LF_COUNTER_BITS);
+    let lf_ppm = against(&lf, false).ok_or_else(|| anyhow!("not enough readings"))?;
+    println!("  source:        {}", if lf_crystal { "32.768 kHz crystal" } else { "internal RC oscillator (no crystal in use)" });
+    println!("  error:         {lf_ppm:+.0} ppm against this computer's clock (the firmware promises ±{declared:.0} ppm)");
+    if let Some(w) = against(&lf, true) {
+        println!("                 {w:+.0} ppm against its network-synchronised time");
+    }
+    let verdict = if lf_ppm.abs() > declared + 20.0 {
+        "OUT OF TOLERANCE: worse than the firmware promises"
+    } else if lf_ppm.abs() > declared - 20.0 {
+        "marginal: close to what the firmware promises; repeat on another computer to be sure"
+    } else {
+        "within tolerance"
+    };
+    println!("  verdict:       {verdict}");
+
+    // The two clocks against each other, measured on the board: this
+    // computer's clock and USB timing play no part.
+    let pts: Vec<(f64, f64)> = lf.iter().copied().zip(hf.iter().copied()).collect();
+    if let Some(rel) = rate_error_ppm(&pts) {
+        println!();
+        println!("Cross-check:     the radio frequency clock runs {rel:+.0} ppm against the timing clock");
+        println!("                 (compared on the receiver itself, so this computer's clock plays no part)");
+    }
     Ok(())
 }
 
