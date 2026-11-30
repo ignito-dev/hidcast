@@ -51,10 +51,6 @@ pub mod request {
     pub const GET_CLOCK_SAMPLE: u8 = 0x12;
 }
 
-/// No longer used by the firmware (the 30 s plug-in window reopened on
-/// every power cycle, which the target PC controls). Kept for older code.
-pub const ENTER_BOOTLOADER_WINDOW_MS: u32 = 30_000;
-
 /// Firmware build flavor, see `firmware/build.sh`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Flavor {

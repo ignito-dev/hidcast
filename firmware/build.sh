@@ -6,18 +6,38 @@
 #   ./build.sh nicenano usb-log   # extra features after the board name
 #   FLAVOR=release ./build.sh nicenano   # release: no test-mode, no
 #                                        # bootloader-anytime, panic -> reset
+#   FLAVOR=release ./build.sh all        # every board: one build per
+#                                        # directory in boards/
 #
-# Output: dist/hidcast-<board>.bin (raw image, starts at the board's app base
-# address printed below), the ELF, dist/hidcast-<board>.flavor ("dev" or
-# "release", read by `hidcast flash` to warn about dev images) and
-# dist/hidcast-<board>.version (e.g. "0.1.0", embedded by the app). The host
-# flasher wraps the .bin into UF2 / DFU packages and appends the key page.
+# Output, in dist/ for a dev build and in dist/release/ for a release build:
+# hidcast-<board>.bin (raw image, starts at the board's app base address
+# printed below), the ELF, hidcast-<board>.flavor ("dev" or "release", read
+# by `hidcast flash` to warn about dev images) and hidcast-<board>.version
+# (e.g. "0.1.0", embedded by the app). The host flasher wraps the .bin into
+# UF2 / DFU packages and appends the key page.
+#
+# Only release builds are for receivers that get plugged into another
+# computer; see the flavors below.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 board="${1:-nicenano}"
 shift || true
 extra=("$@")
+
+# "all": the directories in boards/ are the board list for packaging and the
+# release workflow. The app's build checks what it bundles against
+# hidcast_proto::board::ALL, so a board missing here doesn't go unnoticed.
+if [[ "${board}" == "all" ]]; then
+  for dir in boards/*/; do
+    bash "./$(basename "$0")" "$(basename "${dir}")" "${extra[@]+"${extra[@]}"}"
+  done
+  exit 0
+fi
+[[ -d "boards/${board}" ]] || {
+  echo "unknown board '${board}'; boards: $(cd boards && echo *) (or 'all')" >&2
+  exit 2
+}
 
 flavor="${FLAVOR:-dev}"
 case "${flavor}" in

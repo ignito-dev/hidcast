@@ -4,8 +4,9 @@
 # Bluetooth grants to the bundle + signature, so they survive rebuilds
 # (unlike `cargo run`, where the grants belong to your terminal).
 #
-#   scripts/run-app.sh            # debug build
-#   RELEASE=1 scripts/run-app.sh  # release build
+#   scripts/run-app.sh            # debug build, bundles nicenano dev firmware
+#   RELEASE=1 scripts/run-app.sh  # release build, bundles release firmware
+#                                 # for every board
 #
 # Signing identity, first match wins:
 #   $HIDCAST_SIGN_IDENTITY
@@ -18,9 +19,16 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
 profile=debug; flags=()
-[[ "${RELEASE:-}" == 1 ]] && { profile=release; flags=(--release); }
+firmware=(./firmware/build.sh nicenano)
+if [[ "${RELEASE:-}" == 1 ]]; then
+  profile=release; flags=(--release)
+  # Dev firmware is for the debug loop only (see firmware/build.sh): a
+  # release build of the app gets release firmware.
+  firmware=(env FLAVOR=release ./firmware/build.sh all)
+  export HIDCAST_FIRMWARE_DIR="$root/firmware/dist/release"
+fi
 
-./firmware/build.sh nicenano >/dev/null 2>&1 || echo "note: firmware build failed; the app keeps any firmware already in firmware/dist"
+"${firmware[@]}" >/dev/null 2>&1 || echo "note: firmware build failed; the app keeps any firmware it finds already built"
 cargo build -q "${flags[@]+"${flags[@]}"}" -p hidcast-app
 
 identity="${HIDCAST_SIGN_IDENTITY:-}"
