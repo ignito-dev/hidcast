@@ -227,6 +227,19 @@ fn wait(h: &ControllerHandle, what: &str, pred: impl Fn(&UiState) -> bool) -> Ui
     }
 }
 
+/// The link sends frames on its own thread, after the UI state already
+/// changed, so wait for `ReleaseAll` to reach the receiver (a busy test
+/// runner can take a moment).
+fn wait_release_all(m: &MockReceiver) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !m.received().contains(&HostMsg::ReleaseAll) {
+        if Instant::now() > end {
+            panic!("timed out waiting for ReleaseAll; received: {:?}", m.received());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn keyboards(m: &MockReceiver) -> Vec<hidcast_proto::hid::KeyboardReport> {
     m.received().into_iter().filter_map(|m| if let HostMsg::Keyboard(r) = m { Some(r) } else { None }).collect()
 }
@@ -264,7 +277,7 @@ fn searching_to_captured_to_command_to_released() {
     let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
     assert!(!matches!(s.phase, Phase::AutoReleased { .. }));
     wait_grabs(&r.be, &[true, false]);
-    assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
+    wait_release_all(&r.mock);
 }
 
 #[test]
@@ -388,7 +401,7 @@ fn shutdown_releases_and_stops_backend() {
     r.h.shutdown();
     wait_grabs(&r.be, &[true, false]);
     assert!(*r.be.stopped.lock().unwrap());
-    assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
+    wait_release_all(&r.mock);
     assert!(watch.borrow_and_update().stopped);
 }
 
@@ -443,7 +456,7 @@ fn wait_running(r: &Rig) {
 /// After the job ends nothing may press a key any more.
 fn assert_stopped_sending(r: &Rig) {
     wait(&r.h, "macro cancelled", |s| s.macro_progress.is_none());
-    assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
+    wait_release_all(&r.mock);
     r.mock.clear_log();
     std::thread::sleep(Duration::from_millis(300));
     let pressed: Vec<_> = keyboards(&r.mock).into_iter().filter(|k| k.modifiers != 0 || k.keys[0] != 0).collect();
@@ -1191,7 +1204,7 @@ fn typing_reports_progress_and_stops_mid_text() {
     assert!(s.macro_progress.is_none(), "typing has its own progress");
     r.h.send(UiCommand::CancelMacro);
     wait(&r.h, "stopped", |s| s.typing.is_none());
-    assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
+    wait_release_all(&r.mock);
     let typed = presses(&r.mock).len();
     assert!(typed < 3000, "stopped early ({typed})");
     r.mock.clear_log();
@@ -1213,7 +1226,7 @@ fn emergency_release_stops_typing() {
     r.be.key(usage::LEFT_SHIFT, false);
     r.be.key(usage::RIGHT_SHIFT, false);
     wait(&r.h, "typing stopped", |s| s.typing.is_none());
-    assert!(r.mock.received().contains(&HostMsg::ReleaseAll));
+    wait_release_all(&r.mock);
 }
 
 #[test]
