@@ -182,9 +182,15 @@ Held mouse buttons, sticky modifiers and running jobs show as chips, each with a
 **M1 so far** (iPhone 17 Pro, iOS 27, release firmware 2.2.0 on the nice!nano clone): connects
 with a key entered by hand; Bluetooth connect about 1.1 s, key check 60 ms; 244 bytes per write;
 20 frames/s while idle (the 50 ms heartbeat); target OS, USB state and signal strength show.
-Still to check: Identify, lock LEDs following Caps Lock, typing, the pointer test's frames per
-second, and the kill-the-app release. iOS doesn't expose the connection interval, so that has to
-be read on the receiver.
+Identify, typing and the pointer test work. Caps Lock didn't reach the Mac: macOS ignores taps
+shorter than about 80 ms, so 2.2.1 holds any chord with Caps Lock for at least 150 ms. That is
+verified from the desktop app but not yet from the phone.
+
+**Still to test on the phone** (paused, to continue later): Caps Lock and the lock LEDs following
+it, on a build with the 2.2.1+ core; the pointer test's frames per second; and the kill-the-app
+release. iOS doesn't expose the connection interval, so that has to be read on the receiver.
+
+**Known bug:** the receiver reports a Mac target as "iPadOS/iOS" (see the guide's known issues).
 
 ## 5. Risks and open questions
 

@@ -17,17 +17,26 @@ See [PLAN.md](../PLAN.md) for the design, the security model and the roadmap.
 
 ## Status
 
-Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC, and an iPhone
-(test app, see [IOS_PLAN.md](../IOS_PLAN.md)) → dongle → Mac.
-- Windows and Linux hosts compile but are untested.
+Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC, Windows host
+(2.3.0 CI build) → MDK dongle → Mac, and an iPhone (test app, see [IOS_PLAN.md](../IOS_PLAN.md))
+→ dongle → Mac.
+- Linux hosts compile but are untested.
 - The Nordic PCA10059 dongle flash path is untested.
+
+### Known issues
+
+- **A Mac target is detected as "iPadOS/iOS".** The receiver's USB fingerprinting misreads macOS
+  (seen on macOS 27 with both tested dongles). Control still works; until it's fixed, set
+  "Target computer" to macOS by hand if shortcuts come out wrong.
+- **The iPhone test app's remaining checks are outstanding** (Caps Lock from the phone, pointer
+  frames per second, kill-the-app release); see [IOS_PLAN.md](../IOS_PLAN.md).
 
 ## Supported dongles
 
 | Board | Bootloader | Status |
 |---|---|---|
 | nice!nano / "SuperMini nRF52840" clones (tested: [Annadue nRF52840 board](https://www.amazon.co.uk/dp/B0DGWWZGPD)) | Adafruit UF2 (shows up as a `NICENANO` drive) | ✅ macOS and iOS; ❌ a Windows laptop can't find the tested board: its radio is off frequency (see below) |
-| [GeeekPi / makerdiary nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) | makerdiary UF2 0.7.1 (shows up as a `UF2BOOT` drive; hold the button while plugging in) | ✅ sets up and advertises; a Windows laptop finds it (`mdkdongle`) |
+| [GeeekPi / makerdiary nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) | makerdiary UF2 0.7.1 (shows up as a `UF2BOOT` drive; hold the button while plugging in) | ✅ macOS and Windows: set up from the Windows app and controlled a Mac (`mdkdongle`) |
 | Nordic nRF52840 Dongle (PCA10059) | Nordic Open USB bootloader | written, untested |
 
 ## Quick start (from source)
