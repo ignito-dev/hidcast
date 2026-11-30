@@ -17,6 +17,8 @@ const PSK: [u8; 32] = [0x42; 32];
 struct Receiver {
     dev: DeviceEndpoint,
     got: Vec<HostMsg>,
+    /// Every frame the platform wrote, handshake included.
+    frames: usize,
     ack_syncs: bool,
     silent: bool,
     nonce: u8,
@@ -24,10 +26,11 @@ struct Receiver {
 
 impl Receiver {
     fn new(key: KeyPage) -> Self {
-        Self { dev: DeviceEndpoint::new(Some(key)), got: vec![], ack_syncs: true, silent: false, nonce: 0 }
+        Self { dev: DeviceEndpoint::new(Some(key)), got: vec![], frames: 0, ack_syncs: true, silent: false, nonce: 0 }
     }
 
     fn deliver(&mut self, frame: &[u8]) -> Vec<Vec<u8>> {
+        self.frames += 1;
         if self.silent {
             return vec![];
         }
@@ -575,6 +578,150 @@ fn shutdown_releases_then_closes_without_reconnect() {
     s.run(20);
     assert_eq!(s.rx.got.last(), Some(&HostMsg::ReleaseAll));
     assert_eq!(s.disconnected(), [(EndReason::Closed, None, false)]);
+}
+
+const CLOSED: Event = Event::Disconnected { reason: EndReason::Closed, reconnect_in_ms: None, rescan: false };
+
+#[test]
+fn shutdown_with_nothing_connected_cancels_the_attempt_and_reports_once() {
+    let mut s = Sim::new();
+    // The platform is scanning or connecting; the driver has no connection.
+    s.d.shutdown();
+    s.step();
+    assert_eq!(s.take_events(), [Event::CloseConnection, CLOSED]);
+
+    // Again (say, the app also goes to the background): nothing new.
+    s.d.shutdown();
+    s.step();
+    assert_eq!(s.take_events(), []);
+
+    // The attempt completes anyway: it is closed, without a second report.
+    s.connect();
+    assert_eq!(s.take_events(), [Event::CloseConnection]);
+    assert_eq!((s.rx.frames, s.connected, s.d.is_active()), (0, false, false));
+
+    // Or it fails, or the platform reports the cancelled attempt as ended.
+    s.d.on_connect_failed(s.now, "cancelled");
+    s.d.on_disconnected(s.now);
+    s.step();
+    assert_eq!(s.take_events(), []);
+}
+
+#[test]
+fn start_after_shutdown_allows_a_session_again() {
+    let mut s = Sim::new();
+    s.connect();
+    s.d.key_down(HidKey::Keyboard(usage::LEFT_SHIFT));
+    s.run(10);
+    s.d.shutdown();
+    s.run(20);
+    assert_eq!(s.disconnected(), [(EndReason::Closed, None, false)]);
+    s.take_events();
+    s.rx.got.clear();
+    s.rx.frames = 0;
+
+    // Without `start`, a connection is turned away.
+    s.connect();
+    assert_eq!((s.rx.frames, s.d.is_active()), (0, false));
+    assert_eq!(s.take_events(), [Event::CloseConnection]);
+
+    s.d.start();
+    s.connect();
+    assert!(s.d.is_active());
+    assert!(s.take_events().contains(&Event::Active));
+    // Shutdown forgot what was held, and its ReleaseAll isn't left over.
+    assert!(s.rx.keyboard().is_empty(), "{:?}", s.rx.got);
+    assert_eq!(s.rx.count(|m| *m == HostMsg::ReleaseAll), 0);
+
+    // The new session reconnects like any other.
+    s.drop_link();
+    assert_eq!(s.disconnected(), [(EndReason::LinkLost, Some(250), false)]);
+}
+
+#[test]
+fn start_begins_the_backoff_and_the_reject_count_afresh() {
+    let mut s = Sim::with(DriverConfig::new(ID, PSK), KeyPage { dev_id: ID + 1, psk: PSK });
+    for _ in 0..2 {
+        s.connect();
+        s.run(10);
+    }
+    for _ in 0..3 {
+        s.d.on_connect_failed(s.now, "timed out");
+    }
+    s.step();
+    assert_eq!(s.disconnected().last().unwrap().1, Some(4_000));
+    s.d.shutdown();
+    s.step();
+    s.take_events();
+
+    s.d.start();
+    s.d.on_connect_failed(s.now, "timed out");
+    s.step();
+    assert_eq!(s.take_events(), [Event::Disconnected {
+        reason: EndReason::ConnectFailed("timed out".into()),
+        reconnect_in_ms: Some(250),
+        rescan: true,
+    }]);
+    // Two rejections before the shutdown don't count towards giving up.
+    for _ in 0..3 {
+        s.connect();
+        s.run(10);
+    }
+    assert_eq!(s.disconnected().iter().map(|(_, w, _)| *w).collect::<Vec<_>>(), [Some(2_000), Some(2_000), None]);
+}
+
+/// `start` is for ending a shutdown. A platform that calls it before every
+/// attempt must not thereby undo the limit on rejections.
+#[test]
+fn start_without_a_shutdown_changes_nothing() {
+    let mut s = Sim::with(DriverConfig::new(ID, PSK), KeyPage { dev_id: ID + 1, psk: PSK });
+    for _ in 0..4 {
+        s.d.start();
+        s.connect();
+        s.run(10);
+    }
+    assert_eq!(
+        s.disconnected().iter().map(|(_, w, _)| *w).collect::<Vec<_>>(),
+        [Some(2_000), Some(2_000), None, None]
+    );
+}
+
+/// Disconnect and Connect tapped in quick succession, before the shutdown
+/// has written its ReleaseAll: the session simply goes on.
+#[test]
+fn start_before_the_connection_was_closed_keeps_the_session() {
+    let mut s = Sim::new();
+    s.connect();
+    s.take_events();
+    s.rx.got.clear();
+    s.d.shutdown();
+    s.d.start();
+    s.run(100);
+    assert!(s.d.is_active());
+    assert_eq!(s.rx.count(|m| *m == HostMsg::ReleaseAll), 1);
+    assert_eq!(s.take_events(), []);
+}
+
+/// The user shuts down while the driver waits for the platform to close a
+/// connection that failed its handshake: one report, and no reconnect.
+#[test]
+fn shutdown_while_a_failed_connection_is_closing_stops_the_retries() {
+    let mut s = Sim::new();
+    s.rx.silent = true;
+    s.connected = true;
+    s.d.on_connected(s.now);
+    s.now += 3_100;
+    s.d.tick(s.now); // handshake timeout: CloseConnection is queued
+    s.d.shutdown();
+    s.step();
+    assert_eq!(s.take_events(), [Event::CloseConnection, Event::Disconnected {
+        reason: EndReason::HandshakeTimeout,
+        reconnect_in_ms: None,
+        rescan: true,
+    }]);
+    s.d.on_disconnected(s.now);
+    s.step();
+    assert_eq!(s.take_events(), []);
 }
 
 #[test]

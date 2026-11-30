@@ -157,6 +157,13 @@ impl MouseHandle {
         lock(&self.0.acc).is_pending()
     }
 
+    /// A button change is pending, not just motion (see
+    /// [`MouseAccumulator::has_button_change`]): the link sends it ahead of
+    /// a key pressed after it, where motion alone can wait.
+    pub fn has_button_change(&self) -> bool {
+        lock(&self.0.acc).has_button_change()
+    }
+
     /// Currently held buttons.
     pub fn buttons(&self) -> u8 {
         lock(&self.0.acc).buttons()
