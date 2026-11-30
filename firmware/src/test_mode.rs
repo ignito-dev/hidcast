@@ -1,7 +1,8 @@
 //! Bring-up test mode (feature `test-mode`): on the vendor TEST_TYPE request
 //! the receiver types "HIDCast OK" + Enter, and with wValue=1 also moves the
-//! mouse in a small square. Goes through the normal `HID_CMDS` path, so it
-//! exercises exactly what the BLE link will use.
+//! mouse in a small square. Goes through the normal `HID_CMDS` path, the one
+//! the BLE session uses, so it exercises the same queues and writers without
+//! needing a link.
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
