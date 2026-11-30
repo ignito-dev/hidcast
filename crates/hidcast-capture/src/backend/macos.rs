@@ -25,6 +25,7 @@ type CFRunLoopRef = *mut c_void;
 type CFMachPortRef = *mut c_void;
 type CFRunLoopSourceRef = *mut c_void;
 type CGEventRef = *mut c_void;
+type CFDataRef = *const c_void;
 type TapCallback = unsafe extern "C" fn(*mut c_void, u32, CGEventRef, *mut c_void) -> CGEventRef;
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -39,6 +40,8 @@ unsafe extern "C" {
     fn CFMachPortCreateRunLoopSource(alloc: CFTypeRef, port: CFMachPortRef, order: isize) -> CFRunLoopSourceRef;
     fn CFMachPortInvalidate(port: CFMachPortRef);
     fn CFRelease(cf: CFTypeRef);
+    fn CFDataGetBytePtr(data: CFDataRef) -> *const u8;
+    fn CFDataGetLength(data: CFDataRef) -> isize;
     static kCFBooleanTrue: CFTypeRef;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
@@ -66,6 +69,7 @@ unsafe extern "C" {
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventGetDoubleValueField(event: CGEventRef, field: u32) -> f64;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
+    fn CGEventCreateData(alloc: CFTypeRef, event: CGEventRef) -> CFDataRef;
     fn CGPreflightListenEventAccess() -> bool;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
     fn CGMainDisplayID() -> u32;
@@ -85,8 +89,9 @@ unsafe extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
 }
 
-// Minimal Objective-C runtime access for NSEvent (media keys, scroll
-// direction). AppKit must be loaded for the NSEvent class to exist.
+// Minimal Objective-C runtime access for NSEvent (scroll direction only;
+// see `system_defined` for why media keys don't go through it). AppKit must
+// be loaded for the NSEvent class to exist.
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
 #[link(name = "objc")]
@@ -251,8 +256,6 @@ struct TapCtx {
 struct Objc {
     nsevent: *mut c_void,
     sel_event_with_cg: *mut c_void,
-    sel_subtype: *mut c_void,
-    sel_data1: *mut c_void,
     sel_inverted: *mut c_void,
 }
 
@@ -266,8 +269,6 @@ impl Objc {
             Some(Self {
                 nsevent,
                 sel_event_with_cg: sel_registerName(c"eventWithCGEvent:".as_ptr()),
-                sel_subtype: sel_registerName(c"subtype".as_ptr()),
-                sel_data1: sel_registerName(c"data1".as_ptr()),
                 sel_inverted: sel_registerName(c"isDirectionInvertedFromDevice".as_ptr()),
             })
         }
@@ -286,18 +287,6 @@ impl Objc {
         }
     }
 
-    unsafe fn system_defined(&self, ev: CGEventRef) -> Option<(i16, isize)> {
-        unsafe {
-            self.with_nsevent(ev, |obj| {
-                let sub: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i16 =
-                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-                let d1: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
-                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
-                (sub(obj, self.sel_subtype), d1(obj, self.sel_data1))
-            })
-        }
-    }
-
     unsafe fn scroll_inverted(&self, ev: CGEventRef) -> bool {
         unsafe {
             self.with_nsevent(ev, |obj| {
@@ -312,6 +301,64 @@ impl Objc {
 
 thread_local! {
     static OBJC: Option<Objc> = Objc::load();
+}
+
+/// How a system-defined event keeps its subtype and `data1` in the form
+/// `CGEventCreateData` gives. That form is a list of records, each a 4-byte
+/// tag (value count as u16, value type, field number) followed by its
+/// values, all big endian. The subtype is the one 32-bit integer of field
+/// 83, and `data1` is the first 32-bit integer of field 84, which comes
+/// right after it.
+const TAG_SUBTYPE: [u8; 4] = [0, 1, VALUE_I32, 83];
+const VALUE_I32: u8 = 0x40;
+const FIELD_DATA: u8 = 84;
+
+/// The serialized form of `ev`.
+unsafe fn event_bytes(ev: CGEventRef) -> Option<Vec<u8>> {
+    unsafe {
+        let data = CGEventCreateData(std::ptr::null(), ev);
+        if data.is_null() {
+            return None;
+        }
+        let (ptr, len) = (CFDataGetBytePtr(data), CFDataGetLength(data));
+        let bytes = if ptr.is_null() || len <= 0 {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
+        };
+        CFRelease(data);
+        bytes
+    }
+}
+
+/// `(subtype, data1)` from a serialized system-defined event.
+///
+/// Looks for the two records by their tags, one right after the other,
+/// so it doesn't depend on which records come before them (that differs
+/// between events) or on knowing every value type.
+fn parse_system_defined(bytes: &[u8]) -> Option<(i16, isize)> {
+    let int = |b: &[u8]| i32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    bytes.windows(16).find_map(|w| {
+        let data_tag = &w[8..12];
+        let found = w[..4] == TAG_SUBTYPE
+            && u16::from_be_bytes([data_tag[0], data_tag[1]]) >= 1
+            && data_tag[2] == VALUE_I32
+            && data_tag[3] == FIELD_DATA;
+        found.then(|| (int(&w[4..8]) as i16, int(&w[12..16]) as isize))
+    })
+}
+
+/// What NSEvent calls `subtype` and `data1` of a system-defined event
+/// (media keys are subtype 8).
+///
+/// Read from the event's serialized form, not through
+/// `+[NSEvent eventWithCGEvent:]`. For the system-defined event that a Caps
+/// Lock press sends, that conversion looks up the keyboard input sources,
+/// which macOS only allows on the main thread: on this thread the process
+/// is killed (`dispatch_assert_queue`, seen on macOS 27). The serialized
+/// form isn't documented; the tests check it against events built by AppKit.
+unsafe fn system_defined(ev: CGEventRef) -> Option<(i16, isize)> {
+    parse_system_defined(&unsafe { event_bytes(ev) }?)
 }
 
 unsafe extern "C" fn tap_callback(_proxy: *mut c_void, ty: u32, ev: CGEventRef, user: *mut c_void) -> CGEventRef {
@@ -364,7 +411,7 @@ unsafe fn handle(ctx: &TapCtx, ty: u32, ev: CGEventRef) -> Verdict {
             sink.on_event(RawEvent::Key { code, down, repeat: false })
         }
         EV_SYSTEM_DEFINED => {
-            let Some((subtype, data1)) = OBJC.with(|o| o.as_ref().and_then(|o| unsafe { o.system_defined(ev) })) else {
+            let Some((subtype, data1)) = (unsafe { system_defined(ev) }) else {
                 return Verdict::Pass;
             };
             if subtype != 8 {
@@ -555,4 +602,116 @@ fn run_tap(sink: Arc<dyn EventSink>, stop: Arc<AtomicBool>, ready: mpsc::Sender<
     }
     // Whatever happens, don't leave the router thinking it owns input.
     sink.on_capture_lost();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Only handed to AppKit, never read here.
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct NsPoint {
+        x: f64,
+        y: f64,
+    }
+
+    /// Run `f` with a system-defined CGEvent that AppKit built from
+    /// `subtype` and `data1`. `false` if AppKit made none.
+    unsafe fn with_system_defined_event(subtype: i16, data1: isize, f: impl FnOnce(CGEventRef)) -> bool {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let make: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                usize,
+                NsPoint,
+                usize,
+                f64,
+                isize,
+                *mut c_void,
+                i16,
+                isize,
+                isize,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let sel = sel_registerName(
+                c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:".as_ptr(),
+            );
+            let class = objc_getClass(c"NSEvent".as_ptr());
+            let event = if class.is_null() {
+                std::ptr::null_mut()
+            } else {
+                make(
+                    class,
+                    sel,
+                    EV_SYSTEM_DEFINED as usize,
+                    NsPoint { x: 0.0, y: 0.0 },
+                    0,
+                    0.0,
+                    0,
+                    std::ptr::null_mut(),
+                    subtype,
+                    data1,
+                    -1,
+                )
+            };
+            let cg = if event.is_null() {
+                std::ptr::null_mut()
+            } else {
+                let get: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CGEventRef =
+                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                get(event, sel_registerName(c"CGEvent".as_ptr()))
+            };
+            let made = !cg.is_null();
+            if made {
+                f(cg);
+            }
+            objc_autoreleasePoolPop(pool);
+            made
+        }
+    }
+
+    #[test]
+    fn parses_the_serialized_fields() {
+        // The end of an event as macOS 26 serialized it: fields 106 and 107,
+        // then the subtype (8) and the data (play, key down; data2 = -1).
+        let tail: &[u8] = &[
+            0, 1, 0x40, 0x6a, 0, 0, 0, 0, //
+            0, 1, 0x40, 0x6b, 0, 0, 0, 0, //
+            0, 1, 0x40, 0x53, 0, 0, 0, 8, //
+            0, 0x0f, 0x40, 0x54, 0, 0x10, 0x0a, 0, 0xff, 0xff, 0xff, 0xff,
+        ];
+        assert_eq!(parse_system_defined(tail), Some((8, 0x0010_0A00)));
+        // Whatever comes first, at any length.
+        let mut longer = vec![0, 0, 0, 2, 0, 1, 0, 0x3a, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        longer.extend_from_slice(tail);
+        assert_eq!(parse_system_defined(&longer), Some((8, 0x0010_0A00)));
+        // Cut off inside data1, the subtype alone, and nothing.
+        assert_eq!(parse_system_defined(&tail[..tail.len() - 9]), None);
+        assert_eq!(parse_system_defined(&tail[..24]), None);
+        assert_eq!(parse_system_defined(&[]), None);
+    }
+
+    /// The offsets are not documented, so check them on the macOS the tests
+    /// run on: what AppKit puts into a system-defined event has to come
+    /// back out of its serialized form.
+    #[test]
+    fn serialized_layout_matches_appkit() {
+        // Play down, volume-down up, mute down as a repeat, and a subtype
+        // that isn't a media key.
+        for (subtype, data1) in [(8i16, 0x0010_0A00isize), (8, 0x0001_0B00), (8, 0x0007_0A01), (7, 0x0000_0001)] {
+            let mut seen = None;
+            let made = unsafe {
+                with_system_defined_event(subtype, data1, |ev| {
+                    seen = Some((system_defined(ev), event_bytes(ev)));
+                })
+            };
+            if !made {
+                eprintln!("skipped: AppKit made no event here");
+                return;
+            }
+            let (got, bytes) = seen.expect("the closure ran");
+            assert_eq!(got, Some((subtype, data1)), "serialized event: {:02x?}", bytes.unwrap_or_default());
+        }
+    }
 }
