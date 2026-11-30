@@ -223,6 +223,15 @@ mod tests {
         assert!(!heading(&state(Some(crash))).problem, "an update comes first");
         let upd = state(Some(running(2, (0, 1, 0))));
         assert_eq!(heading(&upd).sentence.unwrap(), "Firmware 0.2.0 (release) is ready to install.");
+        // An app carrying development firmware doesn't offer it to a
+        // receiver on release firmware.
+        let mut s = state(None);
+        let dev_app = |_: &str| Some(BundledInfo { version: Some((0, 3, 0)), flavor: Some(Flavor::Dev) });
+        s.local_device = local::resolve(&[running(2, (0, 2, 0))], &[rx(2, "Bench")], None, &dev_app, KeyPlatform::Mac);
+        assert_eq!(
+            heading(&s).sentence.unwrap(),
+            "Set up on this Mac. Unplug it and plug it into the computer you want to control."
+        );
         // A receiver named like the app reads as a receiver.
         let mut s = state(None);
         s.local_device = local::resolve(&[running(3, (0, 2, 0))], &[rx(3, "HIDCast 2")], None, &bundled, KeyPlatform::Mac);

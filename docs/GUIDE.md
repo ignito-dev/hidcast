@@ -104,6 +104,31 @@ another computer: see [Security](#security-in-short).
 Control also returns to this computer automatically if the Bluetooth link drops or the app stops
 responding. Changing the hotkey: `--hotkey "Ctrl+Alt+Space"` or `--hotkey "double-tap RCtrl"`.
 
+**Linux: screen lock, switching users, sleep.** Control also returns to this computer when its
+screen locks or its screen saver starts, when you switch to another user or virtual terminal,
+and before it goes to sleep. While that lasts, the hotkey and **Take control** do nothing.
+Afterwards the window says why control came back. Take control again yourself: HIDCast never
+does it for you.
+
+While you control another computer, this one sees no keyboard or mouse activity, so its idle
+timer keeps running and its screen locks after the usual time. If that interrupts your work,
+lengthen the lock or blank-screen delay in this computer's settings.
+
+HIDCast learns about the lock from logind (GNOME and KDE report it there) and from the desktop's
+screen saver service (`org.freedesktop.ScreenSaver`, `org.gnome.ScreenSaver`). A lock screen
+that tells neither (i3lock, a bare swaylock, xscreensaver) can't be seen: return control before
+you leave, or what you type at the lock screen goes to the other computer. Text or a macro
+started from the window keeps going when the screen locks; sleep stops it.
+
+**Linux: keys held while taking control.** If a key or mouse button is down when you take
+control, HIDCast waits until everything is let go. The window says "Let go of all keys and mouse
+buttons to control …" and your input stays on this computer until then. After 5 seconds it gives
+up and says so. **Cancel**, or the hotkey again, takes the request back.
+
+If the keyboard and mouse can't be taken over, control stays on this computer and the window
+says so. Key remappers that hold the physical keyboard themselves (keyd, kmonad) are fine:
+HIDCast takes over the keyboard they create.
+
 ## Soft keys, macros, typing
 
 ```sh
@@ -257,8 +282,9 @@ the measured error.
   - Development firmware (`firmware/build.sh` without `FLAVOR=release`) is for a dongle on your
     own desk. It enters its bootloader on a plain USB request and after any crash, and has test
     helpers, so software on the computer it is plugged into can restart it and read its key.
-    `hidcast info` shows the flavor, `hidcast flash` warns about dev images, and a `--release`
-    build of the app warns when it bundles one.
+    `hidcast info` shows the flavor, `hidcast flash` and the window warn before they install a
+    dev image, the window does not suggest one over release firmware, and a `--release` build of
+    the app warns when it bundles one.
 - `hidcast flash --dry-run` output that includes a key is created readable by you only (0600);
   delete it after use.
 - No forward secrecy: anyone who obtains the key could decrypt recorded traffic.
@@ -274,7 +300,10 @@ moves weekly).
 
 - `cargo run -p hidcast-app -- --gui-smoke-test=captured` shows a canned state for 2 s (no
   Bluetooth, no capture). States: `released`, `captured`, `command`, `auto`, `searching`,
-  `permissions`, `empty`, `macro`.
+  `permissions`, `empty`, `macro`, `pending`, `locked`, `auto-locked`, `auto-pending`,
+  `usb-dev-firmware`.
+- `cargo test -p hidcast-app watch_this_session -- --ignored --nocapture` prints the lock,
+  session and sleep events HIDCast sees on this Linux desktop for a minute.
 - `cargo run -p hidcast-app --features gui-shots -- --gui-shots DIR` renders every state, light and
   dark (plus the overlay and the dialogs), to PNGs offscreen with GPUI's headless renderer. No window
   appears. macOS and Linux only (GPUI has no headless renderer on Windows).

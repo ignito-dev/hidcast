@@ -131,6 +131,7 @@ pub fn run(a: GuiArgs) -> Result<()> {
             let deps = Deps {
                 backend: Some(default_backend()),
                 permissions: Arc::new(DesktopPermissions),
+                session: crate::control::desktop_session(),
                 radio: Arc::new(BleRadio),
                 receivers: Arc::new(StoreReceivers { config_dir: a.config_dir.clone(), keystore_file: a.keystore_file.clone() }),
                 macros: Arc::new(ConfigMacros { config_dir: a.config_dir.clone() }),
@@ -353,13 +354,17 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
     let known = |v: (u8, u8, u8), flavor: Flavor, reset: ResetInfo| plugged(running(0x0102_0304_0506_0708, v, flavor, reset), release.clone());
     match phase {
         "captured" => s.phase = Phase::Captured,
+        "pending" => s.phase = Phase::Pending,
         "command" => s.phase = Phase::CommandLayer,
         "auto" => s.phase = auto("the link to the receiver was lost"),
         // The other auto-release reasons (shots check the banner text wraps).
         "auto-emergency" => s.phase = auto("emergency release (both Shift keys held)"),
         "auto-limit" => s.phase = auto("maximum capture time reached"),
         "auto-os" => s.phase = auto("the OS turned input capture off"),
-        "auto-forced" => s.phase = auto("released by HIDCast (screen locked, error or shutdown)"),
+        "auto-forced" => s.phase = auto("released by HIDCast (error or shutdown)"),
+        "auto-locked" => s.phase = auto(&copy::session_returned(crate::controller::session::Away::Locked, p)),
+        "auto-pending" => s.phase = auto(capture_ext::PENDING_TIMEOUT),
+        "locked" => s.control_blocked = Some(copy::session_blocked(crate::controller::session::Away::Locked, p)),
         "auto-watchdog" => s.phase = auto("the receiver's watchdog fired (firmware hung) and it released every key; please report this"),
         // A 24-character receiver name.
         "long-name" | "long-name-auto" => {
@@ -388,6 +393,11 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
         "usb-known" => s.local_device = known((0, 2, 0), Flavor::Release, ResetInfo::default()),
         "usb-known-update" => s.local_device = known((0, 1, 0), Flavor::Dev, ResetInfo::default()),
         "usb-crash" => s.local_device = known((0, 2, 0), Flavor::Release, ResetInfo { resetreas: ResetInfo::DOG, panic: false }),
+        // An app built from source: its firmware is a development build.
+        "usb-dev-firmware" => {
+            let dev = Some(BundledInfo { version: Some((0, 3, 0)), flavor: Some(Flavor::Dev) });
+            s.local_device = plugged(running(0x0102_0304_0506_0708, (0, 2, 0), Flavor::Release, ResetInfo::default()), dev);
+        }
         "usb-unknown" => {
             s.local_device = plugged(running(0x7777_0000_1111_2222, (0, 1, 0), Flavor::Dev, ResetInfo::default()), release.clone());
         }

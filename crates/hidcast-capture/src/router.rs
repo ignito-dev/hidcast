@@ -54,6 +54,12 @@ pub enum ReleaseReason {
     /// The hotkey was pressed again while waiting for keys to be released
     /// before grabbing (Linux).
     PendingCancelled,
+    /// Keys or buttons stayed down for [`RouterConfig::pending_grab_timeout`]
+    /// after the hotkey, so the grab never started (Linux).
+    PendingTimeout,
+    /// The backend could not take the input devices over
+    /// ([`EventSink::on_grab_failed`]).
+    GrabFailed,
     /// Both Shift keys held for [`RouterConfig::emergency_hold`]
     /// (independent of the hotkey; see [`Router::emergency_help`]).
     Emergency,
@@ -88,7 +94,10 @@ pub enum Output {
 pub enum Mode {
     Released,
     /// Hotkey seen, waiting for every key/button to be released before
-    /// grabbing (only with [`RouterConfig::defer_grab_until_idle`]).
+    /// grabbing (only with [`RouterConfig::defer_grab_until_idle`]). Input
+    /// still goes to the local OS and nothing is sent to the target. Ends
+    /// in `Grabbed`, or in `Released` by the hotkey again or after
+    /// [`RouterConfig::pending_grab_timeout`].
     PendingGrab,
     Grabbed,
     /// Hotkey prefix pressed while grabbed; next key is a command.
@@ -106,6 +115,11 @@ pub struct RouterConfig {
     /// Only grab once no keys/buttons are physically held (needed for
     /// evdev's EVIOCGRAB, which would otherwise leave keys stuck locally).
     pub defer_grab_until_idle: bool,
+    /// How long a deferred grab waits for the keys and buttons to be
+    /// released before it gives up (default 5 s). Without a limit, a key
+    /// whose release was never seen would leave the router waiting for
+    /// good, with every later hotkey press only cancelling and re-arming it.
+    pub pending_grab_timeout: Duration,
     /// Hard cap on a single grab; `None` = unlimited. Used by the demo.
     pub max_grab: Option<Duration>,
     /// Double-tap hotkey: each press must be shorter than this (so holding
@@ -124,6 +138,7 @@ impl Default for RouterConfig {
             command_timeout: Duration::from_millis(1500),
             link_down_release: Duration::from_secs(2),
             defer_grab_until_idle: cfg!(target_os = "linux"),
+            pending_grab_timeout: Duration::from_secs(5),
             max_grab: None,
             tap_max_hold: Duration::from_millis(250),
             emergency_hold: Duration::from_secs(3),
@@ -180,6 +195,8 @@ struct Inner {
     mode: Mode,
     command_since: Instant,
     grabbed_since: Option<Instant>,
+    /// When the deferred grab started waiting for keys to be released.
+    pending_since: Option<Instant>,
     /// Keys whose key-down was passed to the local OS.
     local_keys: BTreeMap<OsKey, Option<HidKey>>,
     /// Keys whose key-down was swallowed (key-up must be swallowed too).
@@ -239,6 +256,7 @@ impl Router {
                 mode: Mode::Released,
                 command_since: now,
                 grabbed_since: None,
+                pending_since: None,
                 local_keys: BTreeMap::new(),
                 swallowed_keys: BTreeMap::new(),
                 local_buttons: 0,
@@ -281,7 +299,10 @@ impl Router {
     /// nothing; a pending grab (Linux, waiting for keys to be released) is
     /// cancelled. An existing grab is **not** ended: call
     /// [`Router::force_release`] for that. The app uses this when taking
-    /// control would loop (the receiver is plugged into this computer).
+    /// control would loop (the receiver is plugged into this computer), and
+    /// while this computer is locked, switched to another session or going
+    /// to sleep: a backend that reads the devices directly still sees the
+    /// hotkey then.
     pub fn set_engage_allowed(&self, allowed: bool) {
         let mut g = lock(&self.inner);
         g.engage_allowed = allowed;
@@ -306,8 +327,8 @@ impl Router {
         cx.event(ev, now)
     }
 
-    /// Drive timeouts (command layer, link watchdog, max grab). Call every
-    /// ~50 ms from any thread.
+    /// Drive timeouts (command layer, pending grab, link watchdog, max
+    /// grab). Call every ~50 ms from any thread.
     pub fn tick(&self, now: Instant) {
         let mut g = lock(&self.inner);
         Cx { inner: &mut g, router: self }.check_timeouts(now);
@@ -328,7 +349,10 @@ impl Router {
         Cx { inner: &mut g, router: self }.check_timeouts(now);
     }
 
-    /// Release the grab immediately (session lock, sleep, errors).
+    /// Release the grab immediately (session lock, sleep, errors): the
+    /// target gets `ReleaseAll`, the backend is told to ungrab, and a
+    /// pending grab is dropped. Nothing is remembered, so control only
+    /// starts again when the user asks for it.
     pub fn force_release(&self) {
         self.release_with(ReleaseReason::Forced);
     }
@@ -362,6 +386,10 @@ impl EventSink for Router {
 
     fn on_capture_lost(&self) {
         self.release_with(ReleaseReason::CaptureLost);
+    }
+
+    fn on_grab_failed(&self) {
+        self.release_with(ReleaseReason::GrabFailed);
     }
 }
 
@@ -439,6 +467,13 @@ impl Cx<'_> {
             && now.saturating_duration_since(self.inner.command_since) >= self.inner.cfg.command_timeout
         {
             self.release(ReleaseReason::CommandTimeout);
+            return;
+        }
+        if self.inner.mode == Mode::PendingGrab
+            && let Some(t) = self.inner.pending_since
+            && now.saturating_duration_since(t) >= self.inner.cfg.pending_grab_timeout
+        {
+            self.release(ReleaseReason::PendingTimeout);
             return;
         }
         if !self.grabbed() {
@@ -739,6 +774,7 @@ impl Cx<'_> {
         }
         if self.inner.cfg.defer_grab_until_idle && !self.all_idle() {
             self.inner.mode = Mode::PendingGrab;
+            self.inner.pending_since = Some(now);
             return;
         }
         self.start_grab(now);
@@ -752,6 +788,7 @@ impl Cx<'_> {
         lock(&self.router.mouse.acc).reset();
         self.inner.mode = Mode::Grabbed;
         self.inner.grabbed_since = Some(now);
+        self.inner.pending_since = None;
         self.router.grabbed.store(true, Ordering::Release);
         self.emit(Output::Engaged);
         self.inner.emergency_since = None;
@@ -772,6 +809,7 @@ impl Cx<'_> {
         }
         self.inner.mode = Mode::Released;
         self.inner.grabbed_since = None;
+        self.inner.pending_since = None;
         self.inner.emergency_since = None;
         self.router.grabbed.store(false, Ordering::Release);
         self.inner.remote.clear();
@@ -1323,6 +1361,143 @@ mod tests {
         t.down(F12);
         assert_eq!(t.r.mode(), Mode::Released);
         assert_eq!(t.out(), vec![Output::Released(ReleaseReason::PendingCancelled)]);
+    }
+
+    fn deferred() -> T {
+        T::with(RouterConfig { defer_grab_until_idle: true, hotkey: HotkeyConfig::parse("Ctrl+Shift+F12").unwrap(), ..Default::default() })
+    }
+
+    #[test]
+    fn pending_grab_keeps_input_local() {
+        let t = deferred();
+        t.hotkey();
+        t.up(F12);
+        t.up(CTRL);
+        assert_eq!(t.r.mode(), Mode::PendingGrab, "Shift is still down");
+        // Not captured yet: the local OS gets everything, the target nothing.
+        assert_eq!(t.down(A), Pass);
+        assert_eq!(t.up(A), Pass);
+        assert_eq!(t.ev(RawEvent::MouseButton { button: button::LEFT, down: true }), Pass);
+        assert_eq!(t.ev(RawEvent::MouseButton { button: button::LEFT, down: false }), Pass);
+        assert_eq!(t.ev(RawEvent::MouseMove { dx: 5, dy: 5 }), Pass);
+        assert_eq!(t.ev(RawEvent::Scroll { v120: 120, h120: 0 }), Pass);
+        assert!(t.out().is_empty());
+        assert!(!t.r.is_grabbed());
+        assert!(!t.r.wants_grab());
+        assert!(!t.r.mouse().is_pending());
+    }
+
+    #[test]
+    fn pending_grab_times_out() {
+        let mut t = deferred();
+        t.down(A); // held, and its release never arrives
+        t.hotkey();
+        t.hotkey_up();
+        assert_eq!(t.r.mode(), Mode::PendingGrab);
+        t.advance(4900);
+        assert_eq!(t.r.mode(), Mode::PendingGrab);
+        assert!(t.out().is_empty());
+        t.advance(100);
+        assert_eq!(t.r.mode(), Mode::Released);
+        // Nothing was sent to the target, so there is nothing to release there.
+        assert_eq!(t.out(), vec![Output::Released(ReleaseReason::PendingTimeout)]);
+        assert!(!t.r.wants_grab());
+        // The key is still held as far as the router knows: asking again
+        // waits again, with a fresh time limit.
+        t.hotkey();
+        t.hotkey_up();
+        assert_eq!(t.r.mode(), Mode::PendingGrab);
+        t.advance(4900);
+        assert_eq!(t.r.mode(), Mode::PendingGrab);
+        // Its release (or the backend releasing it for a device that went
+        // away) starts the grab.
+        assert_eq!(t.up(A), Pass);
+        assert_eq!(t.r.mode(), Mode::Grabbed);
+        assert_eq!(t.out(), vec![Output::Engaged]);
+        // The limit is for waiting only: the grab itself has none.
+        t.advance(60_000);
+        assert_eq!(t.r.mode(), Mode::Grabbed);
+    }
+
+    #[test]
+    fn pending_grab_timeout_fires_on_event_and_is_configurable() {
+        let mut t = T::with(RouterConfig {
+            defer_grab_until_idle: true,
+            pending_grab_timeout: Duration::from_millis(500),
+            hotkey: HotkeyConfig::parse("Ctrl+Shift+F12").unwrap(),
+            ..Default::default()
+        });
+        t.hotkey();
+        assert_eq!(t.r.mode(), Mode::PendingGrab);
+        // No tick in between: the next event checks the limit first, so
+        // letting go late does not start a grab the user has stopped expecting.
+        t.at(600);
+        assert_eq!(t.up(F12), Swallow);
+        assert_eq!(t.r.mode(), Mode::Released);
+        assert_eq!(t.up(SHIFT), Pass);
+        assert_eq!(t.up(CTRL), Pass);
+        assert_eq!(t.r.mode(), Mode::Released);
+        assert_eq!(t.out(), vec![Output::Released(ReleaseReason::PendingTimeout)]);
+    }
+
+    /// What the Linux backend does for a device that disappears: it sends the
+    /// releases the device no longer can.
+    #[test]
+    fn releases_for_a_vanished_device_unstick_the_router() {
+        // While grabbed: the target lets go of the vanished keyboard's keys.
+        let t = T::new();
+        t.engage();
+        t.down(A);
+        t.down(B);
+        assert_eq!(t.ev(RawEvent::MouseButton { button: button::LEFT, down: true }), Swallow);
+        assert_eq!(t.out(), vec![kb(0, &[A]), kb(0, &[A, B]), Output::MouseDirty]);
+        assert_eq!(t.up(A), Swallow);
+        assert_eq!(t.up(B), Swallow);
+        assert_eq!(t.ev(RawEvent::MouseButton { button: button::LEFT, down: false }), Swallow);
+        assert_eq!(t.out(), vec![kb(0, &[B]), kb(0, &[])]);
+        assert_eq!(t.r.mouse().buttons(), 0);
+        assert!(t.r.is_grabbed(), "the other devices are still captured");
+
+        // While released: its keys no longer hold up the next grab.
+        let t = deferred();
+        t.down(A);
+        assert_eq!(t.ev(RawEvent::MouseButton { button: button::RIGHT, down: true }), Pass);
+        t.up(A);
+        t.ev(RawEvent::MouseButton { button: button::RIGHT, down: false });
+        t.hotkey();
+        t.hotkey_up();
+        assert_eq!(t.r.mode(), Mode::Grabbed);
+    }
+
+    #[test]
+    fn grab_failure_releases_everything() {
+        let t = T::new();
+        t.engage();
+        t.down(A);
+        t.out();
+        t.r.on_grab_failed();
+        assert_eq!(t.r.mode(), Mode::Released);
+        assert!(!t.r.wants_grab());
+        assert_eq!(t.out(), vec![Output::ReleaseAll, Output::Released(ReleaseReason::GrabFailed)]);
+        // The key's release still belongs to the grab that swallowed its press.
+        assert_eq!(t.up(A), Swallow);
+        // Not grabbed: nothing to do.
+        t.r.on_grab_failed();
+        assert!(t.out().is_empty());
+    }
+
+    #[test]
+    fn force_release_drops_a_pending_grab() {
+        let t = deferred();
+        t.hotkey();
+        assert_eq!(t.r.mode(), Mode::PendingGrab);
+        t.r.force_release();
+        assert_eq!(t.r.mode(), Mode::Released);
+        assert_eq!(t.out(), vec![Output::Released(ReleaseReason::Forced)]);
+        // Letting go afterwards must not start the grab that was dropped.
+        t.hotkey_up();
+        assert_eq!(t.r.mode(), Mode::Released);
+        assert!(t.out().is_empty());
     }
 
     #[test]

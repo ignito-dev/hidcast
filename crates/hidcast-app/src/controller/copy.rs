@@ -9,11 +9,14 @@
 use hidcast_capture::HotkeyConfig;
 use hidcast_proto::msg::DeviceStatus;
 
+use super::session::Away;
 use super::target::{self, SwapSetting, TargetOs};
-use super::{KeyPlatform, Phase, UiState, banner};
+use super::{KeyPlatform, Phase, UiState, banner, capture_ext};
 
 pub const TAKE_CONTROL: &str = "Take control";
 pub const RETURN_CONTROL: &str = "Return control";
+/// The primary button while control is waiting for keys to be let go.
+pub const CANCEL: &str = "Cancel";
 
 /// The grab toggle as keycaps: `["Right ⌥", "Right ⌥"]` for a double tap,
 /// `["Ctrl", "Alt", "Space"]` for a chord.
@@ -232,7 +235,10 @@ pub fn link_line(s: &UiState) -> Option<String> {
         Phase::Searching if s.search_long => "Is it plugged in and nearby?".into(),
         Phase::Searching => return None,
         Phase::Connecting => format!("Connecting to {t}…"),
+        // Why Take control is off right now says more than "Connected".
+        Phase::Released if s.control_blocked.is_some() => s.control_blocked.clone().unwrap_or_default(),
         Phase::Released | Phase::AutoReleased { .. } => format!("Connected to {t}."),
+        Phase::Pending => format!("Let go of all keys and mouse buttons to control {t}."),
         Phase::Captured | Phase::CommandLayer if !s.link_up => {
             format!("Bluetooth link lost. Control returns to {} in 2 s unless it reconnects.", host(s.platform))
         }
@@ -250,7 +256,14 @@ pub fn auto_release_text(reason: &str, p: KeyPlatform) -> String {
             if p == KeyPlatform::Mac { "macOS turned input capture off".into() } else { "The system turned input capture off".into() }
         }
         r if r.starts_with("emergency release") => "Emergency release (both Shift keys held)".to_string(),
-        r if r.starts_with("released by HIDCast") => "HIDCast stopped control (screen locked, an error, or quitting)".into(),
+        r if r.starts_with("released by HIDCast") => "HIDCast stopped control (an error, or quitting)".into(),
+        // Control never left this computer in these two.
+        capture_ext::PENDING_TIMEOUT => {
+            return "Control did not start because a key or mouse button stayed down. Let go of everything, then try again.".into();
+        }
+        capture_ext::GRAB_FAILED => {
+            return format!("HIDCast could not take over the keyboard and mouse, so control stayed on {}.", host(p));
+        }
         // Already a full explanation (e.g. the receiver is plugged in here).
         r if r.ends_with('.') => return r.to_string(),
         r => {
@@ -259,6 +272,27 @@ pub fn auto_release_text(reason: &str, p: KeyPlatform) -> String {
         }
     };
     format!("{what}, so control returned to {}.", host(p))
+}
+
+/// Why Take control and the shortcut are off while the session is not the
+/// user's to type in (see [`super::session`]).
+pub fn session_blocked(a: Away, p: KeyPlatform) -> String {
+    match a {
+        Away::Locked => format!("{} is locked. Unlock it to take control.", host_title(p)),
+        Away::Inactive => format!("Another session is in front on {}. Switch back to yours to take control.", host(p)),
+        Away::Sleeping => format!("{} is going to sleep.", host_title(p)),
+    }
+}
+
+/// Why control came back when the session went away. Shown once the user
+/// is back, as the reason of the auto-release banner (a full sentence, so
+/// [`auto_release_text`] leaves it as it is).
+pub fn session_returned(a: Away, p: KeyPlatform) -> String {
+    match a {
+        Away::Locked => format!("{} was locked, so control returned to it.", host_title(p)),
+        Away::Inactive => format!("You switched to another session, so control returned to {}.", host(p)),
+        Away::Sleeping => format!("{} went to sleep, so control returned to it.", host_title(p)),
+    }
 }
 
 /// The auto-release banner's second line: how to take control again.
@@ -320,7 +354,9 @@ pub fn command_keys(s: &UiState) -> Vec<(String, String)> {
     ]
 }
 
-/// Overlay pill: the words before the keycaps.
+/// Overlay pill: the words before the keycaps. `None`: no pill. The pill
+/// means "what you type goes to the target", so there is none while control
+/// is only pending.
 pub fn overlay_lead(s: &UiState) -> Option<String> {
     match s.phase {
         Phase::Captured => Some(format!("Controlling {}. {RETURN_CONTROL}:", target(s))),
@@ -396,6 +432,52 @@ mod tests {
         let mut down = c.clone();
         down.link_up = false;
         assert!(link_line(&down).unwrap().contains("link lost"));
+    }
+
+    #[test]
+    fn pending_is_not_captured() {
+        let w = st(Phase::Pending, KeyPlatform::Other);
+        assert_eq!(input_location(&w), "Keyboard and mouse: this computer");
+        assert_eq!(link_line(&w).unwrap(), "Let go of all keys and mouse buttons to control Line 4.");
+        assert_eq!(window_title(&w), "HIDCast");
+        assert!(overlay_lead(&w).is_none());
+        assert_eq!(
+            auto_release_text(capture_ext::PENDING_TIMEOUT, KeyPlatform::Other),
+            "Control did not start because a key or mouse button stayed down. Let go of everything, then try again."
+        );
+        assert_eq!(
+            auto_release_text(capture_ext::GRAB_FAILED, KeyPlatform::Mac),
+            "HIDCast could not take over the keyboard and mouse, so control stayed on this Mac."
+        );
+    }
+
+    #[test]
+    fn session_words() {
+        let p = KeyPlatform::Other;
+        assert_eq!(session_blocked(Away::Locked, p), "This computer is locked. Unlock it to take control.");
+        assert_eq!(
+            session_blocked(Away::Inactive, p),
+            "Another session is in front on this computer. Switch back to yours to take control."
+        );
+        assert_eq!(session_blocked(Away::Sleeping, KeyPlatform::Mac), "This Mac is going to sleep.");
+        // The reasons are full sentences: the banner shows them as they are.
+        for a in [Away::Locked, Away::Inactive, Away::Sleeping] {
+            let r = session_returned(a, p);
+            assert_eq!(auto_release_text(&r, p), r);
+        }
+        assert_eq!(session_returned(Away::Locked, p), "This computer was locked, so control returned to it.");
+        assert_eq!(session_returned(Away::Inactive, p), "You switched to another session, so control returned to this computer.");
+        assert_eq!(session_returned(Away::Sleeping, p), "This computer went to sleep, so control returned to it.");
+        // While it lasts, the window says why Take control is off.
+        let mut s = st(Phase::Released, p);
+        s.control_blocked = Some(session_blocked(Away::Locked, p));
+        assert_eq!(link_line(&s).unwrap(), "This computer is locked. Unlock it to take control.");
+        s.control_blocked = None;
+        assert_eq!(link_line(&s).unwrap(), "Connected to Line 4.");
+        assert_eq!(
+            auto_release_text("released by HIDCast (error or shutdown)", p),
+            "HIDCast stopped control (an error, or quitting), so control returned to this computer."
+        );
     }
 
     #[test]

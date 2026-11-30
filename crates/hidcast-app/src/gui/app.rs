@@ -488,7 +488,7 @@ impl HidcastView {
         let captured = banner::is_captured(&s.phase);
         let mode = match s.phase {
             Phase::Captured | Phase::CommandLayer => RouteMode::Captured,
-            Phase::Released | Phase::AutoReleased { .. } if s.link_up => RouteMode::Released,
+            Phase::Released | Phase::Pending | Phase::AutoReleased { .. } if s.link_up => RouteMode::Released,
             _ => RouteMode::Searching,
         };
         let r = Route {
@@ -520,14 +520,25 @@ impl HidcastView {
 
         // The one primary action.
         let cmd = self.cmd.clone();
+        // Waiting for keys to be let go: the button takes the request back.
+        let pending = s.phase == Phase::Pending;
         let can_take = s.capture.running && s.link_up && !captured && s.control_blocked.is_none();
-        let label = if captured { copy::RETURN_CONTROL } else { copy::TAKE_CONTROL };
-        let disabled_why = if captured || can_take {
+        let label = if captured {
+            copy::RETURN_CONTROL
+        } else if pending {
+            copy::CANCEL
+        } else {
+            copy::TAKE_CONTROL
+        };
+        let enabled = captured || pending || can_take;
+        let disabled_why: Option<String> = if enabled {
             None
         } else if !s.capture.running {
-            Some("Input capture is off on this computer.")
+            Some("Input capture is off on this computer.".into())
+        } else if let Some(why) = &s.control_blocked {
+            Some(why.clone())
         } else {
-            Some("Not connected to the receiver yet.")
+            Some("Not connected to the receiver yet.".into())
         };
         let btn = Button::new("primary")
             .track_focus(&self.primary_focus)
@@ -535,9 +546,9 @@ impl HidcastView {
             .large()
             .label(label)
             .min_w(px(160.))
-            .disabled(!(captured || can_take))
+            .disabled(!enabled)
             .when_some(disabled_why, |b, why| b.tooltip(why))
-            .on_click(move |_, _, _| cmd.send(if captured { UiCommand::Release } else { UiCommand::Capture }));
+            .on_click(move |_, _, _| cmd.send(if captured || pending { UiCommand::Release } else { UiCommand::Capture }));
         let button_slot = div().flex().flex_none().items_center().h(px(hero::BUTTON)).mt(px(hero::BUTTON_GAP)).child(btn);
 
         let shift = copy::shift_cap(s.platform);
@@ -631,11 +642,20 @@ impl HidcastView {
                 caps = vec![s.hotkey_short.clone()];
             }
             let captured = s.phase == Phase::Captured;
-            let usable = captured || (s.link_up && s.capture.running && s.control_blocked.is_none());
+            // While control is pending, the shortcut takes the request back.
+            let pending = s.phase == Phase::Pending;
+            let usable = captured || pending || (s.link_up && s.capture.running && s.control_blocked.is_none());
+            let does = if captured {
+                copy::RETURN_CONTROL
+            } else if pending {
+                copy::CANCEL
+            } else {
+                copy::TAKE_CONTROL
+            };
             keys.flex_wrap()
                 .gap(px(10.))
                 .when(!usable, |d| d.opacity(0.5))
-                .child(div().text_color(p.muted).child(format!("{}:", if captured { copy::RETURN_CONTROL } else { copy::TAKE_CONTROL })))
+                .child(div().text_color(p.muted).child(format!("{does}:")))
                 .child(keycaps(&caps, CapSize::Large, CapOn::Surface, p))
                 .when(captured, |d| d.child(div().text_color(p.muted).child("then")).child(keycap("Esc", CapSize::Large, CapOn::Surface, p)))
         };

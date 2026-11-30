@@ -12,6 +12,7 @@ use hidcast_proto::crypto::Psk;
 use hidcast_proto::hid::{modifier, usage};
 use hidcast_proto::msg::{DeviceMsg, HostMsg};
 
+use super::session::Away;
 use super::*;
 
 const ID: u64 = 0x1234_5678_9ABC_DEF0;
@@ -22,6 +23,8 @@ struct FakeBackend {
     sink: Arc<Mutex<Option<Arc<dyn EventSink>>>>,
     grabs: Arc<Mutex<Vec<bool>>>,
     stopped: Arc<Mutex<bool>>,
+    /// The OS refuses the grab.
+    fail_grab: Arc<AtomicBool>,
 }
 
 impl CaptureBackend for FakeBackend {
@@ -33,6 +36,9 @@ impl CaptureBackend for FakeBackend {
         Ok(())
     }
     fn set_grab(&mut self, grab: bool) -> hidcast_capture::Result<()> {
+        if grab && self.fail_grab.load(Ordering::SeqCst) {
+            return Err(hidcast_capture::CaptureError::Os("the device is busy".into()));
+        }
         let mut g = self.grabs.lock().unwrap();
         if g.last() != Some(&grab) {
             g.push(grab);
@@ -103,10 +109,39 @@ impl MacroProvider for TestMacros {
     }
 }
 
+/// A session source the test drives.
+#[derive(Clone, Default)]
+struct FakeSession {
+    /// What the session is like when the controller starts watching.
+    at_start: Vec<SessionEvent>,
+    tx: Arc<Mutex<Option<mpsc::UnboundedSender<SessionEvent>>>>,
+}
+
+impl SessionSource for FakeSession {
+    fn watch(&self) -> mpsc::UnboundedReceiver<SessionEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        for &e in &self.at_start {
+            let _ = tx.send(e);
+        }
+        *self.tx.lock().unwrap() = Some(tx);
+        rx
+    }
+}
+
+impl FakeSession {
+    fn starting(at_start: &[SessionEvent]) -> Self {
+        FakeSession { at_start: at_start.to_vec(), ..Default::default() }
+    }
+    fn send(&self, e: SessionEvent) {
+        self.tx.lock().unwrap().as_ref().expect("the controller is watching").send(e).expect("the controller is running");
+    }
+}
+
 struct Rig {
     h: ControllerHandle,
     mock: MockReceiver,
     be: FakeBackend,
+    session: FakeSession,
 }
 
 fn bench1() -> ReceiverInfo {
@@ -147,19 +182,50 @@ fn rig_app(
     usb: Arc<dyn LocalUsb>,
     app: Arc<dyn AppStore>,
 ) -> Rig {
+    rig_cfg(platform, perm, macros, prep, receivers, usb, app, FakeSession::default(), |_| {})
+}
+
+/// The plain rig with this session source and a changed configuration.
+fn rig_session(session: FakeSession, tweak: impl FnOnce(&mut ControllerConfig)) -> Rig {
+    rig_cfg(
+        KeyPlatform::Other,
+        Arc::new(Granted),
+        vec![],
+        |_| {},
+        Arc::new(Fixed(vec![bench1()])),
+        Arc::new(local::NoLocalUsb),
+        Arc::new(NoAppStore),
+        session,
+        tweak,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rig_cfg(
+    platform: KeyPlatform,
+    perm: Arc<dyn Permissions>,
+    macros: Vec<MacroEntry>,
+    prep: impl FnOnce(&MockReceiver),
+    receivers: Arc<dyn ReceiverSource>,
+    usb: Arc<dyn LocalUsb>,
+    app: Arc<dyn AppStore>,
+    session: FakeSession,
+    tweak: impl FnOnce(&mut ControllerConfig),
+) -> Rig {
     let mock = MockReceiver::new(ID, PSK);
     prep(&mock);
     let be = FakeBackend::default();
     let deps = Deps {
         backend: Some(Box::new(be.clone())),
         permissions: perm,
+        session: Arc::new(session.clone()),
         radio: Arc::new(MockRadio(mock.clone())),
         receivers,
         macros: Arc::new(TestMacros(macros)),
         local: usb,
         app,
     };
-    let cfg = ControllerConfig {
+    let mut cfg = ControllerConfig {
         router: RouterConfig {
             link_down_release: Duration::from_millis(300),
             emergency_hold: Duration::from_millis(300),
@@ -189,7 +255,8 @@ fn rig_app(
         restart_timeout: Duration::from_millis(500),
         ..Default::default()
     };
-    Rig { h: Controller::spawn(cfg, deps).unwrap(), mock, be }
+    tweak(&mut cfg);
+    Rig { h: Controller::spawn(cfg, deps).unwrap(), mock, be, session }
 }
 
 fn rig() -> Rig {
@@ -2066,4 +2133,316 @@ fn forget_waits_for_a_running_setup() {
     assert_eq!(store.names(), ["bench-1"]);
     let _ = job_done(&r);
     assert_eq!(store.names(), ["bench-1"]);
+}
+
+// ---------------------------------------------------------------- session ---
+
+/// The hotkey and the button do nothing: wait long enough to see a grab
+/// that should not happen.
+fn assert_control_refused(r: &Rig, grabs: &[bool]) {
+    r.be.double_tap_ralt();
+    std::thread::sleep(Duration::from_millis(150));
+    let s = r.h.state();
+    assert!(!banner::is_captured(&s.phase) && s.phase != Phase::Pending, "hotkey took control: {:?}", s.phase);
+    r.h.send(UiCommand::ClearError);
+    r.h.send(UiCommand::Capture);
+    let s = wait(&r.h, "the button's refusal", |s| s.last_error.is_some());
+    assert_eq!(s.last_error, s.control_blocked, "the refusal says why");
+    assert!(!banner::is_captured(&s.phase), "button took control: {:?}", s.phase);
+    assert_eq!(r.be.grabs(), grabs, "no new grab");
+    r.h.send(UiCommand::ClearError);
+}
+
+/// Captured, then the session goes away with `gone`: control returns, the
+/// target is released, and nothing takes control again until `back` and an
+/// explicit request.
+fn session_goes_away_while_captured(gone: SessionEvent, back: SessionEvent, away: Away) {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    wait_grabs(&r.be, &[true]);
+    r.mock.clear_log();
+
+    r.session.send(gone);
+    let returned = copy::session_returned(away, KeyPlatform::Other);
+    let s = wait(&r.h, "control returned", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    let Phase::AutoReleased { reason, .. } = &s.phase else { unreachable!() };
+    assert_eq!(*reason, returned);
+    wait_grabs(&r.be, &[true, false]);
+    wait_release_all(&r.mock);
+    assert_eq!(r.h.router.mode(), Mode::Released);
+    let s = wait(&r.h, "blocked", |s| s.control_blocked.is_some());
+    assert_eq!(s.control_blocked, Some(copy::session_blocked(away, KeyPlatform::Other)));
+
+    // Keys pressed now (a password for the lock screen) stay here.
+    r.mock.clear_log();
+    r.be.tap(0x04);
+    assert_control_refused(&r, &[true, false]);
+    assert!(presses(&r.mock).is_empty(), "keys reached the target: {:?}", presses(&r.mock));
+
+    // The banner timed out long before anybody could read it.
+    wait(&r.h, "banner over", |s| s.phase == Phase::Released);
+
+    r.session.send(back);
+    let s = wait(&r.h, "unblocked", |s| s.control_blocked.is_none());
+    // Shown again now that somebody can read it, and control stays here.
+    let Phase::AutoReleased { reason, .. } = &s.phase else { panic!("no reason shown after coming back: {:?}", s.phase) };
+    assert_eq!(*reason, returned);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!banner::is_captured(&r.h.state().phase), "control came back by itself");
+    assert_eq!(r.be.grabs(), [true, false]);
+
+    // Asking for it works again.
+    r.be.double_tap_ralt();
+    wait(&r.h, "captured again", |s| s.phase == Phase::Captured);
+    wait_grabs(&r.be, &[true, false, true]);
+}
+
+#[test]
+fn screen_lock_returns_control_and_blocks_it_until_unlocked() {
+    session_goes_away_while_captured(SessionEvent::Locked, SessionEvent::Unlocked, Away::Locked);
+}
+
+#[test]
+fn session_switch_returns_control_and_blocks_it_until_back() {
+    session_goes_away_while_captured(SessionEvent::Inactive, SessionEvent::Active, Away::Inactive);
+}
+
+#[test]
+fn sleep_returns_control_and_blocks_it_until_resumed() {
+    session_goes_away_while_captured(SessionEvent::PreparingForSleep, SessionEvent::Resumed, Away::Sleeping);
+}
+
+#[test]
+fn lock_in_the_command_layer_returns_control_too() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.be.double_tap_ralt();
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.be.double_tap_ralt();
+    wait(&r.h, "command layer", |s| s.phase == Phase::CommandLayer);
+    r.mock.clear_log();
+    r.session.send(SessionEvent::Locked);
+    wait(&r.h, "control returned", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    wait_grabs(&r.be, &[true, false]);
+    wait_release_all(&r.mock);
+}
+
+#[test]
+fn waking_up_locked_stays_blocked_until_unlocked() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    // Lid closed: sleep and lock; then the lid opens on the lock screen.
+    r.session.send(SessionEvent::PreparingForSleep);
+    r.session.send(SessionEvent::Locked);
+    wait(&r.h, "blocked", |s| s.control_blocked.is_some());
+    r.session.send(SessionEvent::Resumed);
+    std::thread::sleep(Duration::from_millis(150));
+    let s = r.h.state();
+    assert_eq!(s.control_blocked, Some(copy::session_blocked(Away::Locked, KeyPlatform::Other)));
+    assert_control_refused(&r, &[]);
+    r.session.send(SessionEvent::Unlocked);
+    let s = wait(&r.h, "unblocked", |s| s.control_blocked.is_none());
+    // Nothing was captured when it locked, so there is nothing to explain.
+    assert_eq!(s.phase, Phase::Released);
+    r.be.double_tap_ralt();
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+}
+
+#[test]
+fn started_in_a_locked_session_refuses_control_from_the_start() {
+    let r = rig_session(FakeSession::starting(&[SessionEvent::Locked, SessionEvent::Inactive]), |_| {});
+    let s = wait(&r.h, "connected and blocked", |s| s.phase == Phase::Released && s.control_blocked.is_some());
+    assert_eq!(s.control_blocked, Some(copy::session_blocked(Away::Locked, KeyPlatform::Other)));
+    assert_eq!(copy::link_line(&s), s.control_blocked, "the window says why");
+    assert_control_refused(&r, &[]);
+    r.session.send(SessionEvent::Unlocked);
+    let s = wait(&r.h, "the other reason", |s| s.control_blocked == Some(copy::session_blocked(Away::Inactive, KeyPlatform::Other)));
+    assert_eq!(s.phase, Phase::Released);
+    assert_control_refused(&r, &[]);
+    r.session.send(SessionEvent::Active);
+    wait(&r.h, "unblocked", |s| s.control_blocked.is_none());
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+}
+
+#[test]
+fn screen_lock_does_not_stop_typing_started_from_the_window() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    const CHARS: usize = 150;
+    let fast = typing::TypeOptions { speed: typing::Speed::Fast, skip_blank_lines: false, line_wait_ms: 0 };
+    r.mock.clear_log();
+    type_text(&r, &"d".repeat(CHARS), fast, false);
+    wait(&r.h, "typing", |s| s.typing.as_ref().is_some_and(|t| t.done > 0));
+    // Nobody touches this keyboard while a long text is typed: the screen
+    // locking by itself is the expected case. A session switch is handled
+    // by the same code.
+    r.session.send(SessionEvent::Locked);
+    wait(&r.h, "blocked", |s| s.control_blocked.is_some());
+    assert!(r.h.state().typing.is_some(), "still typing after the lock");
+    // To the end (a slow runner with coarse sleeps takes a while).
+    let end = Instant::now() + Duration::from_secs(30);
+    while r.h.state().typing.is_some() || presses(&r.mock).len() < CHARS {
+        assert!(Instant::now() < end, "only {} of {CHARS} characters arrived", presses(&r.mock).len());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(presses(&r.mock).len(), CHARS);
+    let s = r.h.state();
+    assert!(s.last_error.is_none(), "{:?}", s.last_error);
+    assert!(s.control_blocked.is_some(), "still locked");
+}
+
+#[test]
+fn screen_lock_stops_a_job_started_while_captured() {
+    let r = rig_with(Arc::new(Granted), vec![slow_macro()], |_| {});
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    start_from_command_layer(&r);
+    r.mock.clear_log();
+    r.session.send(SessionEvent::Locked);
+    wait(&r.h, "control returned", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    assert_stopped_sending(&r);
+}
+
+#[test]
+fn sleep_stops_typing() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    type_text(&r, &"e".repeat(3000), STEADY, false);
+    wait(&r.h, "typing", |s| s.typing.as_ref().is_some_and(|t| t.done > 0));
+    r.session.send(SessionEvent::PreparingForSleep);
+    let s = wait(&r.h, "typing stopped", |s| s.typing.is_none());
+    assert!(s.last_error.is_none(), "stopped, not failed: {:?}", s.last_error);
+    wait_release_all(&r.mock);
+    let typed = presses(&r.mock).len();
+    assert!(typed < 3000, "stopped early ({typed})");
+    r.mock.clear_log();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(presses(&r.mock).is_empty(), "kept typing into the sleep");
+}
+
+// ------------------------------------------------------- pending, failure ---
+
+/// As on Linux: a grab waits until no key is down.
+fn deferred_rig(pending_timeout: Duration) -> Rig {
+    rig_session(FakeSession::default(), move |c| {
+        c.router.defer_grab_until_idle = true;
+        c.router.pending_grab_timeout = pending_timeout;
+    })
+}
+
+#[test]
+fn control_asked_for_with_a_key_down_is_pending_not_captured() {
+    let r = deferred_rig(Duration::from_secs(30));
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.mock.clear_log();
+    r.be.key(usage::LEFT_SHIFT, true);
+    r.h.send(UiCommand::Capture);
+    let s = wait(&r.h, "pending", |s| s.phase == Phase::Pending);
+    assert!(!banner::is_captured(&s.phase));
+    assert_eq!(copy::link_line(&s).unwrap(), "Let go of all keys and mouse buttons to control bench-1.");
+    assert_eq!(copy::input_location(&s), "Keyboard and mouse: this computer");
+    assert_eq!(copy::window_title(&s), "HIDCast");
+    assert!(copy::overlay_lead(&s).is_none());
+    // Typing now goes nowhere near the target, and nothing is grabbed.
+    r.be.tap(0x04);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(r.h.state().phase, Phase::Pending);
+    assert!(r.be.grabs().is_empty());
+    assert!(keyboards(&r.mock).is_empty(), "{:?}", keyboards(&r.mock));
+
+    // Letting go starts it.
+    r.be.key(usage::LEFT_SHIFT, false);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    wait_grabs(&r.be, &[true]);
+    r.be.key(0x05, true);
+    until_kb(&r, "B on the target", |k| k.keys[0] == 0x05);
+    r.be.key(0x05, false);
+}
+
+#[test]
+fn pending_control_can_be_cancelled() {
+    let r = deferred_rig(Duration::from_secs(30));
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.be.key(usage::LEFT_SHIFT, true);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "pending", |s| s.phase == Phase::Pending);
+    // The button (it reads "Cancel" now).
+    r.h.send(UiCommand::Release);
+    let s = wait(&r.h, "cancelled", |s| s.phase != Phase::Pending);
+    assert_eq!(s.phase, Phase::Released, "asked for by the user: no warning");
+    // Letting go afterwards starts nothing.
+    r.be.key(usage::LEFT_SHIFT, false);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(r.h.state().phase, Phase::Released);
+    assert!(!r.be.grabs().contains(&true), "never grabbed: {:?}", r.be.grabs());
+}
+
+#[test]
+fn pending_control_gives_up_and_says_why() {
+    let r = deferred_rig(Duration::from_millis(300));
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.mock.clear_log();
+    // A key whose release never comes.
+    r.be.key(0x04, true);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "pending", |s| s.phase == Phase::Pending);
+    let s = wait(&r.h, "gave up", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    let Phase::AutoReleased { reason, .. } = &s.phase else { unreachable!() };
+    assert_eq!(reason, capture_ext::PENDING_TIMEOUT);
+    assert_eq!(
+        copy::auto_release_text(reason, KeyPlatform::Other),
+        "Control did not start because a key or mouse button stayed down. Let go of everything, then try again."
+    );
+    assert!(!r.be.grabs().contains(&true), "never grabbed: {:?}", r.be.grabs());
+    assert!(!r.mock.received().contains(&HostMsg::ReleaseAll), "nothing was sent, so nothing to release");
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+}
+
+#[test]
+fn screen_lock_drops_pending_control() {
+    let r = deferred_rig(Duration::from_secs(30));
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.be.key(usage::LEFT_SHIFT, true);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "pending", |s| s.phase == Phase::Pending);
+    r.session.send(SessionEvent::Locked);
+    wait(&r.h, "dropped", |s| s.phase != Phase::Pending && s.control_blocked.is_some());
+    // Letting go on the lock screen must not start the grab.
+    r.be.key(usage::LEFT_SHIFT, false);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!banner::is_captured(&r.h.state().phase));
+    assert!(!r.be.grabs().contains(&true), "never grabbed: {:?}", r.be.grabs());
+}
+
+#[test]
+fn a_refused_grab_is_reported_not_shown_as_captured() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.be.fail_grab.store(true, Ordering::SeqCst);
+    r.mock.clear_log();
+    r.h.send(UiCommand::Capture);
+    let s = wait(&r.h, "failure shown", |s| matches!(s.phase, Phase::AutoReleased { .. }) && s.last_error.is_some());
+    let Phase::AutoReleased { reason, .. } = &s.phase else { unreachable!() };
+    assert_eq!(reason, capture_ext::GRAB_FAILED);
+    assert_eq!(
+        copy::auto_release_text(reason, KeyPlatform::Other),
+        "HIDCast could not take over the keyboard and mouse, so control stayed on this computer."
+    );
+    assert_eq!(s.last_error.as_deref(), Some("Could not take over the keyboard and mouse: OS error: the device is busy"));
+    assert_eq!(r.h.router.mode(), Mode::Released);
+    assert!(!r.be.grabs().contains(&true), "never grabbed: {:?}", r.be.grabs());
+    // Keys stay here.
+    r.mock.clear_log();
+    r.be.tap(0x04);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(presses(&r.mock).is_empty(), "{:?}", presses(&r.mock));
+
+    // Once the OS allows it, control works.
+    r.be.fail_grab.store(false, Ordering::SeqCst);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    // (The release that ended the failed attempt told the backend to ungrab.)
+    wait_grabs(&r.be, &[false, true]);
 }
