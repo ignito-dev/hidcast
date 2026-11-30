@@ -15,6 +15,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Every app build in this workflow fails unless it bundles release firmware
+  # of the current version for every board (crates/hidcast-app/build.rs).
+  HIDCAST_REQUIRE_RELEASE_FIRMWARE: "1"
 
 permissions:
   contents: read
@@ -37,10 +40,8 @@ jobs:
       - name: Release firmware
         env:
           BINDGEN_EXTRA_CLANG_ARGS: --sysroot=/usr/lib/arm-none-eabi
-        run: |
-          FLAVOR=release ./firmware/build.sh nicenano
-          FLAVOR=release ./firmware/build.sh pca10059
-          FLAVOR=release ./firmware/build.sh mdkdongle
+        # "all": one build per directory in firmware/boards.
+        run: FLAVOR=release ./firmware/build.sh all
       - uses: actions/upload-artifact@v4
         with:
           name: firmware-release

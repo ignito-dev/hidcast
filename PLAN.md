@@ -1,435 +1,586 @@
-# HIDCast — Plan
+# HIDCast: design and roadmap
 
-**A KVM without the video.** A Rust desktop app (Windows / macOS / Linux) programs a stock
-**nRF52840 Dongle (PCA10059)** to act as a USB keyboard and mouse. The dongle then plugs into a
-target PC (typically an industrial PC). The app connects to it over the host's **built‑in
+**A KVM without the video.** A Rust desktop app (Windows / macOS / Linux) sets up an nRF52840
+USB board as a *receiver*: a dongle that acts as a USB keyboard and mouse. The receiver plugs into
+a target PC (typically an industrial PC). The app connects to it over the host's **built-in
 Bluetooth LE** and forwards the host's keyboard and mouse to it. A hotkey hands control back to
 the host.
 
 ```
- Host PC (runs hidcast app)                         Target PC (industrial)
+ Host PC (runs the hidcast app)                     Target PC (industrial)
  ┌────────────────────────────┐   BLE (encrypted)   ┌──────────────────────────┐
- │ capture+grab KB/mouse      │ ─────────────────▶ │ nRF52840 dongle           │
+ │ capture + grab KB/mouse    │ ─────────────────▶ │ nRF52840 receiver         │
  │ hotkey → release           │   custom GATT svc   │  USB HID kbd + mouse     │
- │ btleplug central           │ ◀───────────────── │  (boot protocol, no      │
- └────────────────────────────┘   acks / LED state  │   drivers needed)        │
+ │ BLE central                │ ◀───────────────── │  (boot protocol, no      │
+ └────────────────────────────┘   acks, LEDs, status│   drivers needed)        │
                                                     └──────────────────────────┘
- Program mode: the same dongle plugged into the host → app flashes and provisions it over USB.
+ Setup: the same dongle plugged into the host → the app writes firmware and a key over USB.
 ```
+
+This file describes the hardware and software contracts as they are, and lists unfinished work
+in §6 and §7. How to build and use HIDCast is in [docs/GUIDE.md](docs/GUIDE.md); the phone app
+has its own plan, [IOS_PLAN.md](IOS_PLAN.md).
 
 ---
 
-## 1. Key decisions
+## 1. Hardware and key decisions
+
+**Boards.** A board is supported through a profile in `crates/hidcast-proto/src/board.rs`
+(bootloader, flash layout, LED pin) and a `firmware/boards/<name>/memory.x`.
+
+| Board | Profile | Bootloader | Status |
+|---|---|---|---|
+| nice!nano v2 and clones | `nicenano` | Adafruit UF2 (seen: 0.6.0, with S140 6.1.1 in flash) | Works with macOS and iOS hosts. A Windows laptop (Intel Bluetooth) can't find the tested clone: its 32 MHz crystal runs about 100 ppm fast, which puts the radio about 250 kHz off frequency (§7). |
+| makerdiary nRF52840 MDK USB Dongle | `mdkdongle` | makerdiary UF2 0.7.1 "nosd" | Sets up and runs; set up from a Windows host and controlled a Mac. |
+| Nordic nRF52840 Dongle (PCA10059) | `pca10059` | Nordic Open USB bootloader (Secure DFU over CDC ACM) | Written, not tested on hardware. |
 
 | Topic | Decision | Why |
 |---|---|---|
-| Hardware | **One dongle only**, using the host's built‑in Bluetooth LE | User requirement; no transmitter dongle |
-| Firmware stack | **Embassy** (`embassy-nrf` 0.11, `embassy-usb` 0.6) + **TrouBLE** (`trouble-host` 0.8) on **`nrf-sdc`/`nrf-mpsl` 0.4** | Pure‑Rust async; Nordic's link‑layer controller is linked statically, so the firmware is **one image at 0x1000** with no separate SoftDevice to flash. RMK (a production keyboard firmware) uses the same stack. |
-| Flashing | **Pluggable `Flasher` per bootloader.** **Primary: Adafruit UF2 bootloader**, as found on the test board (a nice!nano‑style board, UF2 bootloader 0.6.0, S140 6.1.1). The app finds the mounted drive by its `INFO_UF2.TXT` and copies a generated `.uf2` to it. **Secondary: Nordic Open USB bootloader** (PCA10059, Secure DFU over CDC‑ACM, `1915:521F`), using a port of `nrfdfu-rs`. | No debug probe needed. The bootloader is never overwritten, so a dongle can **always be recovered**: double‑tap the RST pad to GND (UF2), or the side RESET button (PCA10059). |
-| Board profiles | A small table keyed by UF2 `Board-ID` or USB VID:PID. Each entry holds: bootloader kind, app start address, key‑page address, LED pin(s), and how to enter the bootloader. | Clones vary; more boards are coming |
-| Firmware distribution | Firmware is embedded in the host app (`include_bytes!`, built in CI), one build per board profile | One executable does everything |
-| USB on the target | **Separate HID interfaces**: boot keyboard, boot mouse, report‑mode consumer/absolute mouse, plus a vendor (0xFF) interface for management | Boot protocol works in BIOS/UEFI on industrial PCs. Boot drivers can't handle report IDs, so each device gets its own interface. |
-| BLE service | Custom 128‑bit GATT service, **not** HID‑over‑GATT | Otherwise the host OS would claim the dongle as its own keyboard |
-| Security | Application‑layer **pre‑shared key (PSK)** set during provisioning over USB, then a per‑session HKDF key exchange and **ChaCha20‑Poly1305** with replay counters. No OS‑level BLE pairing. | Cross‑platform BLE pairing through btleplug is unreliable. This design treats the radio link as hostile. |
-| Host capture | A small per‑OS `CaptureBackend` trait, modelled on `lan-mouse`'s `input-capture` | No existing crate grabs input, reports relative mouse movement and provides raw scancodes on all three OSes |
-| Key mapping | `keycode` 1.0 (Chromium table) to convert OS key codes into USB HID usage codes | Covers the Windows, macOS and Linux (evdev) code sets, plus the media‑key page |
-| BLE central | `btleplug` ≥ 0.13.5 | Most mature cross‑platform option. Reconnection logic is ours to write. |
+| Hardware | **One dongle only**, using the host's built-in Bluetooth LE | No transmitter dongle to carry |
+| Firmware stack | **Embassy** (`embassy-nrf` 0.11, `embassy-usb` 0.6) + **TrouBLE** (`trouble-host` 0.8) on **`nrf-sdc`/`nrf-mpsl` 0.4** | Pure-Rust async. Nordic's link-layer controller is linked statically, so the firmware is one application image per board, with no SoftDevice to flash. Where the image starts depends on the board (§3). |
+| Flashing | **A `Flasher` per bootloader.** UF2: the app finds the mounted drive by its `INFO_UF2.TXT` and copies a generated `.uf2` to it. Nordic Open USB bootloader: Secure DFU over the serial port (a port of `nrfdfu-rs`). | No debug probe needed. The bootloader is never overwritten, so a dongle can always be recovered: double-tap RST to GND (UF2), or the RESET button (PCA10059). |
+| Board profiles | One table shared by the firmware and the flasher: bootloader kind, the UF2 `Board-ID`s that identify the board, application start and end, key page address, LED pin. `firmware/build.rs` checks each `memory.x` against it. | Clones vary, and the linker layout must not drift from what the flasher assumes |
+| Firmware distribution | The app bundles the firmware for every board (`include_bytes!`, `crates/hidcast-app/build.rs`). Packaged builds fail unless they bundle release firmware of the current version for every board (§2). | One executable does everything |
+| USB on the target | **Separate HID interfaces**: boot keyboard, boot mouse, consumer + system control, plus a vendor (0xFF) interface for management | Boot protocol works in BIOS/UEFI. Boot drivers can't handle report IDs, so each device gets its own interface. |
+| BLE service | Custom 128-bit GATT service, **not** HID-over-GATT | Otherwise the host OS would claim the dongle as its own keyboard |
+| Security | Application-layer **pre-shared key (PSK)** written with the firmware, then a per-session HKDF key exchange and **ChaCha20-Poly1305** with replay counters. No OS-level BLE pairing. | Cross-platform BLE pairing through btleplug is unreliable. This design treats the radio link as hostile. |
+| Host capture | A small per-OS `CaptureBackend` trait | No existing crate grabs input, reports relative mouse movement and provides raw scancodes on all three OSes |
+| Key mapping | `keycode` 1.0 (Chromium table) to convert OS key codes into USB HID usage codes | Covers the Windows, macOS and Linux (evdev) code sets, plus the media-key page |
+| BLE central | `btleplug` 0.13.5 on the desktop; CoreBluetooth on iOS, driven by the sans-IO core (§6b) | Reconnection logic is ours either way |
 
-**Dropped:** a second dongle as transmitter (Nordic ESB radio). It would give ~2–4 ms latency versus
-~10–50 ms over BLE, but the Rust ESB crates are immature and it needs extra hardware. The protocol
-crate keeps the transport abstract, so ESB can be added later if BLE latency is a problem.
-
----
-
-## 2. User flow and app modes
-
-At startup, and whenever a USB device is plugged in, the app scans USB (`nusb`):
-
-| What's on the host's USB | Mode | Action |
-|---|---|---|
-| A UF2 drive with `INFO_UF2.TXT` (e.g. `NICENANO`, USB `239A:00B3`), or `1915:521F` | **Program** | Match a board profile from `Board-ID` → "Flash HIDCast receiver?" → write the firmware **with the key built into the image** (below) → wait for it to re‑enumerate as HIDCast |
-| A UF2 board running *other* firmware (e.g. ZMK) | **Program** (guided) | Ask the user to double‑tap RST to GND so the board drops into its bootloader |
-| HIDCast VID:PID (an already programmed dongle) | **Manage** | Show its version and ID. Offer: update firmware, re‑key, rename, identify, factory reset. |
-| No dongle | **Control** | BLE scan → list known receivers → connect and do the handshake. The hotkey toggles **grab** (input goes to the target) or **release** (input stays on the host). |
-
-**Provisioning is part of flashing.** No runtime provisioning command, no button needed.
-1. The host generates a 256‑bit PSK and a 64‑bit `dev_id` using the OS random number generator.
-2. The host builds the image: the firmware plus **one extra flash page** (the *key page*) holding
-   `{magic, version, dev_id, PSK, CRC}`.
-   - UF2: the key page is just extra blocks in the `.uf2` file.
-   - Nordic DFU: append it to the application binary.
-3. The host stores the PSK and `dev_id` in the OS keychain (`keyring`) and the friendly name in its
-   config file.
-4. A running dongle has **no USB command that writes the key**. The only way to change the key is
-   to reflash from the bootloader, which needs physical access. That way, malware on the target PC
-   can't swap the key.
-5. The firmware enables APPROTECT on first boot. This blocks casual readout over the SWD pads, but
-   isn't strong against a determined attacker (see risks).
-
-**Re‑key or factory reset:** reflash with a new key page, or with a blank one, which leaves the
-dongle unpaired (LED off).
-
-**Firmware updates** keep the existing key: the app writes only the firmware blocks and leaves the
-key page alone. To get into the bootloader:
-- **UF2:** the firmware sets `GPREGRET = 0x57` (Adafruit's "UF2 mode" magic value) and resets
-  the dongle, which then mounts as a drive.
-  - **Release firmware:** only on the sealed `HostMsg::EnterBootloader`, inside an authenticated
-    BLE session. The USB vendor request is refused (stalled): the bootloader exposes the key page
-    to whatever the dongle is plugged into, normally the target PC. (An earlier "30 s after
-    plug‑in" window was dropped: the target PC controls power, so it could reopen it.)
-  - **Dev firmware** (`bootloader-anytime`) also accepts the USB vendor request.
-  - `hidcast flash --update` / `hidcast bootloader` try USB first and fall back to BLE. They only
-    do this for a dongle on the host's own USB (dev_id read via `GET_INFO`), so the bootloader
-    mounts on the host, not on a target PC.
-  - Fallback: double‑tap RST to GND.
-- **PCA10059:** `GPREGRET = 0xB1`, or drive P0.19 low (it's wired to RESET). The fallback is the
-  RESET button.
+**Not built:** a second dongle as transmitter (Nordic ESB radio). It would cut latency, but needs
+extra hardware and immature crates. The session code is transport-agnostic, so another transport
+can be added if BLE latency turns out to be a problem.
 
 ---
 
-## 3. Repository layout
+## 2. Setup, keys and firmware updates
+
+The app looks at what is plugged into the host's own USB (`hidcast-flash`: `detect`), in the
+window's receiver panel and in `hidcast devices` / `hidcast flash`:
+
+| What is on the host's USB | What the app offers |
+|---|---|
+| A board in its bootloader that a profile recognises: a UF2 drive whose `INFO_UF2.TXT` names a known `Board-ID`, or the Nordic DFU serial port `1915:521F` | **Set up**: name and target keyboard layout, then firmware plus a new key are written and the app waits for the receiver to start |
+| A bootloader it can't identify | Nothing in the window; `hidcast flash --board NAME` for someone who is sure |
+| A running receiver whose key is in this computer's key store | Update firmware, identify, rename, replace key, forget |
+| A running receiver with a key this computer doesn't have, or with none | Set up (again), which gives it a new key |
+| Nothing | **Control**: scan → connect → handshake. The hotkey toggles between *captured* (input goes to the target) and *released* (input stays on the host). |
+
+**The key is written with the firmware.** There is no runtime provisioning command.
+
+1. The host generates a 256-bit PSK and a 64-bit `dev_id` with the OS random number generator.
+2. Both go into the *key page*: one 4 KiB flash page outside the application image, holding
+   `{magic "HCK1", version, flags, dev_id, PSK, CRC-32}` (`hidcast_proto::keypage`). In a UF2
+   file the key page is extra blocks; for Nordic DFU it is appended to the application binary.
+3. The host keeps the PSK in `keys.json` in its config folder, readable by the user only, or in
+   the OS keychain when the user chooses that (`hidcast-app/src/store.rs`). Name, board, layout
+   and the other per-receiver settings are in `receivers.toml`.
+4. The running firmware only reads the key page. No USB or Bluetooth command writes it; a new key
+   takes a write from the bootloader. That way malware on the target PC can't swap the key.
+5. **Readout protection of the debug port is not enabled.** The firmware does not set APPROTECT
+   and nothing writes UICR, so the SWD pads are in whatever state the board shipped in. Together
+   with the bootloader (below), that means: whoever holds a dongle can read its key.
+
+The new key is saved on the host before anything is written, and the key it replaces is kept at
+least until the receiver has been seen running with the new one. Setup writes exactly one device
+and refuses to start when another plugged-in board could be mistaken for it; the rules are in
+the guide ("Setting up with other dongles plugged in") and in
+`hidcast-app/src/controller/local.rs` (`conflict`, `new_bootloader`, `look`).
+
+**Replacing a key** writes only the key page when the receiver already runs the bundled firmware
+(same version and flavor) and its bootloader is UF2; otherwise the whole image. A receiver with
+a blank or invalid key page shows a slow blink, advertises with an all-zero tag and rejects
+handshakes (`NotProvisioned`).
+
+**Firmware updates keep the key.** Over UF2 the app sends only the firmware blocks, and the
+bootloader erases only the pages it writes. Nordic DFU replaces the whole application including
+the key page, so there the app sends the known key again (it needs the key in its store).
+
+**Getting into the bootloader:**
+
+- The firmware writes the bootloader's magic value to `GPREGRET` (`0x57` for the UF2 bootloaders,
+  `0xB1` for the PCA10059) and resets.
+- **Release firmware** does that only on the sealed `HostMsg::EnterBootloader`, inside an
+  authenticated BLE session. The USB vendor request is refused (stalled), because the bootloader
+  exposes the key page to whatever the dongle is plugged into, normally the target PC.
+- **Dev firmware** (`bootloader-anytime`) also accepts the USB vendor request, and enters the
+  bootloader after any panic (`panic-bootloader`).
+- `hidcast flash --update` and `hidcast bootloader` try USB first and fall back to Bluetooth.
+  They only do this for a dongle on the host's own USB (its `dev_id` is read with `GET_INFO`),
+  so the bootloader mounts on the host, not on a target PC.
+- Always available: double-tap RST to GND, or the RESET button.
+
+**Firmware flavors.** `firmware/build.sh` makes a *dev* build unless `FLAVOR=release` is set.
+Dev firmware has the USB bootloader request, the panic behaviour above and test requests
+(`TEST_TYPE`, `GET_OS_FINGERPRINT`); it is for a dongle on the developer's desk and must never be
+left on a target PC. Every image carries a flavor marker, `GET_INFO` reports the flavor, and
+`hidcast flash` warns before writing a dev image. The app's build script warns when a release
+build bundles dev firmware, and with `HIDCAST_REQUIRE_RELEASE_FIRMWARE=1` (set by packaging and
+the release workflow) it fails unless every board in `board::ALL` is bundled as release firmware
+of the version in `firmware/Cargo.toml`.
+
+---
+
+## 3. Repository and flash layout
 
 ```
 hidcast/
-├─ Cargo.toml                 # host workspace: proto, host crates
+├─ Cargo.toml                 host workspace (firmware/ is a workspace of its own)
 ├─ crates/
-│  ├─ hidcast-proto/          # no_std + alloc‑free; shared by firmware and host
-│  │   ├─ msg.rs              # wire messages (postcard/serde): Hello, Confirm, Report, Heartbeat, Ack
-│  │   ├─ crypto.rs           # HKDF key schedule, AEAD framing, replay window
-│  │   ├─ hid.rs              # KeyboardState (mods+6KRO / NKRO bitmap), MouseDelta, Consumer
-│  │   ├─ macro.rs            # macro steps → timed keyboard snapshots; char→HID layout tables
-│   └─ usb_mgmt.rs         # vendor control requests: GetInfo, Provision, EnterDfu, Identify
-│  ├─ hidcast-flash/          # Flasher trait: UF2 (drive copy) + Nordic Secure DFU; board profiles; key page
-│  ├─ hidcast-capture/        # CaptureBackend trait + win / mac / linux_evdev backends
-│  ├─ hidcast-link/           # btleplug central, reconnect, coalescing, session crypto
-│  └─ hidcast-app/            # binary: mode state machine, hotkey, tray/UI, config, keyring
-└─ firmware/                  # separate workspace, target thumbv7em-none-eabihf
-   ├─ memory.x                # FLASH 0x1000..0xE0000 (minus PSK page), RAM 0x20000008 len 0x3FFF8
-   └─ src/ main.rs, usb.rs, ble.rs, session.rs, storage.rs, led.rs
+│  ├─ hidcast-proto/          no_std, shared by the firmware and every host
+│  │   ├─ msg.rs              wire messages (postcard)
+│  │   ├─ frame.rs crypto.rs session.rs   framing, key schedule and AEAD, handshake
+│  │   ├─ adv.rs              GATT UUIDs and the advertising tag
+│  │   ├─ hid.rs              keyboard / mouse reports, transition queue, mouse accumulator
+│  │   ├─ keypage.rs board.rs key page format, board profiles
+│  │   ├─ usb.rs              USB IDs, vendor requests, DeviceInfo
+│  │   └─ os_detect.rs        target-OS fingerprint and classifier
+│  ├─ hidcast-flash/          detect, image, uf2, flash (Flasher: UF2 + Nordic DFU), dfu, mgmt
+│  ├─ hidcast-capture/        CaptureBackend per OS, keymap, hotkey, router, typing layouts
+│  ├─ hidcast-link/           desktop link: transport, caching connector, btleplug, link actor
+│  ├─ hidcast-macros/         macros.toml, soft keys, macro runner
+│  ├─ hidcast-core/           sans-IO session driver and pairing codec, for phones
+│  ├─ hidcast-ffi/            UniFFI bindings of hidcast-core
+│  └─ hidcast-app/            the `hidcast` binary: window (GPUI), CLI, controller, key store
+├─ firmware/                  target thumbv7em-none-eabihf
+│  ├─ boards/<board>/memory.x one per board profile
+│  ├─ build.rs build.sh       layout check; dev / release images into dist/
+│  └─ src/                    main, ble, cmd, delivery, report, keypage, led, clock, board,
+│                             rng, panic, test_mode, clockcheck,
+│                             usb/{mod, hid, vendor, os, descriptors}
+├─ ios/                       iOS test app (XcodeGen), and HIDCastCore: the Swift package
+│                             around the generated bindings
+├─ packaging/  scripts/       app bundles and installers; development helpers
+└─ docs/GUIDE.md
 ```
 
-**Memory map: UF2 / nice!nano profile (the test board).** Checked against the board's
-`CURRENT.UF2` dump: the SoftDevice is present and the application area is empty.
+**Flash layout.** Addresses belong to the board: `hidcast_proto::board` and
+`firmware/boards/<board>/memory.x` are the definition, and the firmware build fails when the two
+disagree. As they stand:
 
-| Region | Range | Notes |
-|---|---|---|
-| MBR | 0x0 – 0x1000 | |
-| S140 6.1.1 SoftDevice | 0x1000 – 0x26000 | **Left in place, never used.** We use `nrf-sdc` instead. The MBR and SoftDevice reset path forwards to the app. |
-| Application | 0x26000 – 0xAC000 | memory.x `FLASH ORIGIN = 0x26000` |
-| **Key page** | 0xAC000 – 0xAD000 | Last page the bootloader accepts over UF2 (`USER_FLASH_END = 0xAD000`). Written only by the provisioning step of a flash. |
-| Reserved by the bootloader | 0xAD000 – 0xF4000 | UF2 writes here are refused (reserved for bootloader updates and app data) |
-| Bootloader and settings | 0xF4000 – 0x100000 | |
+| | `nicenano` | `mdkdongle` | `pca10059` |
+|---|---|---|---|
+| Below the application | MBR; S140 6.1.1 SoftDevice at 0x1000 – 0x26000, left in place and never enabled | MBR | MBR |
+| Application | 0x26000 – 0xAC000 | 0x1000 – 0xAC000 | 0x1000 – 0xDE000 |
+| Key page (4 KiB) | 0xAC000 | 0xAC000 | 0xDE000 |
+| Bootloader | UF2, from 0xF4000 | UF2, from 0xF4000 | Nordic, from 0xE0000 (settings at 0xFE000) |
 
-**Memory map: PCA10059 profile.** Application at 0x1000 – 0xDE000, key page at 0xDE000. The
-bootloader sits at 0xE0000 and its settings at 0xFE000.
-
-RAM for both profiles: `0x20000008`, length `0x3FFF8`. The SoftDevice is never enabled, so its RAM
-reservation doesn't apply.
+- **UF2 write limit.** The Adafruit bootloader accepts UF2 blocks only up to `USER_FLASH_END`:
+  0xAD000 in version 0.6.0 (the space above is reserved for bootloader updates and app data),
+  0xEA000 in 0.7.x. A block outside that range is rejected and not counted, so the transfer never
+  completes. The key page of both UF2 boards therefore sits in the last page every version
+  accepts, 0xAC000, which also bounds the application.
+- **UF2 erases only what it writes**, which is what lets a firmware update leave the key page
+  alone and a key replacement leave the firmware alone.
+- On the nice!nano the factory SoftDevice stays in flash and is never used; the firmware points
+  the vector table at its own image.
+- RAM in all three `memory.x` files starts at `0x20000008`: the MBR keeps an interrupt-forwarding
+  address in the first word.
 
 ---
 
-## 4. Wire protocol (BLE GATT)
+## 4. Wire protocol, live path and security
 
-- **Service:** custom UUID with two characteristics:
-  - `TX` (write‑without‑response): host to dongle
-  - `RX` (notify): dongle to host
-- **Advertising:**
-  - Service UUID, plus manufacturer data `{proto_ver, tag}`.
-  - `tag = HMAC(PSK, epoch)[..4]`, so only hosts that hold the key can recognise the receiver.
-  - No plain‑text name that would identify the plant or machine.
-- **Handshake** (on every connection):
-  1. `H→D Hello{dev_id, Nh}`
-  2. `D→H {Nd}`, generated with the nRF hardware RNG.
-  3. Both sides derive `K_h2d, K_d2h = HKDF-SHA256(salt = Nh‖Nd, ikm = PSK, info = "hidcast v1"‖dev_id)`.
-  4. Each side sends a `Confirm` message encrypted with its direction key.
-- **Frames:** `ctr(u32) ‖ ChaCha20-Poly1305(payload) ‖ tag16`. The nonce is the direction plus the
-  counter. Any counter that doesn't go up is rejected.
-- **Payloads:**
-  - Full **keyboard state** snapshots (modifiers plus keys), so a lost packet is fixed by the next one.
-  - **Mouse**: accumulated dx/dy/wheel/pan as i16 plus a button bitmap.
-  - Consumer keys.
-  - `Heartbeat` every 50 ms when idle.
-  - `Identify` (blink the LED).
-  - From the dongle: Caps/Num/Scroll lock LED state, so the host UI can show it.
-- **Limitation:** no forward secrecy. Anyone who obtains the PSK can decrypt recorded sessions.
-  Possible upgrade: Noise `NNpsk0` (`snow` on the host, `clatter` on the device), once the two
-  crates are confirmed to work together.
+### Service and advertising
 
-**Failsafes on the dongle (non‑negotiable).** Send an all‑released report to the target on any of:
-- BLE disconnect
-- no valid frame for **150 ms**
-- a burst of authentication failures
-- USB suspend
-- a handshake that hasn't completed
+- **Service:** one custom 128-bit service (`hidcast_proto::adv`) with two characteristics:
+  `TX` (write without response), host to receiver, and `RX` (notify), receiver to host. One frame
+  per write or notification. A frame is at most 70 bytes, so the link needs an ATT MTU of 73.
+- **Advertising:** the advertisement carries the service UUID. The scan response carries the
+  generic name "HIDCast" and manufacturer data `[proto, salt(4), tag(4)]` with
+  `tag = HMAC-SHA256(PSK, "hidcast adv" ‖ salt)[..4]`, so only a host that holds the key can
+  tell which receiver it is. A receiver without a key sends zeros for salt and tag.
+- The salt and the random static address change together: at every start and every 15 minutes
+  while advertising, never during a connection. Nothing in the advertisement is stable, and to
+  a host each address is a different peripheral.
+- One central at a time.
 
-Releases are ordered with the command stream: each release bumps an epoch, and commands accepted
-before it are dropped, so nothing from a dead session reaches USB afterwards.
+### Handshake and frames
 
-**Connection hygiene.** Only one central can be connected, so a squatter must not keep the slot:
-- A central must reach an active session within 2 s of connecting (or of a re‑Hello).
+On every connection (`hidcast_proto::session`, `crypto`, `frame`):
+
+1. `H→D Hello{proto, dev_id, Nh}`, with a 32-byte nonce.
+2. `D→H Challenge{proto, Nd}`, its nonce from the nRF hardware RNG, or `Reject(reason)`.
+3. Both sides derive
+   `K_h2d ‖ K_d2h = HKDF-SHA256(salt = Nh‖Nd, ikm = PSK, info = "hidcast v1 session" ‖ dev_id)`.
+4. Each side's first sealed message is `Confirm`. The session is active once both arrived.
+
+A `Hello` in any state starts over.
+
+```
+plaintext: [0x01] [postcard(Hello | Challenge | Reject)]
+sealed:    [0x02] [ctr: u32 LE] [ChaCha20-Poly1305(postcard(HostMsg | DeviceMsg))] [tag: 16]
+```
+
+The nonce is the direction plus the counter, and the header and the direction are authenticated
+with the message. A receiver of frames rejects any counter that is not greater than the last one
+it accepted (gaps are fine), so nothing can be replayed within a session, and fresh nonces make
+every session's keys new.
+
+### Messages
+
+- **Host to receiver:** `Keyboard` (a full snapshot: modifiers plus up to six keys), `Mouse`
+  (buttons as state; dx/dy as i16, wheel and pan as i8, all relative), `Consumer` and `System`
+  (the usage held, 0 for none), `ReleaseAll`, `Heartbeat` (at least every 50 ms while nothing
+  else is sent), `Sync(n)`, `Identify`, `EnterBootloader`.
+- **Receiver to host:** `Leds` (Caps/Num/Scroll lock as the target sets them), `SyncAck(n)`,
+  `Status` (USB configured, boot protocol, suspended), `LinkQuality` (RSSI of the host's
+  packets), `TargetOs` (§6a), `EnteringBootloader`.
+
+Reports are full state, so a lost transition can never leave a key held. The hosts still keep
+every key and button transition in order while it waits for room on the link, so that a quick
+tap arrives as a press and a release; only mouse motion is added up. The receiver never
+auto-repeats keys; the target OS does that.
+
+### The live path on the receiver
+
+There is one path from the radio to USB (`firmware/src/ble.rs`, `cmd.rs`, `delivery.rs`,
+`usb/hid.rs`):
+
+```
+BLE session ──▶ command dispatcher ──▶ outbox: one queue per HID interface ──▶ USB HID writers
+(ble.rs)        (cmd.rs)               with delivery tracking (delivery.rs)     (usb/hid.rs)
+```
+
+1. **BLE session.** A frame that authenticates in an active session feeds the link watchdog.
+   Its HID message, or its `Sync`, is submitted to the dispatcher tagged with the *release
+   epoch* current at that moment.
+2. **Command dispatcher.** Every failsafe release (below) bumps the epoch, and the dispatcher
+   drops commands whose tag is stale. A command accepted before such a release can therefore
+   never be applied after it, however the tasks are scheduled.
+3. **Outbox.** Keyboard, mouse and consumer/system control each have their own queue, endpoint
+   and writer task, so a target that never reads one interface (a BIOS that ignores the mouse)
+   can't block the others. The outbox counts, per interface, what was queued and what is done
+   with.
+4. **USB HID writers** hand reports to their endpoints, in boot or report protocol as the target
+   selected, and tell the outbox what became of each one.
+
+**`Sync` and `SyncAck`.** `Sync(n)` asks whether the reports sent before it have reached the
+target. It travels the same path, which puts it in order with them, and is answered with
+`SyncAck(n)` once they have. Hosts use it to pace chords, typing and macros. The exact contract
+is the doc on `HostMsg::Sync`; in short, for firmware 2.4.0 and later:
+
+- A keyboard report counts once the target has collected it. The USB driver only shows that
+  indirectly: an endpoint takes the next packet after the target collected the previous one. So
+  a report with a key down counts when the endpoint has taken it, and the all-released report,
+  after which nothing may follow, counts when the endpoint takes one more packet (the writer
+  offers the all-released report a second time when a `Sync` is waiting for it). A job that ends
+  with a release can't be acknowledged with a key stuck down.
+- A mouse or consumer/system report counts when its endpoint has taken it. An interface that
+  has had a report waiting for 100 ms without progress counts as not read by the target and is
+  left out, so it can't hold up typing.
+- **There is no negative answer.** If a report before the `Sync` was thrown away (the target is
+  suspended or has not configured the receiver, a release dropped it, its queue overflowed),
+  the `Sync` is never acknowledged. Hosts wait one second, then fail the step and release
+  everything; the receiver stops waiting after about a second too.
+- Firmware before 2.4.0 answered within 100 ms whether or not the reports had gone out.
+
+**Releases and failsafes.** The receiver sends the all-released report on every interface, and
+drops what was still queued or held by a writer, on any of:
+
+- **Link loss:** a disconnect, a session error or an abandoned handshake. This also forgets the
+  session's unanswered `Sync`s.
+- **Link watchdog:** no valid frame for **150 ms** in an active session.
+- **USB suspend, bus reset, deconfiguration, or power removed.** While the target is suspended
+  or has not configured the receiver, reports from the host are dropped on arrival rather than
+  kept: kept, they would all be typed in at once when the target wakes or finishes enumerating.
+  The receiver can't wake a sleeping target.
+- `EnterBootloader`, before the reset.
+- **Host `ReleaseAll`.** Unlike the failsafes above it is part of the command stream: it takes
+  effect in order with the reports around it, and reports sent after it stand.
+
+The one thing a release can't take back is a report an endpoint already holds; it goes out with
+the all-released report right behind it. Independently, a hardware watchdog resets the chip if
+the firmware's main loop stops for 2 s.
+
+### Connection hygiene
+
+Only one central can be connected, so a squatter must not keep the slot (`firmware/src/ble.rs`):
+
+- A central must reach an active session within 2 s of connecting (or of a new `Hello`).
 - At most 3 handshakes per connection.
-- Repeated bad frames get the central disconnected. Advertising resumes immediately.
-- A 1 s global backoff (`Reject(RateLimited)`) follows real authentication failures only (bad
-  Confirm or MAC), not wrong‑dev_id Hellos.
-- The host treats `Reject(UnknownDevice | NotProvisioned | Version)` as final only after 3 in a
-  row, because Rejects are plaintext and can be forged. After any failed handshake it also
-  rescans, prefers the strongest matching peripheral, and tries the one that failed last.
+- After 4 bad frames the central is disconnected. Advertising resumes immediately.
+- A 1 s global backoff (`Reject(RateLimited)`) follows real authentication failures only (a bad
+  `Confirm` or MAC), not `Hello`s for another `dev_id`, so an attacker can't lock the owner out.
+- The receiver asks for a 7.5–15 ms connection interval; the central decides.
 
-The random static address rotates together with the advertising salt: at boot and every 15 min
-while advertising, never during a connection.
+Hosts (`hidcast-link`, and `hidcast-core` for phones) give a handshake 3 s, back off from 250 ms
+to 5 s between attempts, and treat `Reject(UnknownDevice | NotProvisioned | Version)` as final
+only after 3 in a row, because rejects are plaintext and can be forged. Because the receiver's
+address changes, a remembered peripheral is only a shortcut for the reconnect after a short
+dropout: any attempt that doesn't lead to a session is followed by a scan. Of several
+peripherals that match, the desktop tries the strongest first and the one that failed last
+after the others.
 
-The dongle never auto‑repeats keys; the target OS does that. The LED shows:
+### Status LED
 
-| LED | Meaning |
+One LED, patterns from `firmware/src/led.rs`:
+
+| Pattern | Meaning |
 |---|---|
-| Off | Unprovisioned |
-| Slow blue | Advertising |
-| Solid green | Session active |
-| Red flash | Authentication failure |
+| Slow blink | No valid key page |
+| Short blip every 2 s | Advertising |
+| Double blink every second | Bluetooth not running, or a central is connected without a session |
+| On, with a short off-blink every 2 s | Session active |
+| Fast blink | Identify (2 s); a 0.3 s burst is a failed authentication |
+
+### Compatibility rules
+
+Receivers stay in use with whatever firmware they were set up with, and are updated only when
+someone plugs them into a host again. So:
+
+- **Wire enums only grow at the end.** New `HostMsg`, `DeviceMsg` and `TargetOs` variants are
+  appended, which keeps the encoding of the existing ones; a peer drops a frame it can't decode.
+- **`GET_INFO` only grows at the end.** `DeviceInfo` gained `flavor`, then `target_os`, then
+  `lf_clock`, then `lf_crystal_ppm`. Older hosts ignore the trailing bytes. The app has to read receivers of every
+  age, to show what they run and to decide whether and how to update them, so
+  `DeviceInfo::decode` keeps a decoder for each older layout and reports the missing fields as
+  unknown. Those decoders stay for as long as such receivers may be out there.
+- `PROTO_VERSION` (1) is in `Hello`, `Challenge` and the advertisement; a mismatch is rejected.
+- The pairing invite format has its own version byte and fixed test vector (§6b).
+
+### Security summary
+
+- Every frame is encrypted and authenticated with per-session keys; replays are rejected; the
+  advertisement reveals nothing stable.
+- **No forward secrecy.** Anyone who obtains the PSK can decrypt recorded sessions.
+- **Physical access = key access.** In its bootloader, a dongle serves its flash, key page
+  included, to whatever it is plugged into (`CURRENT.UF2`), and double-tap RST gets there
+  without any software. The debug port is not protected either (§2). A lost dongle's key is
+  dead: forget it on every host.
+- Release firmware keeps the target PC's software out of the bootloader; dev firmware doesn't
+  (§2).
+- A key is shared between controllers by copying it (§6b); the receiver can't tell them apart
+  or drop one of them.
+- `--dry-run` output that contains a key is written readable by the user only.
 
 ---
 
 ## 5. Host input capture
 
-| OS | Grab + suppress | Mouse deltas | Notes |
+| OS | Grab and suppress | Mouse deltas | Notes |
 |---|---|---|---|
-| Windows | `WH_KEYBOARD_LL` / `WH_MOUSE_LL`; the callback returns 1 to swallow the event | Raw Input (`RIDEV_INPUTSINK`) for unaccelerated deltas, with the LL‑hook delta as fallback | Ctrl+Alt+Del, Win+L, UAC prompts and elevated windows can't be captured. Callbacks must return immediately (the hook is removed after about 1 s). |
-| macOS | `CGEventTap` (default/active option); returning NULL swallows the event. Freeze the cursor with `CGAssociateMouseAndMouseCursorPosition(false)`. | `kCGMouseEventDeltaX/Y` | Needs Accessibility and Input Monitoring permissions. Re‑enable the tap if the OS disables it. Detect Secure Event Input and warn. Media keys arrive as `NSSystemDefined` events. A **signed .app** is needed or permissions reset on each build. |
-| Linux | `evdev` `EVIOCGRAB` on all keyboards and mice, with hotplug via udev | Native `REL_*` and `REL_WHEEL_HI_RES` | Works on X11, Wayland and the console. Needs the `input` group or a udev rule (document that this is keylogger‑level access). Grab only once no keys are held down. |
+| Windows | `WH_KEYBOARD_LL` / `WH_MOUSE_LL` on a dedicated thread; returning 1 swallows the event | Raw Input (`RIDEV_INPUTSINK` on a message-only window), else differences of the hook's points | Ctrl+Alt+Del, Win+L, UAC prompts and elevated windows are never seen. Callbacks only call the sink: Windows silently removes slow hooks. |
+| macOS | `CGEventTap` (session level, active) on its own run-loop thread; returning NULL swallows the event. The cursor is frozen with `CGAssociateMouseAndMouseCursorPosition(false)`. | From the tap's events | Needs Accessibility and Input Monitoring. The tap is re-enabled when the OS disables it for being slow. Secure Event Input is detected. Media keys arrive as `NSSystemDefined` events. Needs a stably signed .app, or the grants reset with every build. |
+| Linux | `evdev` on every keyboard and mouse, `EVIOCGRAB` while captured; `/dev/input` is rescanned every 2 s for hotplug | Native `REL_*`, including `REL_WHEEL_HI_RES` | Works on X11, Wayland and the console. Needs the `input` group or the udev rule, which is keylogger-level access. The grab starts only once no key is held, and the kernel drops it when the app exits. |
 
-**Core logic (OS‑independent):**
-- Track pressed keys and buttons.
-- Drop OS autorepeat.
-- When releasing, send all‑keys‑up to the target and swallow any leftover key‑ups locally.
-- Coalesce mouse movement: send only when the write queue can take it (1–2 writes in flight), so a
-  backlog never builds.
-- Scroll is normalised to detents (Windows 120 units, macOS pixel accumulation, evdev hi‑res/120).
+**Routing** (`hidcast-capture/src/router.rs`, the same on every OS):
 
-**Hotkey** (no F‑keys: many laptops need Fn for them):
-- Default: **double‑tap Right Alt** (Right Option on macOS), two short taps within 300 ms with no
-  other key in between. Toggles grab/release.
-  - Holding AltGr to type accented characters never triggers it (long press ≠ tap).
-- Configurable: any double‑tap key or a chord such as `Ctrl+Alt+Space`.
-- The second tap is never forwarded, and an all‑up is sent on trigger so nothing sticks on the
-  target.
-- Matching uses left/right‑specific key codes and ignores the fake LCtrl that Windows generates for AltGr.
+- It tracks pressed keys and buttons, drops OS auto-repeat, and decides per event whether the
+  host or the target gets it.
+- On release it sends all-keys-up to the target, and swallows the key-ups that still arrive
+  locally.
+- Mouse motion is added up and sent when the link has room, so a backlog never builds. Scroll is
+  normalised to 1/120 detent units on every OS.
+
+**Hotkey** (no F-keys: many laptops need Fn for them):
+
+- Default: **double-tap Right Alt** (Right Option on macOS). The second press must start within
+  300 ms of the first, each press must be shorter than 250 ms, and no other key or button may be
+  pressed in between. Holding AltGr to type never triggers it.
+- Configurable: a double tap of another key, or a chord such as `Ctrl+Alt+Space`.
+- While captured, the hotkey opens the command layer (§5b). Once it has triggered, neither it
+  nor the command key after it is forwarded.
 
 **Safety nets on the host:**
-- A watchdog releases the grab if the capture or link thread stalls, or the link is down for more than 2 s.
-- The grab is released when the host session locks or goes to sleep.
-- On Linux the grab is released automatically when the app exits.
+
+- **Emergency release:** both Shift keys held for 3 s, whatever the hotkey is.
+- Control returns when the link is down for more than 2 s, when the backend loses its hook or
+  tap, and when the window closes.
+- On Linux the kernel releases the grab if the app dies.
 
 ---
 
 ## 5b. Soft keys and macros
 
-Some chords never reach the app because the host OS handles them first:
-- Ctrl+Alt+Del
-- Win+L
-- Cmd+Tab and Cmd+Space on macOS
-- Ctrl+Alt+F<n> on Linux
+Some chords never reach the app because the host OS handles them first: Ctrl+Alt+Del, Win+L,
+Cmd+Tab and Cmd+Space on macOS, Ctrl+Alt+F<n> on Linux. The receiver is a real USB keyboard to
+the target, so the target accepts these chords when HIDCast generates them. Two ways to do that:
 
-The dongle is a real USB keyboard to the target PC, so the **target accepts these chords if we
-generate them ourselves**. Two ways to trigger them:
+1. **Send keys** in the window, used while released (the mouse is local then): a click sends the
+   chord to the selected target. The built-in set depends on the target's OS
+   (`hidcast-macros/src/softkeys.rs`).
+2. **The command layer while captured.** The hotkey, then a key:
+   - `Del` or `Backspace` → Ctrl+Alt+Del (Force Quit on a Mac target)
+   - `L` → lock the target
+   - `1`…`9` → the macro in that slot (in the window; `hidcast connect` has no macro keys)
+   - `Esc` → return control
+   - The hotkey and the key after it are never forwarded. With no key within 1.5 s, control
+     returns.
 
-1. **Soft‑key panel** (in the app window or tray, used while released, so the mouse is local).
-   Clicking a button sends that chord to the selected target without grabbing.
-   - Built‑in buttons: Ctrl+Alt+Del, Win, Win+L, Win+R, Alt+Tab, Alt+F4, Ctrl+Esc, Print Screen,
-     Ctrl+Alt+F1…F12, Sys Req, F13–F24, Power/Sleep (System Control page), media keys.
-   - Option for **sticky modifiers** (click Win, then type with the grab active).
-2. **Command layer while grabbed** (tmux‑style). Trigger the hotkey, then a key:
-   - double‑tap RAlt, then `Del` (or `Backspace`) → Ctrl+Alt+Del
-   - then `L` → Win+L
-   - then `1…9` → macro 1…9
-   - then `Esc` → release the grab
-   - The prefix and the following key are never forwarded. A prefix with no follow‑up within 1.5 s
-     falls back to toggling the grab.
+**Macros** are in `macros.toml` in the config folder. Each has a name, optionally a slot (1–9),
+the receivers and target OSes it applies to and `confirm`, and a list of steps: `chord`,
+`press` / `release`, `type` and `delay_ms`.
 
-**Macros:**
-- User‑defined in the config (TOML). Each is a named sequence of steps:
-  - `chord`: e.g. `Ctrl+Alt+Del`
-  - `press` / `release`
-  - `type "text"`
-  - `delay ms`
-- Each macro can be bound to a panel button and a command‑layer key, and optionally limited to
-  specific targets.
-- **Running a macro:**
-  - The host expands it into timed keyboard‑state snapshots.
-  - Steps are sent as ordinary encrypted frames, and the dongle acknowledges each one so the host
-    paces the sequence.
-  - The dongle's failsafe still applies: if the link drops mid‑macro, everything is released.
-  - Long macros can be **cancelled** with the hotkey.
-- **`type "text"` needs the target's keyboard layout.**
-  - HID sends key positions, not characters, so each target has a `layout` setting (default
-    `en-US`; others such as `en-GB` and `de-DE`) used to convert characters into keystrokes.
-  - Characters missing from the layout are refused rather than guessed.
-  - Optional: a **"type clipboard"** soft key that pastes the host's clipboard text into the target
-    as keystrokes. Useful for industrial PCs with no network.
-- **Safety:**
-  - Show a confirmation the first time a macro is used on each target.
-  - Rate‑limit typing (default 10 ms per key, configurable; slow PLC HMIs drop fast input).
-  - The UI lists exactly what each macro will send.
+- **Running one.** The host turns the steps into keyboard reports. They go out as ordinary
+  sealed frames, each step followed by a `Sync`, so the receiver's acknowledgement paces the
+  sequence (§4). A macro, a chord or typed text owns the keyboard, consumer and system reports
+  while it runs; what the user holds meanwhile is restored when it ends. A step that isn't
+  acknowledged stops the job, releases its keys and reports why.
+- The hotkey cancels a running macro. If the link drops, the receiver's failsafe releases
+  everything.
+- **Typing needs the target's keyboard layout.** HID sends key positions, not characters, so
+  each receiver has a layout setting (`en-US` by default, `en-GB`, `en-GB-mac`) used to turn
+  characters into keystrokes. Text with a character the layout can't type is refused as a whole
+  rather than guessed at.
+- **Type text** in the window types the clipboard, a file or entered text into the target, for
+  machines with no network.
+- **Safety.** A macro asks for confirmation before its first run on a target, and every time
+  with `confirm = true`. Typing waits 10 ms after each press and release by default (slow HMIs
+  drop fast input). The window shows exactly what a macro will send.
 
 ---
 
-## 5c. App UI: no hidden state (user requirement)
+## 5c. App UI: no hidden state
 
-**No tray/background app.** A normal window is shown whenever HIDCast runs, and closing it quits the
-app and releases everything. The user must never wonder "why isn't my keyboard working?".
+**No tray or background app.** A normal window is shown whenever HIDCast runs, and closing it
+quits the app and releases everything. The user must never wonder "why isn't my keyboard
+working?".
 
-- **Status banner** (large, colour‑coded, plain language):
-  - grey *Searching*
-  - blue *Connected, released*: "your keyboard & mouse control THIS computer"
-  - orange/red **CAPTURED**: "going to <target>. To get them back: double‑tap Right Alt/⌥, then Esc"
-  - purple *Command layer*: lists the keys
-  - yellow *Auto‑released (reason)*: shown for a few seconds
-- **Always‑on‑top, click‑through overlay** while captured: "● Controlling <target> · double‑tap
-  Right ⌥ to return". The window border also turns orange while captured.
-- **Audio cues**: distinct tones on capture and release, because the user is looking at the
-  target's screen, not this one.
-- **Emergency release independent of the hotkey**: hold **both Shift keys for 3 s**. Shown in
-  every state. The watchdog and link‑loss auto‑release remain.
-- "Control <target>" button (an alternative to the hotkey), receiver selector, link status, and
-  the target's lock LEDs.
-- Soft‑key panel, macros, "Type clipboard" (§5b).
-- macOS permissions screen with steps and buttons that open the right Settings pages.
-- Tech: **GPUI** via Longbridge's `gpui-kit` (gpui-component + Lucide icons), pinned exactly. The overlay is a GPUI `PopUp` window plus native click-through on macOS (`gui/native.rs`). Visual direction: ISA-101-style calm greys, safety amber (#F0A202) only for the captured state, route-diagram hero, keycap shortcuts.
-
----
-
-## 6. Phases
-
-**Phase 0 — Foundations (single agent, ~1 day)**
-- Workspace skeleton, CI (host on 3 OSes, plus a firmware cross‑build).
-- `hidcast-proto`: messages, crypto framing, HID state types, with unit tests and test vectors.
-
-**Phase 1 — three tracks in parallel**
-
-| Track | Scope | Done when |
-|---|---|---|
-| **A. Firmware** | Embassy USB composite (boot kbd, boot mouse, consumer, vendor iface with MS OS 2.0 descriptors so Windows needs no driver). Vendor requests GetInfo / Provision / EnterDfu. Flash storage. LED. A test mode that types a string. | The dongle enumerates on Win/mac/Linux and works in a BIOS screen |
-| **B. Flashing + USB management (host)** | `hidcast-flash`: `Flasher` trait. **UF2 first**: find the drive, build the UF2 (base 0x26000, plus the key page), copy it, wait for the dongle to re‑enumerate. Nordic DFU (port of `nrfdfu-rs`) second. Board profiles. `nusb` management client. | `hidcast flash` turns the blank test board into a HIDCast receiver; `hidcast info` reads it |
-| **C. Capture** | `CaptureBackend` for Windows, macOS and Linux; mapping to HID usage codes; hotkey and command‑layer state machine | A CLI prints HID reports while grabbed, the hotkey releases, and no keys get stuck |
-
-**Phase 2 — BLE link (two tracks)**
-- **D. Firmware BLE:** TrouBLE peripheral, GATT service, session crypto, failsafe timers, and a
-  connection‑parameter request for a 7.5–15 ms interval.
-- **E. Host link:** btleplug scan and tag matching, handshake, reconnect, coalescing, heartbeat.
-- **Milestone:** end‑to‑end typing and mouse movement on the target. Measure latency on each host OS.
-
-**Phase 3 — Product**
-- Provisioning UX with the button confirmation, the keyring, and multiple receivers (names, Identify).
-- **App window, not a tray app** (§5c): status banner, captured overlay, audio cues, emergency release.
-- **Soft‑key panel, command layer, macro engine** (§5b):
-  - The command layer belongs in Track C's hotkey state machine; build it early.
-  - The panel and the macro editor come in this phase.
-  - Layout tables for `type "text"`.
-- Firmware update path, factory reset, re‑key.
-- Packaging: signed, notarized macOS .app; Windows MSI/exe; Linux AppImage/.deb with a udev rule.
-
-**Phase 4 — Hardening**
-- Fuzz the frame parser (`cargo fuzz`).
-- Replay and tamper tests.
-- Soak test: 8 h of mouse jiggle with link drops.
-- Test on real industrial PCs: BIOS, USB 1.1 hubs, KVM switches.
+- **Status banner** (large, plain language), always one of:
+  - no receiver, searching or connecting
+  - connected and released: the normal state, in calm greys with a green dot for the link
+  - **captured**, in amber, with how to get back
+  - command layer, in amber, with its keys
+  - control returned on its own, with the reason, for a few seconds, in red
+- **An always-on-top overlay** while captured: a small amber pill at the top of the main
+  display that says what is being controlled and how to return. It is never focused, and
+  click-through where the OS allows.
+- **Audio cues:** a rising tone on capture, a falling one on release and a distinct warning when
+  control returns on its own, because the user is looking at the target's screen.
+- **Emergency release** (both Shift keys for 3 s) is shown in every state.
+- A **Take control** button as an alternative to the hotkey, the receiver selector, link
+  quality, the target's lock LEDs and its detected OS.
+- Send keys, macros and Type text (§5b); the panel for a receiver plugged into this computer
+  (§2); settings.
+- macOS: a permissions screen with the steps and buttons that open the right Settings pages.
+- One window at a time: starting HIDCast again brings the running window forward.
+- Tech: **GPUI** through Longbridge's `gpui-kit`, pinned exactly. Colour is kept for states
+  that need attention: amber only for captured and the command layer, red only briefly.
 
 ---
 
-## 6a. Target OS detection (step 4, queued)
+## 6. Roadmap
 
-The receiver fingerprints the target's OS from USB enumeration behaviour:
-- descriptor request order and lengths (e.g. Linux asks for strings with wLength 255)
-- Windows‑only MS OS 2.0 descriptor requests
-- boot‑protocol use means BIOS/UEFI
+What is not finished. Open questions that need a measurement or a decision are in §7.
 
-It reports the result over the sealed session.
-- **It's a hint, not truth.** Hubs, KVMs and VMs can confuse it, so the user can override it per
-  receiver. It can't detect the keyboard *layout*; that stays manual.
-- **Uses:**
-  - Show "Windows PC / Mac / Linux PC (detected)" and "in BIOS/UEFI".
-  - OS‑aware soft keys. Lock: Win+L / Ctrl+⌘+Q. Task Manager ↔ Force Quit (⌥⌘Esc).
-  - OS‑scoped macros.
-  - **Optional Cmd↔Ctrl swap** when the controlling OS and the target OS differ (Mac → Windows/Linux:
-    ⌘C sends Ctrl+C). It's a pure modifier remap of keyboard snapshots: LGUI↔LCTRL, RGUI↔RCTRL.
-    Per‑receiver setting, default **on** for Mac→PC. Never applied to the hotkey or the emergency
-    release.
+**Hardware testing**
 
----
+- The PCA10059 has never run this firmware, and with it the Nordic DFU flasher has never
+  written to a real board.
+- A Linux host.
+- Firmware 2.4.0's delivery tracking (§4) on real targets: BIOS setup screens, targets that
+  sleep and wake, USB 1.1 hubs and KVM switches.
+- Target-OS detection misreads a Mac as "iPadOS/iOS" (seen on macOS 27 with both tested
+  dongles, §6a); the signatures need retuning.
+- Controlling from a Windows host through the MDK dongle, and the iPhone test app's remaining
+  checks (IOS_PLAN.md).
 
-## 6b. Future: iOS and Android apps
+**Security**
 
-**The iOS app now has its own detailed plan: [IOS_PLAN.md](IOS_PLAN.md).** The notes below are
-the original sketch; where they differ, IOS_PLAN.md wins (e.g. BLE goes through CoreBluetooth in
-Swift, not btleplug).
+- Enable readout protection of the debug port (APPROTECT) when a receiver is set up. Nothing
+  does today (§2). On the chip revisions where it can be bypassed it only stops casual readout.
+- An allocated USB product ID in place of the test ID `1209:0001`, and a Bluetooth company ID in
+  place of `0xFFFF`, before a public release.
+- Forward secrecy, for example Noise `NNpsk0`.
+- Keys per controller, so that one phone or laptop can be dropped without replacing the key for
+  all of them (§6b).
 
-The dongle and protocol don't change. The phone or tablet is just another BLE central holding a
-receiver's key.
+**Product**
 
-- **What a mobile app can do:**
-  - **Touch remote:** on‑screen trackpad, keyboard, soft keys, macros, "type clipboard". Works on
-    any phone.
-  - **Hardware keyboard and trackpad on a tablet, while the app is in the foreground:**
-    - iPadOS: `GCKeyboard` / `UIPress` key events, and **pointer lock**
-      (`prefersPointerLocked`) for relative mouse deltas.
-    - Android: hardware key events, and **pointer capture** (`View.requestPointerCapture`).
-    - This turns an iPad or Android tablet with a keyboard into a pocket KVM controller for
-      industrial PCs.
-  - **Not possible:** global capture of other apps' input (neither OS allows it), and flashing a
-    dongle from iOS (no USB mass storage or serial access).
-  - **Android only:** UF2 or Nordic‑DFU flashing over USB‑OTG is possible later.
-- **Shared Rust core:**
-  - `hidcast-proto`, the session/link logic and macros are compiled for iOS and Android and
-    exposed to Swift/Kotlin with **UniFFI**.
-  - BLE goes either through btleplug's iOS/Android backends or through a thin native BLE
-    transport implementing the `Transport` trait.
-  - UI is native: SwiftUI and Jetpack Compose.
-- **Keys on mobile:** the iOS Keychain and Android Keystore. Desktop → mobile key transfer via a
-  one‑time QR code, encrypted with a short code shown on the desktop. The same key can live on
-  several controllers; the dongle still allows only one connection at a time.
-- **Impact on current work:** keep the `Controller` and UiState logic free of desktop‑only
-  dependencies (capture backends behind a trait, no eframe), so it can move into a shared
-  `hidcast-core` crate.
+- The phone app, and the desktop's side of pairing (§6b).
+- More typing layouts than `en-US`, `en-GB` and `en-GB-mac`.
+- Target-OS detection uses three signals; more are recorded in the fingerprint and wait for
+  collected data (§6a).
+- Linux packages beyond the tarball.
+
+**Hardening**
+
+- Fuzzing of the frame and message parsers.
+- A soak test: hours of mouse movement with link drops.
+- Latency measurements on each host OS.
 
 ---
 
-## 7. Risks and open questions (verify early, mostly in Phase 1)
+## 6a. Target OS detection
 
-1. **Booting at 0x26000 while S140 sits unused at 0x1000.** RMK and ZMK do this on nice!nano
-   boards, but it needs a first test with a "blink plus USB HID" image. **This is the first
-   hardware milestone on the board you have.**
-2. **GPREGRET entry to the bootloader** (`0x57` for UF2, `0xB1` for PCA10059). Double‑tap RST,
-   which needs physical access, always works.
-3. **Clone boards vary** in LED pins, whether a 32 kHz crystal is fitted, and bootloader builds.
-   Board profiles absorb this. Use the internal RC oscillator (LFRC) as the BLE low‑frequency
-   clock if a board has no crystal.
-4. **Physical key extraction.** The SWD pads are exposed and APPROTECT on older chip revisions can
-   be bypassed. Someone who steals a dongle could recover its key, so revoke that key in the app
-   (forget the dongle, then re‑key the others).
-   - **The UF2 bootloader serves the key page as well.** While the dongle is in the bootloader,
-     whatever it is plugged into can read `CURRENT.UF2`, including the key page at 0xAC000, and
-     write new firmware. This is inherent to the stock bootloader, and double‑tap RST gets there
-     without any software. **Physical access = key access.**
-   - Release firmware therefore never enters the bootloader on a USB request, only on the sealed
-     BLE `EnterBootloader`. The host sends that only when the dongle is on its own USB port.
-   - Dev builds (`FLAVOR=dev`) accept the USB request and must never be left on a target PC.
-     `hidcast info` shows the flavor, and `hidcast flash` warns loudly about dev images.
-   - `--dry-run` `.uf2` files that contain a key are written with mode 0600; delete them after
-     use.
-3. **Windows connection interval.** Windows 10 may give 30–50 ms and ignore the dongle's request.
-   Measure with nRF Sniffer. If it's too slow, revisit ESB with a second dongle.
-4. **Windows Raw Input while the LL hook is swallowing events.** Prototype first in Track C.
-5. **SET_PROTOCOL (boot ↔ report) handling in `embassy-usb` HID.** May need a small patch or a custom class.
-6. **Nordic SDC licence.** It only allows use on Nordic chips, which is fine, but include the licence text.
-7. **USB VID:PID.** Use the pid.codes test PID `1209:0001` during development and apply for a real
-   PID (open source) or buy one before release.
-8. **No debug probe.** Firmware logs go over the vendor interface or a debug CDC‑ACM port. Every
-   flash cycle is press‑button‑then‑DFU, roughly 5 s, which is acceptable. An SWD probe (solder
-   pads on the back of the dongle) is optional but speeds up firmware debugging.
+The receiver fingerprints the target's OS from the way it enumerates the USB device
+(`hidcast_proto::os_detect` has the classifier, `firmware/src/usb/os.rs` feeds it every SETUP
+packet). Strongest signal first:
 
-## 8. What's needed from you
-- **Have:** one nice!nano‑style UF2 board (blank; `Board-ID: nRF52840-nicenano`). It's enough for
-  Phases 0–2. Later: a second board for multi‑receiver testing, a genuine PCA10059 for the Nordic
-  DFU path, and other clones.
-- Optional: a fine wire or tweezers to short RST to GND (bootloader recovery).
-- Test machines: one host per OS you care about, plus a representative industrial PC.
-- An Apple Developer ID if macOS distribution matters (signing affects permission persistence).
+- a HID `SET_PROTOCOL(Boot)` means BIOS/UEFI;
+- a request for the MS OS 2.0 descriptor set (or the MS OS 1.0 string) means Windows;
+- otherwise the lengths the target asks for when it reads string descriptors, a heuristic ported
+  from QMK, tell Windows, Linux, macOS and iOS apart.
+
+The guess has to hold for 250 ms before it is reported: over the sealed session as
+`DeviceMsg::TargetOs`, and in `GET_INFO`.
+
+- **It's a hint, not truth.** Hubs, KVMs, VMs and USB-redirecting remote desktops can change
+  what the receiver sees, so the user can override it per receiver. It can't detect the keyboard
+  *layout*; that stays a setting.
+- **What uses it** (`hidcast-app/src/controller/target.rs`, `hidcast-macros/src/softkeys.rs`):
+  - The window shows the target's OS.
+  - Soft keys and the command layer follow it: lock is Win+L or Ctrl+⌘+Q, `Del` is Ctrl+Alt+Del
+    or Force Quit (⌥⌘Esc). An unknown target gets the Windows set.
+  - Macros can be limited to target OSes.
+  - **The ⌘/Ctrl swap.** A pure remap of keyboard snapshots, LGUI↔LCTRL and RGUI↔RCTRL, so that
+    ⌘C on a Mac sends Ctrl+C to a PC. A per-receiver setting: automatic (on when this computer
+    is a Mac and the target runs Windows or Linux), on or off. It applies to what the user
+    types, not to macros and soft keys, whose keys are spelled out.
+
+---
+
+## 6b. Phones and tablets
+
+The receiver and the protocol don't change: a phone or tablet is another BLE central that holds
+a receiver's key. **[IOS_PLAN.md](IOS_PLAN.md)** is the plan for the iOS app, including what a
+phone can and can't do, the screens, the milestones and what has been checked on an iPhone.
+
+What exists:
+
+- **`hidcast-core`**: the session driver without I/O or an async runtime (the platform owns
+  Bluetooth and a timer), with the same rules as the desktop link, plus advert matching and the
+  pairing codec.
+- **`hidcast-ffi`**: its UniFFI bindings. `scripts/build-ios-core.sh` builds them into the
+  Swift package `ios/HIDCastCore`.
+- **`ios/`**: a test app (SwiftUI, project generated by XcodeGen from `ios/project.yml`). A
+  receiver is added by its ID and key, the app connects over CoreBluetooth with the driver
+  above, and runs link tests. It is not the app of IOS_PLAN.md §3 yet.
+
+**Sharing a key.** The same key can live on several controllers; the receiver still accepts one
+connection at a time. A key travels as an *invite*: a QR code that holds the key encrypted under
+a short code shown separately. The format is defined in `crates/hidcast-core/src/pairing.rs` and
+pinned by a fixed test vector there. An invite is a copy of the receiver's current key, not a
+ticket: a saved QR plus its code recover the key again until the receiver is given a new one,
+and nothing is redeemed or expires.
+
+Not built: the app's real screens (keyboard, trackpad, QR scanning), the desktop's "Pair a
+phone" screen and `share` command, and an Android app (which could reuse `hidcast-ffi` with
+Kotlin bindings).
+
+---
+
+## 7. Risks and open questions
+
+1. **Clone boards vary** in LED pins, whether a 32 kHz crystal is fitted, and bootloader builds.
+   Board profiles absorb the first and last. For the 32.768 kHz clock, the firmware probes the crystal
+   at boot, times it against the 32 MHz crystal, and falls back to the calibrated RC oscillator
+   when it is missing or more than ±100 ppm out; `hidcast info` shows the choice and the
+   measured error. The 32 MHz crystal sets the radio frequency and firmware cannot correct it:
+   the tested nice!nano clone is far enough out that an Intel radio on Windows never hears it
+   (`hidcast clock-check` measures a board, GUIDE "If a computer can't find the dongle").
+2. **Physical key extraction** is by design not prevented (§4). The practical answer to a lost
+   or borrowed dongle is to replace or forget its key.
+3. **Windows connection interval.** Windows may give 30–50 ms and ignore the receiver's request.
+   Unmeasured. If it is too slow, the fallback is a second dongle with another radio protocol
+   (§1).
+4. **Unread interfaces.** The 100 ms rule that keeps an unread mouse or consumer interface from
+   holding up typing (§4) is a guess at how targets behave, checked in host tests only.
+5. **Nordic SoftDevice Controller licence.** It allows use on Nordic chips only, which is the
+   case here; the licence text ships as `firmware/LICENSE-NORDIC`.
+6. **No debug probe in the workflow.** Firmware logs go over an optional CDC-ACM port
+   (`usb-log`), and a crash is visible afterwards in `hidcast info` (reset cause, panic marker).
+   Dev builds restart into the bootloader after a panic, so a crashing image can be replaced
+   without shorting RST.

@@ -1,5 +1,15 @@
-//! Handing a receiver's key from the desktop app to a phone: a one-time QR
+//! Sharing a receiver's key with another controller, such as a phone: a QR
 //! code plus a short code the user types on the phone.
+//!
+//! An invite is a sealed copy of the receiver's current key, the long-lived
+//! one in its key page. Opening one ([`open_invite`]) is a pure function of
+//! the QR text and the code: nothing is redeemed, counted or expired, here
+//! or on the receiver. Whoever keeps a QR together with its code can recover
+//! that key again at any time, until the receiver is given a new key. That
+//! is the only way to make an invite worthless.
+//!
+//! This module is the definition of the format, and `STANDARD_VECTOR` in its
+//! tests pins it byte for byte:
 //!
 //! ```text
 //! QR text  = "HIDCAST1:" ‖ crockford_base32(envelope)
@@ -10,8 +20,10 @@
 //! ```
 //!
 //! - **Why a code at all:** a photo, screenshot or screen recording of the
-//!   QR alone is useless. The desktop shows the QR first and the code only
-//!   after the QR is hidden, so one picture never holds both.
+//!   QR alone is useless. Whatever shows an invite should show the QR first
+//!   and the code only after the QR is hidden, so one picture never holds
+//!   both. (The desktop app has no screen or command for this yet; it is
+//!   planned in IOS_PLAN.md.)
 //! - **Why 8 characters:** an attacker with the QR can guess offline. At a
 //!   generous 10⁴ Argon2id guesses per second, 6 digits fall in under two
 //!   minutes; 2⁴⁰ takes years.
@@ -48,7 +60,8 @@ impl KdfCost {
     pub const STANDARD: Self = Self { m_kib: 64 * 1024, t: 3 };
 }
 
-/// What the desktop shows.
+/// What the sharing side shows. Both parts together are as good as the
+/// receiver's key, for as long as the receiver keeps that key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invite {
     /// Put this in the QR code (alphanumeric mode).

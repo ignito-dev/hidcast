@@ -20,8 +20,9 @@ See [PLAN.md](../PLAN.md) for the design, the security model and the roadmap.
 Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC, Windows host
 (2.3.0 CI build) → MDK dongle → Mac, and an iPhone (test app, see [IOS_PLAN.md](../IOS_PLAN.md))
 → dongle → Mac.
-- Linux hosts compile but are untested.
-- The Nordic PCA10059 dongle flash path is untested.
+- A Windows host could not connect to the tested nice!nano clone (see the table below); a Linux
+  host compiles but is untested.
+- The Nordic PCA10059 (and with it the Nordic DFU flash path) is untested.
 
 ### Known issues
 
@@ -49,8 +50,9 @@ rustup target add thumbv7em-none-eabihf && rustup component add llvm-tools
 #     libfontconfig-dev libfreetype-dev, plus a Vulkan driver (libvulkan1 + mesa-vulkan-drivers).
 #     Firmware builds need libclang.)
 
-# 1. Build the firmware
-./firmware/build.sh nicenano            # dev build (test helpers on; never deploy, see Security)
+# 1. Build the release firmware for every supported board, and tell the app build where it is
+FLAVOR=release ./firmware/build.sh all
+export HIDCAST_FIRMWARE_DIR=firmware/dist/release
 
 # 2. Plug a dongle into THIS computer. If it doesn't show up as a drive,
 #    short its RST pad to GND twice quickly.
@@ -70,6 +72,26 @@ cargo run -p hidcast-app -- connect                # same, terminal only (no mac
 
 > **Don't run `connect` with the dongle plugged into the same computer.** The app would capture
 > what the dongle types and send it straight back.
+
+> If `firmware/dist` still holds a development build from earlier, `hidcast flash` writes that
+> file instead of the bundled release image, and prints a warning box. Delete the old files, or
+> pass `--firmware firmware/dist/release/hidcast-<board>.bin`.
+
+The app bundles the firmware it finds when it is built (`firmware/dist`, or the folder
+`HIDCAST_FIRMWARE_DIR` names; a relative path counts from the repository root) and writes that to
+the dongles it sets up. The build warns when a board's firmware is missing or is not the version
+in `firmware/Cargo.toml`, and when a `--release` build bundles development firmware.
+
+### Working on the firmware
+
+`./firmware/build.sh nicenano` (no `FLAVOR`) makes a development build in `firmware/dist`. With
+`HIDCAST_FIRMWARE_DIR` unset, `cargo run -p hidcast-app` bundles it. `hidcast flash` takes
+`firmware/dist/hidcast-<board>.bin` (in the current folder, or in the source tree it was built
+from) ahead of the bundled image whenever that file exists, and prints which file it uses and
+its flavor; `--firmware PATH` names another. A development build restarts into its
+bootloader on a USB request and after a crash, and types a test string on request. That saves
+shorting the reset pads at the bench, and it is why such a build must never be left plugged into
+another computer: see [Security](#security-in-short).
 
 ## Taking and giving back control
 
@@ -92,6 +114,14 @@ hidcast macros list
 hidcast send --macro 1
 hidcast send --text "hello\n"            # uses the receiver's layout (en-US, en-GB, en-GB-mac)
 ```
+
+Soft keys, macros and typed text go out in steps, and each step waits for the receiver to
+confirm that the target computer has taken the keys. If it doesn't (the target is asleep, or the
+receiver isn't plugged into a running computer), sending stops with a message and the keys it
+sent are released, in the window and in `hidcast send` alike. That takes receiver firmware
+2.4.0 or later. Older firmware confirms a step whether or not the keys went out, so a paste to a
+sleeping computer looks successful: update such a receiver (**Update firmware** in the window,
+or `hidcast flash --update`).
 
 ## In the window
 
@@ -118,6 +148,41 @@ hidcast send --text "hello\n"            # uses the receiver's layout (en-US, en
 
 Only one HIDCast window runs at a time; opening it again brings the window forward.
 
+### Setting up with other dongles plugged in
+
+Setting up, replacing a key and updating firmware write one device, and check at every step that
+it is the one you chose. The window and `hidcast flash` follow the same rules:
+
+- Other dongles may stay plugged in when they can be told from it: running receivers by their
+  USB serial number, boards in update mode (their bootloader) by their board type.
+- Nothing starts while another board of the same type, or one that can't be identified, is in
+  update mode, or while two running receivers can't be told apart (the same serial number, or
+  none). The window shows the reason and disables its buttons; `hidcast flash` stops with it.
+  Unplug the other one.
+- A running receiver is asked to restart into its bootloader. Only a bootloader that appears
+  after that request, says it is the same board and is the only such one is written. If another
+  receiver disappears at the same moment, nothing is written.
+- After the write, HIDCast waits for that same receiver: the one with its serial number, or the
+  one that reports the key just written. A receiver that was already running is never taken for
+  it.
+- `hidcast flash --serial S` always means the running receiver with that serial number, which
+  is then asked to enter its bootloader; a board that already sits in its bootloader is not it.
+  Without `--serial`, `hidcast flash` writes the board that is in its bootloader and leaves
+  running receivers alone, and only with no such board takes the running receiver.
+
+The new key is saved before anything is written, so a receiver never ends up holding a key that
+nobody has. In the window, the key it replaces stays saved until the receiver has been seen
+running with the new one. Until then, an old key with the same name is listed as
+"<name> (previous key)".
+
+When the outcome is unclear (the write broke off part-way, or the receiver didn't come back in a
+way that identifies it), both keys stay saved and the message names them. Find out which one the
+receiver has (with it plugged into this computer, `hidcast info` shows the ID of its key and the
+name that key is saved under), then delete the leftover: select it and use Settings →
+**Forget…**, or run `hidcast receivers forget "<name>"`. `hidcast flash` saves the new key under
+its own `--name` and leaves an older entry for the same receiver in place; forget that one the
+same way.
+
 ### Logs
 
 The window logs to a file, kept at three files of 2 MB each:
@@ -138,8 +203,8 @@ The window logs to a file, kept at three files of 2 MB each:
 | slow blink | no key: not paired (flash it with `hidcast flash`) |
 | short blip every 2 s | waiting for the app (advertising) |
 | on, off‑blink every 2 s | connected, encrypted session active |
-| double blink | Bluetooth unavailable (USB only) |
-| fast | identify |
+| double blink | Bluetooth not running (USB only), or something has connected without starting a session |
+| fast | identify (2 s); a short burst means a failed authentication |
 
 ### If a computer can't find the dongle
 
@@ -183,13 +248,17 @@ the measured error.
 - **Physical access = key access.** In its bootloader (double‑tap RST), the dongle's flash, key
   included, is readable over USB by whatever it is plugged into. If a dongle is lost, `hidcast
   receivers forget` it.
-- **Deploy release firmware** (`FLAVOR=release ./firmware/build.sh nicenano`, then `hidcast flash
-  --firmware firmware/dist/release/hidcast-nicenano.bin`).
+- **Deploy release firmware.** The released apps bundle it, and so does the quick start above
+  (`FLAVOR=release ./firmware/build.sh all`). `hidcast flash --firmware
+  firmware/dist/release/hidcast-<board>.bin` writes a release image whatever else is built.
   - Release firmware refuses bootloader requests over USB, so the target PC can't use them.
     `hidcast flash --update` reaches the bootloader over an authenticated Bluetooth session
     instead, when the dongle is plugged into this computer.
-  - Dev builds accept the USB request and have test helpers. `hidcast info` shows the flavor, and
-    `hidcast flash` warns about dev images.
+  - Development firmware (`firmware/build.sh` without `FLAVOR=release`) is for a dongle on your
+    own desk. It enters its bootloader on a plain USB request and after any crash, and has test
+    helpers, so software on the computer it is plugged into can restart it and read its key.
+    `hidcast info` shows the flavor, `hidcast flash` warns about dev images, and a `--release`
+    build of the app warns when it bundles one.
 - `hidcast flash --dry-run` output that includes a key is created readable by you only (0600);
   delete it after use.
 - No forward secrecy: anyone who obtains the key could decrypt recorded traffic.
@@ -235,17 +304,26 @@ releasing.
 - **Every firmware change needs a new firmware version.** The app treats a receiver running the
   same version and flavor as up to date, so replacing a key then writes only the key.
 
-- Release firmware for every board (Linux), embedded into every app build.
+- Release firmware for every board (Linux, `FLAVOR=release ./firmware/build.sh all`: one build
+  per folder in `firmware/boards`), bundled into every app build. The workflow sets
+  `HIDCAST_REQUIRE_RELEASE_FIRMWARE=1`, which fails an app build unless it bundles release
+  firmware of the current version for every board.
 - Windows: the portable `HIDCast-<ver>-windows-x64.exe` and an Inno Setup installer
   (`packaging/windows/hidcast.iss`).
 - macOS: separate `HIDCast-<ver>-macos-arm64.dmg` and `…-macos-x86_64.dmg` (a universal app
   would be twice the size), built by `packaging/macos/build-app.sh`.
 - Linux: `HIDCast-<ver>-linux-x64.tar.gz` with the binary, udev rule, desktop file and icon.
 
-Locally: `packaging/macos/build-app.sh` (add `TARGET=x86_64-apple-darwin` for Intel), or
-`HIDCAST_FIRMWARE_DIR=firmware/dist/release cargo build --release -p hidcast-app` after
-`FLAVOR=release ./firmware/build.sh <board>`. The release profile uses LTO and `opt-level = "s"`,
-so it takes a few minutes.
+Locally: `packaging/macos/build-app.sh` (add `TARGET=x86_64-apple-darwin` for Intel), which
+builds the firmware and applies the same check, or by hand from the repository root:
+
+```sh
+FLAVOR=release ./firmware/build.sh all
+HIDCAST_FIRMWARE_DIR=firmware/dist/release HIDCAST_REQUIRE_RELEASE_FIRMWARE=1 \
+  cargo build --release --locked -p hidcast-app
+```
+
+The release profile uses LTO and `opt-level = "s"`, so it takes a few minutes.
 
 **Secrets** (all optional; without them the macOS app is signed ad-hoc and the release notes say
 so):
@@ -268,15 +346,15 @@ opens a pull request against `ignito-dev/homebrew-tap`.
 |---|---|
 | `crates/hidcast-proto` | `no_std` protocol shared with the firmware: frames, crypto, session, HID types, board profiles |
 | `crates/hidcast-flash` | UF2 / Nordic DFU flashing, device detection, USB management client |
-| `crates/hidcast-capture` | per‑OS keyboard and mouse capture, hotkey and command‑layer router |
-| `crates/hidcast-link` | Bluetooth LE central, session, coalescing, typing layouts |
+| `crates/hidcast-capture` | per‑OS keyboard and mouse capture, hotkey and command‑layer router, typing layouts |
+| `crates/hidcast-link` | Bluetooth LE central for the desktop: connect and reconnect, session, pacing, typing and macro jobs |
 | `crates/hidcast-macros` | macros and soft keys |
 | `crates/hidcast-app` | the `hidcast` binary: window, CLI, key store |
-| `crates/hidcast-core` | sans‑IO session driver and QR pairing for the phone apps |
-| `crates/hidcast-ffi` | UniFFI bindings of `hidcast-core` (Swift now, Kotlin later) |
-| `ios/` | iOS app (SwiftUI, XcodeGen project), see [ios/README.md](../ios/README.md) |
-| `firmware/` | Embassy firmware for the dongle (USB HID plus a BLE peripheral) |
+| `crates/hidcast-core`, `crates/hidcast-ffi` | the same session logic without I/O for phones, the pairing code, and its UniFFI bindings (Swift now, Kotlin later; [IOS_PLAN.md](../IOS_PLAN.md)) |
+| `ios/` | iOS app (SwiftUI, XcodeGen project) and `ios/HIDCastCore`, the Swift package around the generated bindings (`scripts/build-ios-core.sh`); see [ios/README.md](../ios/README.md) |
+| `firmware/` | Embassy firmware for the dongle (USB HID plus a BLE peripheral); one folder per board in `firmware/boards` |
 | `packaging/` | macOS `.app` bundle, Windows installer, Linux udev rule and desktop file, Homebrew cask |
+| `scripts/` | `run-app.sh` (a signed macOS app bundle for development), `build-ios-core.sh` |
 
 ## Licence
 

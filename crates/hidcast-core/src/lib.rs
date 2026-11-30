@@ -4,8 +4,9 @@
 //! - [`driver`]: the sans-IO session driver. The platform owns Bluetooth and
 //!   a timer; the driver does the handshake, encryption, pacing, heartbeats,
 //!   reconnect backoff, and chord / typing / macro jobs.
-//! - [`pairing`]: the one-time QR code + short code that hands a receiver's
-//!   key from the desktop app to a phone.
+//! - [`pairing`]: the QR code + short code that share a receiver's current
+//!   key with a phone. Together they give that key to whoever has both,
+//!   until the receiver is given a new key.
 //! - [`advert_matches`]: is this Bluetooth advertisement our receiver?
 //!
 //! No async runtime and no I/O: the same code runs under Swift, Kotlin and
