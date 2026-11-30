@@ -13,7 +13,7 @@ mod report;
 use std::collections::VecDeque;
 
 use hidcast_proto::hid::{KeyboardReport, MouseReport};
-use report::{CtlQueue, CtlReport, Epoch, KbQueue, MouseQueue};
+use report::{CtlQueue, CtlReport, Epoch, KbQueue, MouseQueue, Push};
 
 const A_DOWN: KeyboardReport = KeyboardReport { modifiers: 0, keys: [0x04, 0, 0, 0, 0, 0] };
 const B_DOWN: KeyboardReport = KeyboardReport { modifiers: 0, keys: [0x05, 0, 0, 0, 0, 0] };
@@ -51,7 +51,9 @@ impl Pipeline {
         while let Some((tag, c)) = self.chan.pop_front() {
             if self.epoch.is_current(tag) {
                 match c {
-                    Cmd::Kb(r) => self.kb.push(r),
+                    Cmd::Kb(r) => {
+                        self.kb.push(r);
+                    }
                     Cmd::ReleaseAll => self.kb.release_all(),
                 }
             }
@@ -136,15 +138,44 @@ fn kb_queue_drops_duplicates_and_overflows_oldest() {
 fn mouse_queue_merges_motion_and_keeps_clicks() {
     let mv = |dx| MouseReport { buttons: 0, dx, dy: 0, wheel: 0, pan: 0 };
     let mut q = MouseQueue::new();
-    q.push(mv(5));
-    q.push(mv(7));
-    q.push(MouseReport { buttons: 1, ..mv(0) });
-    assert_eq!(q.pop().unwrap().dx, 12);
-    assert_eq!(q.pop().unwrap().buttons, 1);
+    assert_eq!(q.push(mv(5)), Push::Queued);
+    assert_eq!(q.push(mv(7)), Push::Merged);
+    assert_eq!(q.push(MouseReport { buttons: 1, ..mv(0) }), Push::Queued);
+    assert_eq!(q.pop_chunk(i16::MAX).unwrap().dx, 12);
+    assert_eq!(q.pop_chunk(i16::MAX).unwrap().buttons, 1);
     q.push(mv(1));
     q.release_all();
-    assert_eq!(q.pop(), Some(report::MOUSE_RELEASED));
-    assert_eq!(q.pop(), None);
+    assert_eq!(q.pop_chunk(i16::MAX), Some(report::MOUSE_RELEASED));
+    assert_eq!(q.pop_chunk(i16::MAX), None);
+}
+
+/// A full queue takes the newest report at the cost of an older one, and
+/// says so: the delivery accounting has to know that something was lost.
+#[test]
+fn queues_report_overflow() {
+    let mut kb = KbQueue::new();
+    assert_eq!(kb.push(A_DOWN), Push::Queued);
+    assert_eq!(kb.push(A_DOWN), Push::Merged);
+    for i in 0..31u8 {
+        assert_eq!(kb.push(KeyboardReport { modifiers: 0, keys: [5 + (i % 2), 0, 0, 0, 0, 0] }), Push::Queued);
+    }
+    assert_eq!(kb.push(A_DOWN), Push::Overflowed);
+    assert_eq!(kb.len(), 32);
+
+    let mut mouse = MouseQueue::new();
+    for i in 0..16u8 {
+        assert_eq!(mouse.push(MouseReport { buttons: i % 2, dx: 1, dy: 0, wheel: 0, pan: 0 }), Push::Queued);
+    }
+    assert_eq!(mouse.push(MouseReport { buttons: 0, dx: 1, dy: 0, wheel: 0, pan: 0 }), Push::Overflowed);
+    assert_eq!(mouse.len(), 16);
+
+    let mut ctl = CtlQueue::new();
+    for i in 0..8u16 {
+        assert_eq!(ctl.push(CtlReport::Consumer(0xE9 + i)), Push::Queued);
+    }
+    assert_eq!(ctl.push(CtlReport::Consumer(0xE9 + 7)), Push::Merged);
+    assert_eq!(ctl.push(CtlReport::Consumer(0)), Push::Overflowed);
+    assert_eq!(ctl.len(), 8);
 }
 
 #[test]

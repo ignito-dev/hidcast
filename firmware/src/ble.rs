@@ -40,7 +40,6 @@ use embassy_futures::select::{Either, Either4, select, select3, select4};
 use embassy_nrf::Peri;
 use embassy_nrf::peripherals::RNG;
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-use embassy_sync::channel::Channel;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
@@ -91,8 +90,9 @@ const CLOSE_GRACE: Duration = Duration::from_secs(1);
 /// EnterBootloader: time for the ack notification (and the all-up report)
 /// to go out before the reset.
 const BOOTLOADER_ACK_DELAY: Duration = Duration::from_millis(300);
-/// SyncAck waits at most this long for the HID queues to drain.
-const SYNC_DRAIN_MAX: Duration = Duration::from_millis(100);
+/// EnterBootloader: wait at most this long for the all-up reports to be
+/// handed to USB (a target that is not polling never takes them).
+const RELEASE_DRAIN_MAX: Duration = Duration::from_millis(100);
 const IDENTIFY_MS: u32 = 2000;
 /// Connection RSSI sampling and reporting (see `link_quality`).
 const LQ_SAMPLE: Duration = Duration::from_millis(LINK_QUALITY_SAMPLE_MS as u64);
@@ -459,7 +459,6 @@ struct Ctx<'a> {
     /// Held from sealing a frame until its notification is queued, so frames
     /// leave in counter order (the host rejects non-increasing counters).
     tx_lock: Mutex<NoopRawMutex, ()>,
-    sync_q: Channel<NoopRawMutex, u32, 8>,
     activated: Signal<NoopRawMutex, ()>,
     /// A session became active: restart link-quality reporting.
     lq_restart: Signal<NoopRawMutex, ()>,
@@ -521,7 +520,6 @@ async fn serve(stack: &'static BleStack, server: &'static Server<'static>, conn:
         server,
         link,
         tx_lock: Mutex::new(()),
-        sync_q: Channel::new(),
         activated: Signal::new(),
         lq_restart: Signal::new(),
         garbage: Cell::new(0),
@@ -736,9 +734,10 @@ async fn on_frame(ctx: &Ctx<'_>, frame: &mut [u8]) {
 async fn handle_msg(ctx: &Ctx<'_>, msg: HostMsg, epoch: u32) {
     match msg {
         HostMsg::Heartbeat | HostMsg::Confirm => {}
-        // Never dropped: the host's send() fails without the SyncAck. Back-
-        // pressures inbound only if 8 Syncs are already pending.
-        HostMsg::Sync(n) => ctx.sync_q.send(n).await,
+        // Through the command path like the reports, so it stays in order
+        // with them. `outbound` sends the SyncAck when (and if) the reports
+        // before it have reached the target.
+        HostMsg::Sync(n) => cmd::submit_sync(epoch, n).await,
         HostMsg::Identify => led::identify(IDENTIFY_MS),
         HostMsg::EnterBootloader => enter_bootloader(ctx).await,
         m => {
@@ -756,7 +755,7 @@ async fn enter_bootloader(ctx: &Ctx<'_>) -> ! {
     ctx.send(DeviceMsg::EnteringBootloader).await;
     ctx.link.borrow_mut().end_session();
     // Let the all-up reports reach USB and the ack go out over the air.
-    let _ = with_timeout(SYNC_DRAIN_MAX, async {
+    let _ = with_timeout(RELEASE_DRAIN_MAX, async {
         while !cmd::hid_drained() {
             Timer::after_millis(1).await;
         }
@@ -775,23 +774,17 @@ async fn outbound(ctx: &Ctx<'_>) {
     loop {
         let tick = Timer::after_millis(250);
         let usb_changed = select(usb::STATUS_CHANGED.wait(), usb::os::OS_CHANGED.wait());
-        match select4(usb::hid::KB_LEDS_CHANGED.wait(), usb_changed, ctx.sync_q.receive(), select(ctx.activated.wait(), tick))
+        match select4(usb::hid::KB_LEDS_CHANGED.wait(), usb_changed, cmd::next_sync_ack(), select(ctx.activated.wait(), tick))
             .await
         {
             Either4::First(leds) => ctx.send(DeviceMsg::Leds(leds)).await,
             Either4::Second(Either::First(())) => ctx.send(DeviceMsg::Status(usb::status())).await,
             Either4::Second(Either::Second(os)) => ctx.send(DeviceMsg::TargetOs(os)).await,
-            Either4::Third(n) => {
-                // Best effort: everything received before Sync has left the
-                // command channel and the per-interface queues.
-                let _ = with_timeout(SYNC_DRAIN_MAX, async {
-                    while !cmd::hid_drained() {
-                        Timer::after_millis(1).await;
-                    }
-                })
-                .await;
-                ctx.send(DeviceMsg::SyncAck(n)).await;
-            }
+            // The reports before Sync(n) have reached the target. A Sync
+            // whose reports did not make it never shows up here: the host
+            // gets no answer and fails the step on its own timeout. Waiting
+            // for it does not hold up this loop.
+            Either4::Third(n) => ctx.send(DeviceMsg::SyncAck(n)).await,
             Either4::Fourth(Either::First(())) => {
                 ctx.send(DeviceMsg::Status(usb::status())).await;
                 ctx.send(DeviceMsg::TargetOs(usb::os::target_os())).await;

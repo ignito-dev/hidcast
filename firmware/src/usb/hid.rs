@@ -5,20 +5,35 @@
 //! `RequestHandler`, but its default rejects Boot protocol, so the handlers
 //! here track the protocol per interface. USB bus reset restores Report
 //! protocol (HID 1.11 §7.2.6), done in `usb::DeviceHandler::reset`.
+//!
+//! The writers take their reports from the outbox in `cmd` and tell it what
+//! became of each one. Two properties of the nRF USB driver shape them:
+//!
+//! - A write waits until the endpoint is free and then loads the packet in
+//!   one go; it returns before the target has collected anything. The only
+//!   sign that the target took a packet is the endpoint accepting the next
+//!   one. The keyboard writer uses that to confirm that a key release
+//!   arrived (`delivery.rs` has the reasoning).
+//! - Until the endpoint is free the write has done nothing, so a pending
+//!   write can be dropped without a trace. That is how a release-all takes
+//!   back a report that is still waiting (see [`write_report`]). It holds
+//!   because every report here is a single packet: a larger one would be
+//!   written packet by packet and could be cut off halfway.
 
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
+use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, with_timeout};
 use embassy_usb::class::hid::{HidProtocolMode, HidWriter, ReportId, RequestHandler};
 use embassy_usb::control::OutResponse;
-use hidcast_proto::hid::MouseReport;
+use hidcast_proto::hid::{KeyboardReport, MouseReport};
 
 use super::UsbDriver;
-use crate::cmd::{CTL, KB, MOUSE};
+use crate::cmd::{self, Iface, KbStep, Token};
 use crate::report::{self, Protocol};
 
 type Cs = CriticalSectionRawMutex;
@@ -26,6 +41,11 @@ type Cs = CriticalSectionRawMutex;
 pub const KB_REPORT_LEN: usize = 8;
 pub const MOUSE_MAX_LEN: usize = report::MOUSE_REPORT_LEN;
 pub const CTL_MAX_LEN: usize = 3;
+
+// One packet per report: what makes dropping a pending write safe.
+const _: () = assert!(KB_REPORT_LEN <= super::EP_SIZE as usize);
+const _: () = assert!(MOUSE_MAX_LEN <= super::EP_SIZE as usize);
+const _: () = assert!(CTL_MAX_LEN <= super::EP_SIZE as usize);
 
 /// "Indefinite" idle rate (only send on change).
 const IDLE_INFINITE: u32 = u32::MAX;
@@ -82,6 +102,37 @@ fn set_idle(slot: &AtomicU32, id: Option<ReportId>, ms: u32) {
     }
 }
 
+/// Hand the report taken with `token` to the endpoint, unless a release-all
+/// voids it first. Returns whether the endpoint took it.
+async fn write_report<const N: usize>(
+    w: &mut HidWriter<'static, UsbDriver, N>,
+    iface: Iface,
+    token: Token,
+    bytes: &[u8],
+) -> bool {
+    let res = loop {
+        // The wake-up is polled first. A release-all and the endpoint coming
+        // free can both happen before this task runs again, and the release
+        // has to win: polling the write would load the report.
+        match select(cmd::woken(iface), w.write(bytes)).await {
+            Either::First(()) => {
+                if !cmd::current(iface, token) {
+                    return false;
+                }
+                // Woken for something else (a report queued behind this
+                // one): start the write again, nothing was lost.
+            }
+            Either::Second(res) => break res,
+        }
+    };
+    match res {
+        Ok(()) => cmd::loaded(iface, token),
+        // The endpoint was disabled: bus reset or deconfiguration.
+        Err(_) => cmd::failed(iface, token),
+    }
+    res.is_ok()
+}
+
 // ---------------------------------------------------------------- keyboard
 
 pub struct KbHandler;
@@ -135,31 +186,48 @@ impl RequestHandler for KbHandler {
 
 #[embassy_executor::task]
 pub async fn kb_writer(mut w: HidWriter<'static, UsbDriver, KB_REPORT_LEN>) -> ! {
+    // The report the endpoint took last.
     let mut last = [0u8; KB_REPORT_LEN];
     loop {
         w.ready().await;
-        let bytes = match KB.take(|q| q.pop()) {
-            Some(r) => r.to_boot_bytes(),
-            None => {
-                // Nothing pending. With a finite idle rate the host wants the
-                // current report repeated every `idle` ms (some BIOSes do).
-                let idle = KB_IDLE_MS.load(Ordering::Relaxed);
-                if idle == IDLE_INFINITE {
-                    KB.wait().await;
-                    continue;
-                }
-                match with_timeout(Duration::from_millis(idle as u64), KB.wait()).await {
-                    Ok(()) => continue,
-                    Err(_) => last,
+        match cmd::kb_next() {
+            KbStep::Report(r, token) => {
+                // Boot and report formats are identical for this keyboard,
+                // so the protocol only matters for GET_PROTOCOL.
+                let bytes = r.to_boot_bytes();
+                if write_report(&mut w, Iface::Keyboard, token, &bytes).await {
+                    last = bytes;
+                    KB_LAST.lock(|c| c.set(bytes));
                 }
             }
-        };
-        // Boot and report formats are identical for this keyboard, so the
-        // protocol only matters for GET_PROTOCOL.
-        if w.write(&bytes).await.is_ok() {
-            last = bytes;
-            KB_LAST.lock(|c| c.set(bytes));
+            // Only ever asked for while the all-released report is the one
+            // the endpoint took last. Spelled out rather than taken from
+            // `last`: a key-down must never be repeated on our own account,
+            // a host may read that as the key repeating.
+            KbStep::Confirm => kb_repeat(&mut w, &KeyboardReport::EMPTY.to_boot_bytes()).await,
+            KbStep::Idle => {
+                // With a finite idle rate the host wants the current report
+                // repeated every `idle` ms (some BIOSes do).
+                let idle = KB_IDLE_MS.load(Ordering::Relaxed);
+                if idle == IDLE_INFINITE {
+                    cmd::woken(Iface::Keyboard).await;
+                } else if with_timeout(Duration::from_millis(idle as u64), cmd::woken(Iface::Keyboard)).await.is_err() {
+                    kb_repeat(&mut w, &last).await;
+                }
+            }
+            KbStep::Hold => cmd::woken(Iface::Keyboard).await,
         }
+    }
+}
+
+/// Offer the target the report it was sent last, once more: an idle-rate
+/// repeat, or the all-released report for a waiting `Sync`. The endpoint
+/// taking it proves that the target collected the original. Given up as
+/// soon as there is news for the keyboard: a new report must not wait behind
+/// a repeat, and proves the same thing when the endpoint takes it.
+async fn kb_repeat(w: &mut HidWriter<'static, UsbDriver, KB_REPORT_LEN>, last: &[u8; KB_REPORT_LEN]) {
+    if let Either::Second(Ok(())) = select(cmd::woken(Iface::Keyboard), w.write(last)).await {
+        cmd::kb_confirmed();
     }
 }
 
@@ -214,23 +282,21 @@ impl RequestHandler for MouseHandler {
 pub async fn mouse_writer(mut w: HidWriter<'static, UsbDriver, MOUSE_MAX_LEN>) -> ! {
     loop {
         w.ready().await;
-        let Some(mut r) = MOUSE.take(|q| q.pop()) else {
-            MOUSE.wait().await;
+        // A large movement takes as many reports as the current protocol
+        // needs (boot: ±127 per axis), one per turn of this loop. What is
+        // not sent yet stays in the queue, where a release-all drops it;
+        // only the one report in hand needs taking back.
+        let proto = protocol(&MOUSE_PROTOCOL);
+        let Some((chunk, token)) = cmd::mouse_next(report::mouse_chunk_limit(proto)) else {
+            cmd::woken(Iface::Mouse).await;
             continue;
         };
-        // Split large deltas into as many reports as the current protocol
-        // needs (boot: ±127 per axis).
-        loop {
-            let proto = protocol(&MOUSE_PROTOCOL);
-            let chunk = r.take_chunk(report::mouse_chunk_limit(proto));
-            let res = match proto {
-                Protocol::Boot => w.write(&report::mouse_boot_bytes(&chunk)).await,
-                Protocol::Report => w.write(&report::mouse_report_bytes(&chunk)).await,
-            };
+        let sent = match proto {
+            Protocol::Boot => write_report(&mut w, Iface::Mouse, token, &report::mouse_boot_bytes(&chunk)).await,
+            Protocol::Report => write_report(&mut w, Iface::Mouse, token, &report::mouse_report_bytes(&chunk)).await,
+        };
+        if sent {
             MOUSE_BUTTONS.store(chunk.buttons, Ordering::Relaxed);
-            if res.is_err() || !r.has_motion() {
-                break;
-            }
         }
     }
 }
@@ -269,12 +335,12 @@ impl RequestHandler for CtlHandler {
 pub async fn ctl_writer(mut w: HidWriter<'static, UsbDriver, CTL_MAX_LEN>) -> ! {
     loop {
         w.ready().await;
-        let Some(r) = CTL.take(|q| q.pop()) else {
-            CTL.wait().await;
+        let Some((r, token)) = cmd::ctl_next() else {
+            cmd::woken(Iface::Control).await;
             continue;
         };
         let mut b = [0u8; CTL_MAX_LEN];
         let n = r.encode(&mut b);
-        let _ = w.write(&b[..n]).await;
+        write_report(&mut w, Iface::Control, token, &b[..n]).await;
     }
 }

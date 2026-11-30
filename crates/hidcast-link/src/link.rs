@@ -438,7 +438,10 @@ impl LinkHandle {
         }
     }
 
-    /// Ask the receiver to acknowledge once every earlier report reached USB.
+    /// Ask the receiver to acknowledge once every earlier report reached the
+    /// target (see [`HostMsg::Sync`] for exactly what that covers). No answer
+    /// within `sync_timeout` is an error: the receiver stays silent when a
+    /// report was lost, for example because the target is asleep.
     pub async fn sync(&self) -> Result<u32> {
         let (tx, rx) = oneshot::channel();
         self.tx.send(Cmd::Sync(tx)).map_err(|_| LinkError::Stopped)?;
@@ -551,7 +554,7 @@ impl<'a> Job<'a> {
         self.link.cmd(Cmd::Job(t));
     }
 
-    /// Put `t` on the target and wait until it reached USB.
+    /// Put `t` on the target and wait until the receiver vouches for it.
     async fn step(&self, t: Transition) -> Result<()> {
         self.set(t);
         self.link.sync().await.map(|_| ())

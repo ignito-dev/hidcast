@@ -69,6 +69,16 @@ pub fn status() -> DeviceStatus {
     }
 }
 
+/// The bus state changed. The target only takes reports while the device is
+/// configured and not suspended; the command path releases everything when
+/// that stops being the case and drops reports until it is the case again
+/// (kept, they would all be typed in at once when the machine wakes up or
+/// finishes enumerating).
+fn bus_changed() {
+    cmd::set_listening(CONFIGURED.load(Ordering::Relaxed) && !SUSPENDED.load(Ordering::Relaxed));
+    STATUS_CHANGED.signal(());
+}
+
 /// Bus-level events: protocol reset and the release-all failsafes.
 struct DeviceHandler;
 
@@ -76,33 +86,34 @@ impl Handler for DeviceHandler {
     fn enabled(&mut self, enabled: bool) {
         if !enabled {
             CONFIGURED.store(false, Ordering::Relaxed);
+            // Unplugged, not asleep. Whatever comes next starts with a reset.
+            SUSPENDED.store(false, Ordering::Relaxed);
             os::power_removed();
-            cmd::release_all();
-            STATUS_CHANGED.signal(());
+            bus_changed();
         }
     }
 
     fn reset(&mut self) {
         CONFIGURED.store(false, Ordering::Relaxed);
+        // A reset also ends a suspend, and embassy-usb reports that through
+        // this callback only (no `suspended(false)`): a machine that wakes
+        // its ports with a reset must not leave us "suspended" for good.
+        SUSPENDED.store(false, Ordering::Relaxed);
         os::bus_reset();
         hid::reset_state();
-        cmd::release_all();
-        STATUS_CHANGED.signal(());
+        bus_changed();
     }
 
     fn configured(&mut self, configured: bool) {
         CONFIGURED.store(configured, Ordering::Relaxed);
-        STATUS_CHANGED.signal(());
         crate::dlog!("usb configured={}", configured);
+        bus_changed();
     }
 
     fn suspended(&mut self, suspended: bool) {
         SUSPENDED.store(suspended, Ordering::Relaxed);
-        STATUS_CHANGED.signal(());
         crate::dlog!("usb suspended={}", suspended);
-        if suspended {
-            cmd::release_all();
-        }
+        bus_changed();
     }
 }
 

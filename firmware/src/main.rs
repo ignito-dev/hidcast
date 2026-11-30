@@ -25,6 +25,7 @@ mod clock;
 #[cfg(feature = "test-mode")]
 mod clockcheck;
 mod cmd;
+mod delivery;
 mod keypage;
 mod led;
 mod panic;
@@ -79,7 +80,10 @@ async fn main(spawner: Spawner) {
     config.gpiote_interrupt_priority = APP_IRQ_PRIORITY;
     config.time_interrupt_priority = APP_IRQ_PRIORITY;
     // Don't touch UICR APPROTECT (embassy's default `Allowed` writes UICR and
-    // resets on newer chips). Provisioning handles protection later.
+    // resets on newer chips). Nothing else sets it either, neither this
+    // firmware nor the flasher: the debug port is in whatever state the
+    // board shipped in, and readout protection is not something this build
+    // provides.
     config.debug = Debug::NotConfigured;
     // Capture why we reset before anything else touches POWER.
     board::init_reset_info();

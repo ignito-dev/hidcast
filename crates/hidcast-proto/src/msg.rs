@@ -51,8 +51,39 @@ pub enum HostMsg {
     /// Keep-alive. Device releases everything if no valid frame arrives
     /// within [`LINK_TIMEOUT_MS`].
     Heartbeat,
-    /// Device replies `SyncAck(n)` once every earlier report has been handed
-    /// to USB. Used to pace macros.
+    /// Asks whether the reports sent before it have reached the target. The
+    /// device answers [`DeviceMsg::SyncAck`] with the same number once they
+    /// have, and does not answer at all if they will not: there is no
+    /// negative reply. The host bounds the wait itself and, without an
+    /// answer, should release everything, because it cannot know how far the
+    /// reports got. Used to pace typing and macros.
+    ///
+    /// "Reached the target" means (receiver firmware 2.4.0 and later):
+    ///
+    /// - keyboard reports: the target has collected them over USB. A report
+    ///   that leaves a key or modifier down only has to be in the USB
+    ///   endpoint while it is the newest one; the report after it cannot go
+    ///   out before the target has collected it. So a `Sync` after the
+    ///   all-released report vouches for every keyboard report so far, and
+    ///   an operation that ends with one cannot be acknowledged with a key
+    ///   stuck down;
+    /// - mouse and consumer/system reports: their USB endpoint has taken
+    ///   them. An interface the target does not read at all (a BIOS usually
+    ///   reads the boot keyboard and nothing else) is left out rather than
+    ///   holding up the answer.
+    ///
+    /// There is no answer when a report before the `Sync` was thrown away
+    /// instead: the target is suspended or has not configured the receiver,
+    /// a release-all dropped the report while it was still pending (the link
+    /// watchdog, a USB reset or suspend, or a [`ReleaseAll`](Self::ReleaseAll)
+    /// sent after the `Sync`), or its queue overflowed. A `Sync` sent after
+    /// a `ReleaseAll` asks about the release. One with no report before it
+    /// is answered at once, with or without a target. The receiver stops
+    /// waiting after about a second.
+    ///
+    /// Firmware before 2.4.0 answered within 100 ms whether or not the
+    /// reports had gone out: from such a receiver a `SyncAck` only means
+    /// that it received them.
     Sync(u32),
     /// Blink the LED so the user can find this receiver.
     Identify,
@@ -71,6 +102,9 @@ pub enum DeviceMsg {
     Confirm,
     /// Keyboard LED state set by the target PC (see [`crate::hid::led`]).
     Leds(u8),
+    /// The reports before [`HostMsg::Sync`] with this number have reached
+    /// the target (see there for what that means, and for when no answer
+    /// comes). Sent in the order of the `Sync`s.
     SyncAck(u32),
     Status(DeviceStatus),
     /// Reply to [`HostMsg::EnterBootloader`]: the device resets into its
