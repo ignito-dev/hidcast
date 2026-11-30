@@ -198,6 +198,232 @@ async fn chord_on_top_of_held_keys() {
     assert_eq!(input(&rx).last().unwrap().1, HostMsg::ReleaseAll);
 }
 
+/// `press` followed by `type` doesn't run at all: typing sends each
+/// character alone on the keyboard report, which would let go of the pressed
+/// keys, so the macro is refused before anything is sent. A held media key
+/// counts too.
+#[tokio::test(start_paused = true)]
+async fn type_while_keys_are_pressed_is_refused() {
+    let (rx, link) = start().await;
+    for key in ["Shift", "VolumeUp"] {
+        let m = mac(vec![
+            Step::Press(chord_keys(key).unwrap()),
+            Step::Type("a".into()),
+            Step::Release(chord_keys(key).unwrap()),
+        ]);
+        let e = run(&link, &m, Layout::EnUs, Duration::ZERO, &CancellationToken::new(), |_, _| {}).await.unwrap_err();
+        assert!(matches!(e, MacroError::Invalid { .. }), "{e}");
+    }
+    sleep(Duration::from_millis(100)).await;
+    assert!(input(&rx).is_empty());
+}
+
+/// What `press` does: the keys stay down, on their reports, through chords
+/// and pauses until their `release`; text typed after that is unaffected.
+#[tokio::test(start_paused = true)]
+async fn pressed_keys_stay_down_until_released() {
+    let (rx, link) = start().await;
+    let s = modifier::LEFT_SHIFT;
+    let m = mac(vec![
+        Step::Press(chord_keys("Shift").unwrap()),
+        Step::Press(chord_keys("VolumeUp").unwrap()),
+        chord("Tab"),
+        Step::Delay(Duration::from_millis(100)),
+        Step::Release(chord_keys("Shift").unwrap()),
+        Step::Release(chord_keys("VolumeUp").unwrap()),
+        Step::Type("a".into()),
+    ]);
+    run(&link, &m, Layout::EnUs, Duration::ZERO, &CancellationToken::new(), |_, _| {}).await.unwrap();
+    sleep(Duration::from_millis(50)).await;
+    let msgs = input(&rx);
+    assert_eq!(
+        msgs.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>(),
+        vec![
+            HostMsg::Keyboard(kb(s, &[])),
+            HostMsg::Consumer(0xE9),
+            HostMsg::Keyboard(kb(s, &[TAB])),
+            HostMsg::Keyboard(kb(s, &[])),
+            HostMsg::Keyboard(kb(0, &[])),
+            HostMsg::Consumer(0),
+            HostMsg::Keyboard(kb(0, &[0x04])),
+            HostMsg::Keyboard(kb(0, &[])),
+        ]
+    );
+    // Shift was down for the whole pause.
+    assert!(msgs[4].0 - msgs[3].0 >= Duration::from_millis(100));
+}
+
+/// The macro owns the keyboard from its first step to its last, `press`
+/// steps and pauses included: keys the user holds are released for its
+/// duration, a key tapped meanwhile is not sent, and what the user holds at
+/// the end is pressed again.
+#[tokio::test(start_paused = true)]
+async fn live_keys_stay_out_of_a_macro_and_return_after_it() {
+    let (rx, link) = start().await;
+    let (shift, alt, ctrl) = (modifier::LEFT_SHIFT, modifier::LEFT_ALT, modifier::LEFT_CTRL);
+    link.set_keyboard(kb(shift, &[]));
+    link.set_consumer(0xE9);
+    sleep(Duration::from_millis(20)).await;
+    rx.clear_log();
+
+    let m = mac(vec![
+        Step::Press(chord_keys("Ctrl").unwrap()),
+        Step::Delay(Duration::from_millis(100)),
+        Step::Release(chord_keys("Ctrl").unwrap()),
+        chord("Tab"),
+    ]);
+    let user = async {
+        // During the pause, with Ctrl held by the macro: a tap on X, then
+        // Alt goes down next to Shift and the media key is let go of.
+        sleep(Duration::from_millis(50)).await;
+        link.set_keyboard(kb(shift, &[0x1B]));
+        sleep(Duration::from_millis(1)).await;
+        link.set_keyboard(kb(shift, &[]));
+        sleep(Duration::from_millis(1)).await;
+        link.set_keyboard(kb(shift | alt, &[]));
+        link.set_consumer(0);
+    };
+    let cancel = CancellationToken::new();
+    let (r, ()) = tokio::join!(run(&link, &m, Layout::EnUs, Duration::ZERO, &cancel, |_, _| {}), user);
+    r.unwrap();
+    sleep(Duration::from_millis(50)).await;
+
+    let msgs: Vec<_> = input(&rx).into_iter().map(|(_, m)| m).collect();
+    assert_eq!(
+        msgs,
+        vec![
+            // The macro starts with nothing held.
+            HostMsg::Keyboard(kb(0, &[])),
+            HostMsg::Consumer(0),
+            HostMsg::Keyboard(kb(ctrl, &[])),
+            HostMsg::Keyboard(kb(0, &[])),
+            HostMsg::Keyboard(kb(0, &[TAB])),
+            HostMsg::Keyboard(kb(0, &[])),
+            // Over: what the user holds now.
+            HostMsg::Keyboard(kb(shift | alt, &[])),
+        ]
+    );
+}
+
+/// The macro is cancelled while the user holds a modifier (they were
+/// holding it when they started the macro, or pressed it since). The macro's
+/// keys go up, the user's modifier is down again, and it follows the
+/// physical key from there.
+#[tokio::test(start_paused = true)]
+async fn cancelled_macro_releases_its_keys_and_gives_the_user_theirs_back() {
+    let (rx, link) = start().await;
+    let (shift, ctrl) = (modifier::LEFT_SHIFT, modifier::LEFT_CTRL);
+    link.set_keyboard(kb(shift, &[]));
+    sleep(Duration::from_millis(20)).await;
+    rx.clear_log();
+
+    let cancel = CancellationToken::new();
+    let m = mac(vec![
+        Step::Press(chord_keys("Ctrl").unwrap()),
+        Step::Press(chord_keys("VolumeUp").unwrap()),
+        Step::Delay(Duration::from_secs(30)),
+        chord("A"),
+    ]);
+    let user = async {
+        sleep(Duration::from_millis(500)).await;
+        cancel.cancel();
+    };
+    let (r, ()) = tokio::join!(run(&link, &m, Layout::EnUs, Duration::ZERO, &cancel, |_, _| {}), user);
+    assert!(matches!(r, Err(MacroError::Cancelled)));
+    // `run` returns only once the receiver has confirmed all of this.
+    let msgs: Vec<_> = input(&rx).into_iter().map(|(_, m)| m).collect();
+    assert_eq!(
+        msgs,
+        vec![
+            HostMsg::Keyboard(kb(0, &[])),
+            HostMsg::Keyboard(kb(ctrl, &[])),
+            HostMsg::Consumer(0xE9),
+            HostMsg::ReleaseAll,
+            HostMsg::Keyboard(kb(shift, &[])),
+        ]
+    );
+
+    rx.clear_log();
+    link.set_keyboard(kb(0, &[]));
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(keyboards(&rx), vec![kb(0, &[])], "Shift goes up when the user lets go of it");
+}
+
+/// The same when a step fails, and when the caller drops the run.
+#[tokio::test(start_paused = true)]
+async fn failed_and_dropped_macros_give_the_user_their_keys_back() {
+    let (rx, link) = start().await;
+    let (shift, ctrl) = (modifier::LEFT_SHIFT, modifier::LEFT_CTRL);
+    let m = mac(vec![Step::Press(chord_keys("Ctrl").unwrap()), Step::Delay(Duration::from_secs(30))]);
+    link.set_keyboard(kb(shift, &[]));
+    sleep(Duration::from_millis(20)).await;
+    let aftermath = vec![
+        HostMsg::Keyboard(kb(0, &[])),
+        HostMsg::Keyboard(kb(ctrl, &[])),
+        HostMsg::ReleaseAll,
+        HostMsg::Keyboard(kb(shift, &[])),
+    ];
+
+    // The receiver stops acknowledging: the `press` step fails.
+    rx.clear_log();
+    rx.set_auto_sync_ack(false);
+    let e = run(&link, &m, Layout::EnUs, Duration::ZERO, &CancellationToken::new(), |_, _| {}).await.unwrap_err();
+    assert!(matches!(e, MacroError::Link(_)), "{e}");
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(input(&rx).into_iter().map(|(_, m)| m).collect::<Vec<_>>(), aftermath);
+
+    // The app aborts the task that runs the macro, mid-pause.
+    rx.clear_log();
+    rx.set_auto_sync_ack(true);
+    let r = timeout(
+        Duration::from_millis(500),
+        run(&link, &m, Layout::EnUs, Duration::ZERO, &CancellationToken::new(), |_, _| {}),
+    )
+    .await;
+    assert!(r.is_err(), "still in its pause");
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(input(&rx).into_iter().map(|(_, m)| m).collect::<Vec<_>>(), aftermath);
+}
+
+/// A macro takes its turn after text that is being typed, `press` steps
+/// too; and cancelling it while it waits sends nothing, in particular no
+/// `ReleaseAll` into the middle of that text.
+#[tokio::test(start_paused = true)]
+async fn macro_waits_for_typing_and_can_be_cancelled_while_it_waits() {
+    let (rx, link) = start().await;
+    let s = modifier::LEFT_SHIFT;
+    let m = mac(vec![Step::Press(chord_keys("Shift").unwrap()), Step::Release(chord_keys("Shift").unwrap())]);
+    let typed = vec![kb(0, &[0x04]), kb(0, &[]), kb(0, &[0x05]), kb(0, &[]), kb(0, &[0x06]), kb(0, &[])];
+
+    let typing = tokio::spawn({
+        let link = link.clone();
+        async move { link.type_text("abc", Layout::EnUs).await }
+    });
+    sleep(Duration::from_millis(15)).await; // "a" is down
+    run(&link, &m, Layout::EnUs, Duration::ZERO, &CancellationToken::new(), |_, _| {}).await.unwrap();
+    typing.await.unwrap().unwrap();
+    let mut want = typed.clone();
+    want.extend([kb(s, &[]), kb(0, &[])]);
+    assert_eq!(keyboards(&rx), want);
+
+    rx.clear_log();
+    let typing = tokio::spawn({
+        let link = link.clone();
+        async move { link.type_text("abc", Layout::EnUs).await }
+    });
+    sleep(Duration::from_millis(15)).await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let mut progress = Vec::new();
+    let e = run(&link, &m, Layout::EnUs, Duration::ZERO, &cancel, |d, t| progress.push((d, t))).await.unwrap_err();
+    assert!(matches!(e, MacroError::Cancelled));
+    assert!(progress.is_empty(), "it never started");
+    typing.await.unwrap().unwrap();
+    sleep(Duration::from_millis(50)).await;
+    let msgs: Vec<_> = input(&rx).into_iter().map(|(_, m)| m).collect();
+    assert_eq!(msgs, typed.into_iter().map(HostMsg::Keyboard).collect::<Vec<_>>());
+}
+
 #[tokio::test(start_paused = true)]
 async fn media_and_power_keys() {
     let (rx, link) = start().await;

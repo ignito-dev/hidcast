@@ -4,6 +4,8 @@
 //! - [`transport`]: the [`Transport`] / [`Connector`] abstraction the link
 //!   runs on, so the same actor drives real BLE ([`ble`]) and the in-memory
 //!   [`mock`] receiver used in tests.
+//! - [`caching`]: [`CachingConnector`], the rules for which peripheral a
+//!   connect attempt goes to, over any Bluetooth stack.
 //! - [`ble`]: btleplug implementation and [`ble::scan`].
 //! - [`link`]: the [`Link`] actor and its [`LinkHandle`].
 //! - [`layout`]: character → key tables for `type_text` (re-exported from
@@ -21,12 +23,14 @@
 //! ```
 
 pub mod ble;
+pub mod caching;
 pub mod link;
 pub mod mock;
 pub mod transport;
 
 pub use hidcast_capture::layout::{self, Layout, LayoutError};
-pub use link::{DisconnectReason, Link, LinkConfig, LinkEvent, LinkHandle, MouseSource};
+pub use caching::{CachingConnector, Peripherals};
+pub use link::{DisconnectReason, Link, LinkConfig, LinkEvent, LinkHandle, LinkJob, MouseSource};
 pub use transport::{Connection, Connector, Transport};
 /// Re-exported: carried by [`LinkEvent::TargetOs`].
 pub use hidcast_proto::os_detect::TargetOs;

@@ -2,11 +2,14 @@
 //! [`DeviceEndpoint`](hidcast_proto::session::DeviceEndpoint) behind the
 //! [`Transport`] trait, records every decrypted [`HostMsg`], and can inject
 //! faults (write latency, dropped links, refused connects, rejected hellos).
+//! [`MockAir`] puts such a receiver behind a changing Bluetooth address, for
+//! tests of which peripheral a connector picks.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::frame::{KIND_HANDSHAKE, MAX_FRAME_LEN, encode_handshake};
 use hidcast_proto::keypage::KeyPage;
@@ -15,6 +18,7 @@ use hidcast_proto::session::DeviceEndpoint;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::caching::Peripherals;
 use crate::transport::{Connection, Connector, Transport};
 use crate::{LinkError, Result};
 
@@ -305,5 +309,131 @@ impl Transport for MockTransport {
             s.conn = None;
             s.device.reset();
         }
+    }
+}
+
+// ------------------------------------------------------------ peripherals ---
+
+struct Air {
+    address: u32,
+    ghosts: Vec<u32>,
+    dead_connects_fail: bool,
+    forgotten: Vec<u32>,
+    scans: u32,
+    opens: Vec<u32>,
+    abandoned: Vec<u32>,
+}
+
+/// The neighbourhood a [`CachingConnector`] scans: one [`MockReceiver`]
+/// behind an address that can change, as the real receiver's does at every
+/// start, plus peripherals that only look like it. Clones share state.
+///
+/// [`CachingConnector`]: crate::CachingConnector
+#[derive(Clone)]
+pub struct MockAir {
+    air: Arc<Mutex<Air>>,
+    rx: MockReceiver,
+}
+
+impl MockAir {
+    /// `rx` advertises under `address`.
+    pub fn new(rx: &MockReceiver, address: u32) -> Self {
+        let air = Air {
+            address,
+            ghosts: Vec::new(),
+            dead_connects_fail: false,
+            forgotten: Vec::new(),
+            scans: 0,
+            opens: Vec::new(),
+            abandoned: Vec::new(),
+        };
+        Self { air: Arc::new(Mutex::new(air)), rx: rx.clone() }
+    }
+
+    fn st(&self) -> MutexGuard<'_, Air> {
+        self.air.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The [`Peripherals`] to build a connector over.
+    pub fn peripherals(&self) -> MockPeripherals {
+        MockPeripherals(self.clone())
+    }
+
+    /// The receiver restarted: it is reachable under `address` only.
+    /// Whoever was connected finds out separately
+    /// ([`MockReceiver::drop_link`]).
+    pub fn set_address(&self, address: u32) {
+        self.st().address = address;
+    }
+
+    /// Peripherals a scan reports ahead of the receiver although nothing
+    /// answers there: an address the OS remembers, or someone replaying the
+    /// advertisement at higher power.
+    pub fn set_ghosts(&self, ids: &[u32]) {
+        self.st().ghosts = ids.to_vec();
+    }
+
+    /// What connecting to an address nobody answers on does: fail at once
+    /// (`true`), or never complete (`false`, the default; CoreBluetooth has
+    /// no connect timeout).
+    pub fn set_dead_connects_fail(&self, on: bool) {
+        self.st().dead_connects_fail = on;
+    }
+
+    /// The stack drops its handle for `id` (BlueZ does after a while
+    /// without advertisements).
+    pub fn forget(&self, id: u32) {
+        self.st().forgotten.push(id);
+    }
+
+    pub fn scans(&self) -> u32 {
+        self.st().scans
+    }
+    /// Every peripheral a connect was started to, in order.
+    pub fn opens(&self) -> Vec<u32> {
+        self.st().opens.clone()
+    }
+    /// Every peripheral whose connect attempt was taken back, in order.
+    pub fn abandoned(&self) -> Vec<u32> {
+        self.st().abandoned.clone()
+    }
+}
+
+pub struct MockPeripherals(MockAir);
+
+#[async_trait]
+impl Peripherals for MockPeripherals {
+    type Id = u32;
+
+    async fn scan(&mut self) -> Result<Vec<u32>> {
+        let mut a = self.0.st();
+        a.scans += 1;
+        let mut found = a.ghosts.clone();
+        found.push(a.address);
+        Ok(found)
+    }
+
+    async fn knows(&mut self, id: &u32) -> bool {
+        !self.0.st().forgotten.contains(id)
+    }
+
+    async fn open(&mut self, id: &u32) -> Result<Connection> {
+        let (alive, fail) = {
+            let mut a = self.0.st();
+            a.opens.push(*id);
+            (a.address == *id, a.dead_connects_fail)
+        };
+        if alive {
+            self.0.rx.connector().connect().await
+        } else if fail {
+            Err(LinkError::Ble("connection failed".into()))
+        } else {
+            std::future::pending().await
+        }
+    }
+
+    fn abandon(&mut self, id: &u32) -> BoxFuture<'static, ()> {
+        let (air, id) = (self.0.clone(), *id);
+        Box::pin(async move { air.st().abandoned.push(id) })
     }
 }

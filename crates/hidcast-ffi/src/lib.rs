@@ -138,7 +138,9 @@ pub enum JobOutcome {
 #[derive(uniffi::Enum, Clone, Debug, PartialEq, Eq)]
 pub enum DriverEvent {
     Active,
-    /// Cancel the Bluetooth connection, then call `on_disconnected`.
+    /// Cancel the Bluetooth connection, then call `on_disconnected`. After
+    /// `shutdown` there may be none yet: then stop scanning and cancel the
+    /// pending connect and the reconnect timer.
     CloseConnection,
     /// `reconnect_in_ms`: connect again after this long, or stop when nil.
     /// `rescan`: forget any cached peripheral and scan again. `message` is
@@ -273,10 +275,20 @@ impl HidcastDriver {
         Ok(Arc::new(Self { inner: Mutex::new(Driver::new(cfg)) }))
     }
 
+    /// The user wants a session again after `shutdown`. Call it, then
+    /// connect as for the first time (unless `is_active` is still true).
+    /// Not needed for a new driver. Until it is called, a shut-down driver
+    /// answers `on_connected` with `CloseConnection`.
+    pub fn start(&self) {
+        self.d().start()
+    }
+
     // Platform events.
     pub fn on_connected(&self, now_ms: u64) {
         self.d().on_connected(now_ms)
     }
+    /// Also for a connect that ran into the app's own time limit:
+    /// CoreBluetooth never gives up on one by itself. Cancel it first.
     pub fn on_connect_failed(&self, now_ms: u64, message: String) {
         self.d().on_connect_failed(now_ms, &message)
     }
@@ -340,7 +352,9 @@ impl HidcastDriver {
     pub fn identify(&self) {
         self.d().identify()
     }
-    /// Release everything, then close; no reconnect.
+    /// Release everything, then close; no reconnect, and no new session
+    /// until `start`. With nothing connected, `CloseConnection` means: stop
+    /// scanning, cancel a pending connect and the reconnect timer.
     pub fn shutdown(&self) {
         self.d().shutdown()
     }
@@ -474,6 +488,43 @@ mod tests {
     fn bad_keys_are_refused() {
         assert!(matches!(HidcastDriver::new(1, vec![0; 31]), Err(HidcastError::InvalidKey)));
         assert!(!advert_matches(vec![0xFF, 0xFF, 1], vec![0; 3]));
+    }
+
+    /// The lifecycle calls reach the driver: a shut-down driver turns a
+    /// late connection away, `start` lets the next one in, and a failed
+    /// connect asks for a rescan.
+    #[test]
+    fn shutdown_holds_until_start() {
+        let closed = DriverEvent::Disconnected {
+            reason: EndReason::Closed,
+            message: "disconnected".into(),
+            reconnect_in_ms: None,
+            rescan: false,
+        };
+        let d = HidcastDriver::new(1, vec![0; 32]).unwrap();
+        d.shutdown();
+        assert_eq!(d.events(), [DriverEvent::CloseConnection, closed]);
+        d.on_connected(10);
+        assert_eq!(d.events(), [DriverEvent::CloseConnection]);
+        assert_eq!(d.frames_due(10, 8), Vec::<Vec<u8>>::new());
+        d.on_disconnected(11);
+        assert_eq!(d.events(), []);
+
+        d.start();
+        d.on_connected(20);
+        assert_eq!(d.events(), []);
+        assert_eq!(d.frames_due(20, 8).len(), 1, "the Hello");
+
+        d.on_connect_failed(30, "timed out".into());
+        assert!(matches!(
+            d.events()[..],
+            [DriverEvent::Disconnected {
+                reason: EndReason::ConnectFailed { .. },
+                reconnect_in_ms: Some(250),
+                rescan: true,
+                ..
+            }]
+        ));
     }
 
     #[test]

@@ -13,11 +13,19 @@
 //!   Event::CloseConnection ───────────▶ cancel the connection
 //! disconnected (any cause) ────────────▶ on_disconnected(now)
 //!   Event::Disconnected{reconnect_in_ms} → schedule the next connect (None = stop)
+//! the user disconnects, app goes away ─▶ shutdown()
+//! the user connects again ─────────────▶ start(), then connect as the first time
 //! ```
 //!
 //! One driver per receiver, kept across reconnects: it counts consecutive
 //! rejections and owns the reconnect backoff, so every platform behaves the
 //! same. Time is a monotonic millisecond clock chosen by the platform.
+//!
+//! **Shutdown is sticky.** A new driver is ready for a connection. After
+//! [`Driver::shutdown`] it refuses every connection, including one the
+//! platform was already setting up and can no longer take back (Bluetooth
+//! callbacks arrive late), until [`Driver::start`] says the user wants a
+//! session again. Nothing else ends a shutdown.
 //!
 //! **Pacing.** Input is turned into frames only when [`Driver::next_frame`]
 //! is called and the frame budget allows: a token bucket of
@@ -176,12 +184,19 @@ pub enum Event {
     /// Handshake complete; input flows.
     Active,
     /// The driver wants this connection closed (handshake failed, rejected,
-    /// shutdown finished). Cancel it, then call [`Driver::on_disconnected`].
+    /// shutdown). Cancel it, then call [`Driver::on_disconnected`].
+    ///
+    /// After [`Driver::shutdown`] it also covers whatever was on its way to
+    /// a connection: stop a scan, cancel a pending connect and the reconnect
+    /// timer. With nothing connected, calling `on_disconnected` is optional.
     CloseConnection,
-    /// The connection ended. Connect again after `reconnect_in_ms`, or stop
-    /// trying when it's `None`. `rescan`: the connection never became
-    /// active, so forget a cached peripheral and scan again (the right
-    /// receiver may be a different advertiser than the one that failed).
+    /// The connection ended, or an attempt at one failed. Connect again
+    /// after `reconnect_in_ms`, or stop trying when it's `None`. `rescan`:
+    /// the connection never became active, so forget a cached peripheral
+    /// and scan again. The receiver takes a new random address at every
+    /// start and regularly while nobody is connected, so a peripheral that
+    /// didn't answer may never come back; and after a failed handshake the
+    /// right receiver may be a different advertiser than the one tried.
     Disconnected { reason: EndReason, reconnect_in_ms: Option<u64>, rescan: bool },
     /// Keyboard LEDs set by the target ([`hidcast_proto::hid::led`] bits).
     Leds(u8),
@@ -214,6 +229,18 @@ enum Phase {
     Active,
     /// We asked the platform to close; waiting for `on_disconnected`.
     Closing,
+}
+
+/// Whether the caller wants a session at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Run {
+    /// Yes: connections are used and reconnects asked for.
+    Started,
+    /// [`Driver::shutdown`] was called; the `Disconnected` that tells the
+    /// UI is still to come (the connection is being closed).
+    Stopping,
+    /// Shut down, and the UI has been told.
+    Stopped,
 }
 
 /// Transitions kept while they wait for frame budget. A tap is two of them,
@@ -256,7 +283,7 @@ pub struct Driver {
     sync_request: Option<u32>,
     jobs: VecDeque<Job>,
     job_next: JobId,
-    stopping: bool,
+    run: Run,
     end_reason: Option<EndReason>,
     was_active: bool,
     rejects: u32,
@@ -287,7 +314,7 @@ impl Driver {
             sync_request: None,
             jobs: VecDeque::new(),
             job_next: 1,
-            stopping: false,
+            run: Run::Started,
             end_reason: None,
             was_active: false,
             rejects: 0,
@@ -309,13 +336,49 @@ impl Driver {
 
     // ---------------------------------------------------- platform events ---
 
+    /// The user wants a session again after [`shutdown`](Self::shutdown):
+    /// connections are accepted once more, and the reconnect backoff and the
+    /// count of rejections start over. Then connect as for the first time
+    /// (the driver doesn't ask for that with an event).
+    ///
+    /// Not needed for a new driver, and without effect unless the driver is
+    /// shut down. In particular it doesn't give a receiver that keeps
+    /// rejecting the key (`Disconnected { reconnect_in_ms: None, .. }`)
+    /// another three tries.
+    ///
+    /// Called before the shutdown got as far as closing its connection
+    /// (`ReleaseAll` not written yet), it calls the shutdown off and the
+    /// session goes on: check [`is_active`](Self::is_active) before
+    /// connecting. A connection that is already closing still ends with
+    /// `Disconnected { reason: Closed, reconnect_in_ms: None, .. }`.
+    pub fn start(&mut self) {
+        if self.run == Run::Started {
+            return;
+        }
+        self.run = Run::Started;
+        self.rejects = 0;
+        self.backoff = self.cfg.backoff_min_ms;
+    }
+
     /// The platform connected to the receiver (services and the RX
     /// subscription are ready). Queues the `Hello`.
+    ///
+    /// After [`shutdown`](Self::shutdown) nothing is sent: the driver asks
+    /// for this connection to be closed again
+    /// ([`Event::CloseConnection`]). Only [`start`](Self::start) changes
+    /// that.
     pub fn on_connected(&mut self, now: u64) {
         self.outbox.clear();
         self.end_reason = None;
         self.was_active = false;
-        self.stopping = false;
+        if self.run != Run::Started {
+            // An attempt that was under way when the user shut down, too far
+            // along for the platform to cancel. Completing the handshake
+            // would occupy the receiver's only connection with nobody
+            // watching, and bring the reconnects back.
+            self.close(EndReason::Closed);
+            return;
+        }
         let mut nonce = [0u8; NONCE_LEN];
         if let Err(e) = getrandom::fill(&mut nonce) {
             self.close(EndReason::HandshakeFailed(format!("random number generator: {e}")));
@@ -335,7 +398,16 @@ impl Driver {
         self.last_send = now;
     }
 
-    /// The platform couldn't connect (receiver not found, connect failed).
+    /// The platform couldn't connect (receiver not found, connect failed or
+    /// timed out). The resulting `Disconnected` asks for a rescan: the
+    /// receiver changes its address, so a peripheral that can't be reached
+    /// is not worth a second try.
+    ///
+    /// The platform has to put its own time limit on a pending connect,
+    /// cancel the attempt when it expires and report it here. The driver
+    /// can't: it hears nothing between asking for a reconnect and one of
+    /// these calls, and some stacks (CoreBluetooth) never give up on a
+    /// connect by themselves.
     pub fn on_connect_failed(&mut self, now: u64, message: &str) {
         self.end_reason = Some(EndReason::ConnectFailed(message.to_string()));
         self.was_active = false;
@@ -343,9 +415,11 @@ impl Driver {
     }
 
     /// The connection is gone, for whatever reason. Emits
-    /// [`Event::Disconnected`] with when to try again.
+    /// [`Event::Disconnected`] with when to try again. The exception is a
+    /// driver whose shutdown has been reported already: it stays quiet.
     pub fn on_disconnected(&mut self, _now: u64) {
-        let reason = self.end_reason.take().unwrap_or(if self.stopping { EndReason::Closed } else { EndReason::LinkLost });
+        let stopped = self.run != Run::Started;
+        let reason = self.end_reason.take().unwrap_or(if stopped { EndReason::Closed } else { EndReason::LinkLost });
         let was_active = std::mem::take(&mut self.was_active);
         self.phase = Phase::Disconnected;
         self.outbox.clear();
@@ -358,12 +432,20 @@ impl Driver {
         self.out.reset();
         self.release_all = false;
         self.identify = false;
+        if self.run == Run::Stopped {
+            // The UI already knows the session is closed. This is the end
+            // of an attempt that completed or failed after the shutdown.
+            return;
+        }
         if was_active {
             self.rejects = 0;
             self.backoff = self.cfg.backoff_min_ms;
         }
-        let rescan = !was_active && !matches!(reason, EndReason::ConnectFailed(_) | EndReason::Closed);
-        let mut retry = !self.stopping && reason != EndReason::Closed;
+        // After a session the same peripheral is tried once more without a
+        // scan (a short dropout is the common case). If the receiver
+        // restarted instead, that try fails and asks for the scan.
+        let rescan = !was_active && reason != EndReason::Closed;
+        let mut retry = !stopped && reason != EndReason::Closed;
         let fatal = reason.is_fatal();
         if fatal {
             self.rejects += 1;
@@ -379,6 +461,9 @@ impl Driver {
             self.backoff = (self.backoff * 2).min(self.cfg.backoff_max_ms);
             wait
         });
+        if stopped {
+            self.run = Run::Stopped;
+        }
         self.events.push_back(Event::Disconnected { reason, reconnect_in_ms, rescan });
     }
 
@@ -459,7 +544,7 @@ impl Driver {
         };
         self.credit -= self.cfg.frame_interval_ms;
         self.last_send = now;
-        if self.stopping && msg == HostMsg::ReleaseAll {
+        if self.run != Run::Started && msg == HostMsg::ReleaseAll {
             self.close(EndReason::Closed);
         }
         Some(frame)
@@ -628,14 +713,38 @@ impl Driver {
     /// Cancel jobs, send `ReleaseAll`, then ask the platform to close
     /// ([`Event::CloseConnection`]); no reconnect afterwards. Use it when the
     /// app leaves the foreground or the user disconnects.
+    ///
+    /// It stays in effect until [`start`](Self::start). With no connection
+    /// open, `CloseConnection` tells the platform to drop a scan, a pending
+    /// connect or the reconnect timer, and `Disconnected { reason: Closed,
+    /// reconnect_in_ms: None, .. }` follows at once. Either way the end is
+    /// reported once per shutdown: a connection that still comes up
+    /// afterwards is closed without another `Disconnected`.
     pub fn shutdown(&mut self) {
-        self.stopping = true;
         self.cancel_all();
         self.release_all();
+        if self.run == Run::Started {
+            self.run = Run::Stopping;
+        }
         match self.phase {
             Phase::Active => {} // ReleaseAll goes out first, then we close.
             Phase::Handshaking { .. } => self.close(EndReason::Closed),
-            Phase::Disconnected | Phase::Closing => {}
+            // `on_disconnected` is due and reports the end.
+            Phase::Closing => {}
+            Phase::Disconnected => {
+                // Nobody to send the ReleaseAll to, and a later session
+                // starts with everything released anyway.
+                self.release_all = false;
+                if self.run == Run::Stopping {
+                    self.run = Run::Stopped;
+                    self.events.push_back(Event::CloseConnection);
+                    self.events.push_back(Event::Disconnected {
+                        reason: EndReason::Closed,
+                        reconnect_in_ms: None,
+                        rescan: false,
+                    });
+                }
+            }
         }
     }
 
