@@ -193,7 +193,16 @@ moves weekly).
 Release with SHA-256 sums. Run it by hand (Actions → Release → Run workflow) to build without
 releasing.
 
-- Release firmware for both boards (Linux), embedded into every app build.
+**Version numbers.** Bump them before tagging, and with every change that warrants it:
+
+- **App:** `[workspace.package] version` in `Cargo.toml`. **Firmware:** `version` in
+  `firmware/Cargo.toml`.
+- Scheme: **2.1.0, 2.2.0, 2.3.0, …** for features and user-visible changes, 2.1.1 for a pure
+  fix, and a new major only for a big step.
+- **Every firmware change needs a new firmware version.** The app treats a receiver running the
+  same version and flavor as up to date, so replacing a key then writes only the key.
+
+- Release firmware for every board (Linux), embedded into every app build.
 - Windows: the portable `HIDCast-<ver>-windows-x64.exe` and an Inno Setup installer
   (`packaging/windows/hidcast.iss`).
 - macOS: separate `HIDCast-<ver>-macos-arm64.dmg` and `…-macos-x86_64.dmg` (a universal app
