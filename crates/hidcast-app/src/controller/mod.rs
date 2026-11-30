@@ -360,6 +360,7 @@ pub struct ReceiverView {
     pub layout: Layout,
     /// RSSI from the last scan; `Some` = in range then.
     pub rssi: Option<i16>,
+    /// Found by the last scan, or linked right now.
     pub in_range: bool,
     pub selected: bool,
 }
@@ -2226,7 +2227,10 @@ impl Core {
                 name: r.name.clone(),
                 layout: r.layout,
                 rssi: self.scan.get(&r.dev_id).copied().flatten(),
-                in_range: self.scan.contains_key(&r.dev_id),
+                // A search can't find the receiver this computer is linked
+                // to (it stops advertising while connected), and nothing
+                // is more in range than that one.
+                in_range: self.scan.contains_key(&r.dev_id) || (Some(r.dev_id) == self.selected && self.s.link_up),
                 selected: Some(r.dev_id) == self.selected,
             })
             .collect();

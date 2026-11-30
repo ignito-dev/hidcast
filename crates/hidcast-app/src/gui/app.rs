@@ -280,7 +280,7 @@ impl HidcastView {
                 "macro-editor" => self.open_macro_editor(None, window, cx),
                 "macro-step-edit" => self.open_macro_editor(Some(0), window, cx),
                 "settings-keys" => self.confirm_key_store(KeyBackend::Keychain, window, cx),
-                "receivers" => self.open_receivers(window, cx),
+                "receivers" => self.open_settings(window, cx),
                 _ => {}
             }
         }
@@ -370,7 +370,6 @@ impl HidcastView {
         // one to pick is otherwise somewhere in the middle.
         let mut receivers = s.receivers.clone();
         receivers.sort_by_key(|r| !r.in_range);
-        let view = cx.entity().downgrade();
         let others = s.others_in_range.clone();
         let scanning = s.scanning;
         let name = s.target.clone().unwrap_or_else(|| "Choose a receiver".into());
@@ -394,6 +393,7 @@ impl HidcastView {
                     let c = cmd.clone();
                     let id = r.dev_id;
                     let (name, range, layout) = (r.name.clone(), r.in_range, r.layout.name().to_string());
+                    let connected = r.selected && linked;
                     menu = menu.item(
                         PopupMenuItem::element(move |_, _| {
                             div()
@@ -402,7 +402,9 @@ impl HidcastView {
                                 .gap(px(8.))
                                 .min_w(px(200.))
                                 .child(div().flex_1().child(name.clone()))
-                                .child(div().text_color(pp.muted).text_size(px(size::SMALL)).child(if range {
+                                .child(div().text_color(pp.muted).text_size(px(size::SMALL)).child(if connected {
+                                    "Connected".to_string()
+                                } else if range {
                                     "In range".to_string()
                                 } else {
                                     layout.clone()
@@ -417,17 +419,11 @@ impl HidcastView {
                     menu = menu.separator().label(format!("Nearby, not set up: {}", others.join(", ")));
                 }
                 let c = cmd.clone();
-                let v = view.clone();
-                menu.separator()
-                    .item(
-                        PopupMenuItem::new(if scanning { "Searching…" } else { "Search again" })
-                            .disabled(scanning)
-                            .on_click(move |_, _, _| c.send(UiCommand::Rescan)),
-                    )
-                    // Where to remove the ones that are gone.
-                    .item(PopupMenuItem::new("Saved receivers…").on_click(move |_, window, cx| {
-                        let _ = v.update(cx, |this, cx| this.open_receivers(window, cx));
-                    }))
+                menu.separator().item(
+                    PopupMenuItem::new(if scanning { "Searching…" } else { "Search again" })
+                        .disabled(scanning)
+                        .on_click(move |_, _, _| c.send(UiCommand::Rescan)),
+                )
             });
 
         let bars = s.signal_bars();
