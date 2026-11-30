@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW,
 };
 
-use crate::keymap::{win_media_vk_to_hid, OsKey, WIN_ALTGR_FAKE_LCTRL};
+use crate::keymap::{win_ll_code, win_media_vk_to_hid, OsKey, WIN_ALTGR_FAKE_LCTRL};
 use crate::{CaptureBackend, CaptureError, EventSink, RawEvent, Result, Verdict};
 
 const MOUSE_MOVE_ABSOLUTE: u16 = 0x01;
@@ -71,7 +71,7 @@ fn win_code(scan: u32, extended: bool, vk: u32) -> OsKey {
         sc = mapped & 0xFF;
         ext = mapped & 0xFF00 == 0xE000;
     }
-    OsKey::Win(sc as u16 | if ext { 0xE000 } else { 0 })
+    OsKey::Win(win_ll_code(sc as u8, ext))
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
