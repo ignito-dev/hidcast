@@ -11,6 +11,7 @@ use hidcast_link::ble::{self, BleConnector, FoundKind};
 use hidcast_link::{Connector, Layout, Link, LinkConfig, LinkError, LinkEvent};
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::hid::led;
+use hidcast_proto::msg::DeviceStatus;
 
 use crate::controller::{
     self, Controller, MacroProvider, ControllerConfig, Deps, PermissionProblem, Permissions, Phase, Radio, ReceiverInfo,
@@ -198,20 +199,37 @@ pub fn scan(a: &ScanArgs, store: &KeyStore) -> Result<()> {
 
 // -------------------------------------------------------------------- send ---
 
-/// Collects the most recent disconnect reason for error messages.
-fn spawn_event_logger(
+/// What the link reported while a one-shot command ran, for its error
+/// messages.
+#[derive(Default)]
+pub(crate) struct LinkSeen {
+    /// Why the link last went down.
+    disconnect: Option<String>,
+    /// The target's USB state as the receiver last reported it.
+    usb: Option<DeviceStatus>,
+}
+
+/// Prints connection progress and collects what error messages need.
+pub(crate) fn spawn_event_logger(
     rt: &tokio::runtime::Runtime,
     mut events: tokio::sync::mpsc::UnboundedReceiver<LinkEvent>,
-) -> Arc<Mutex<Option<String>>> {
-    let last = Arc::new(Mutex::new(None));
-    let l = last.clone();
+) -> Arc<Mutex<LinkSeen>> {
+    let seen = Arc::new(Mutex::new(LinkSeen::default()));
+    let s = seen.clone();
     rt.spawn(async move {
         while let Some(e) = events.recv().await {
             match &e {
                 LinkEvent::Connecting { attempt } if *attempt > 1 => eprintln!("  retrying (attempt {attempt})..."),
                 LinkEvent::Disconnected(r) => {
                     log::info!("link: {r}");
-                    *l.lock().unwrap() = Some(r.to_string());
+                    let mut s = s.lock().unwrap();
+                    s.disconnect = Some(r.to_string());
+                    // Reported per session.
+                    s.usb = None;
+                }
+                LinkEvent::Status(st) => {
+                    log::info!("target: {st:?}");
+                    s.lock().unwrap().usb = Some(*st);
                 }
                 LinkEvent::Error(e) => eprintln!("  link error: {e}"),
                 LinkEvent::Leds(v) => log::info!("target LEDs: {}", leds(*v)),
@@ -219,7 +237,23 @@ fn spawn_event_logger(
             }
         }
     });
-    last
+    seen
+}
+
+/// A failed send, as the user should read it. The receiver answers a Sync
+/// only once the keys before it reached the target, so a Sync that timed
+/// out means they did not: say why, when the receiver reported a reason
+/// (the target is asleep, or nothing is on its USB side), not just that a
+/// wait ran out.
+pub(crate) fn send_error(e: anyhow::Error, seen: &Mutex<LinkSeen>) -> anyhow::Error {
+    let link = e.downcast_ref::<LinkError>().or_else(|| match e.downcast_ref::<hidcast_macros::MacroError>() {
+        Some(hidcast_macros::MacroError::Link(l)) => Some(l),
+        _ => None,
+    });
+    match link {
+        Some(LinkError::Timeout(_)) => anyhow!("Sending stopped. {}", controller::copy::not_delivered(seen.lock().unwrap().usb)),
+        _ => e,
+    }
 }
 
 pub fn send(a: &SendArgs, store: &KeyStore) -> Result<()> {
@@ -240,10 +274,10 @@ pub fn send(a: &SendArgs, store: &KeyStore) -> Result<()> {
     rt.block_on(async {
         let connector = BleConnector::new(p.dev_id, p.psk).await.map_err(ble_hint)?;
         let (link, events) = Link::spawn(connector, cfg, None);
-        let last = spawn_event_logger(&rt, events);
+        let seen = spawn_event_logger(&rt, events);
         let r = async {
             if let Err(e) = link.wait_active(Duration::from_secs(a.connect_timeout)).await {
-                let why = last.lock().unwrap().clone();
+                let why = seen.lock().unwrap().disconnect.clone();
                 return Err(match why {
                     Some(w) => anyhow!("could not connect: {e} (last: {w})"),
                     None => anyhow!("could not connect: {e}"),
@@ -280,7 +314,7 @@ pub fn send(a: &SendArgs, store: &KeyStore) -> Result<()> {
         }
         .await;
         link.shutdown().await;
-        r
+        r.map_err(|e| send_error(e, &seen))
     })
 }
 
@@ -415,7 +449,8 @@ pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
         permissions: Arc::new(DesktopPermissions),
         radio: Arc::new(BleRadio),
         receivers: Arc::new(FixedReceivers(vec![rx])),
-        macros: Arc::new(ConfigMacros { config_dir: None }),
+        // No macros here (see `macro_keys` below), so none are loaded.
+        macros: Arc::new(controller::NoMacros),
         // Refuses to take control while this receiver is on our own USB.
         local: Arc::new(crate::dongle::DesktopUsb::default()),
         app: Arc::new(controller::NoAppStore),
@@ -424,6 +459,10 @@ pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
         router: RouterConfig { hotkey: hotkey.clone(), ..Default::default() },
         initial: Some(p.dev_id),
         hotkey_from_args: true,
+        // A macro needs a confirmation before it first runs, and this
+        // front-end reads nothing but Ctrl+C: it could never give one.
+        // `hidcast send --macro` asks on the terminal instead.
+        macro_keys: false,
         ..Default::default()
     };
     let mut ctl = Controller::spawn(cfg, deps).context("starting the controller")?;
@@ -436,9 +475,9 @@ pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
     println!("    {hotkey} / Esc / wait 1.5 s   release");
     println!("    Del or Backspace         send Ctrl+Alt+Del (Force Quit on a Mac target)");
     println!("    L                        lock the target (Win+L, or Ctrl+Cmd+Q on a Mac)");
-    println!("    1-9                      macro 1-9");
     println!("  {}", hidcast_capture::Router::emergency_help());
     println!("  Ctrl+C (while released)    quit");
+    println!("  Macros don't run in this mode. Use `hidcast send --macro NAME|SLOT`, or the HIDCast window.");
 
     let fatal = ctl.runtime().block_on(async {
         let mut last_phase: Option<std::mem::Discriminant<Phase>> = None;
@@ -783,6 +822,32 @@ mod tests {
         let e = send(&a(None, Some("Ctrl+Bogus")), &s).unwrap_err();
         assert!(format!("{e:#}").contains("can't parse"), "{e:#}");
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn unanswered_sync_is_explained() {
+        let seen = Mutex::new(LinkSeen::default());
+        let timeout = || anyhow::Error::from(LinkError::Timeout("receiver did not acknowledge Sync"));
+        // Nothing reported about the target: what is known, and what to do.
+        let e = send_error(timeout(), &seen).to_string();
+        assert!(e.starts_with("Sending stopped. The receiver did not confirm"), "{e}");
+        assert!(!e.contains("timed out"), "{e}");
+        seen.lock().unwrap().usb = Some(DeviceStatus { usb_configured: true, boot_protocol: false, usb_suspended: true });
+        let e = send_error(timeout(), &seen).to_string();
+        assert!(e.contains("The target computer is asleep. Wake it"), "{e}");
+        // A macro reports the same failure wrapped in its own error.
+        let e = send_error(hidcast_macros::MacroError::Link(LinkError::Timeout("x")).into(), &seen).to_string();
+        assert!(e.contains("The target computer is asleep"), "{e}");
+        seen.lock().unwrap().usb = Some(DeviceStatus::default());
+        let e = send_error(timeout(), &seen).to_string();
+        assert!(e.contains("isn't connected to a running computer"), "{e}");
+        // Anything else is passed on as it is.
+        let e = send_error(LinkError::NotActive.into(), &seen).to_string();
+        assert_eq!(e, "link is not active");
+        let e = send_error(hidcast_macros::MacroError::Cancelled.into(), &seen).to_string();
+        assert_eq!(e, "macro cancelled");
+        let e = send_error(anyhow!("could not connect: timed out"), &seen).to_string();
+        assert_eq!(e, "could not connect: timed out");
     }
 
     #[test]

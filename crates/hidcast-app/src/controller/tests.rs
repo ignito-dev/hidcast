@@ -1784,3 +1784,286 @@ fn send_keys_row_follows_history_but_not_every_click() {
     assert_eq!(s.send_row.len(), 5);
     assert!(app.usage.lock().unwrap().entries.is_empty());
 }
+
+// ------------------- jobs, held keys, and a target that isn't listening ---
+
+const SHIFT_HELD: KeyboardReport = KeyboardReport { modifiers: modifier::LEFT_SHIFT, keys: [0; 6] };
+const ASLEEP: DeviceStatus = DeviceStatus { usb_configured: true, boot_protocol: false, usb_suspended: true };
+const AWAKE: DeviceStatus = DeviceStatus { usb_configured: true, boot_protocol: false, usb_suspended: false };
+const NOT_CONNECTED: DeviceStatus = DeviceStatus { usb_configured: false, boot_protocol: false, usb_suspended: false };
+
+const ASLEEP_TEXT: &str = "The target computer is asleep. Wake it with its own keyboard or power button, then try again.";
+const NOT_CONNECTED_TEXT: &str = "The receiver isn't connected to a running computer. Check that it is plugged into the computer you want to control, and that the computer is on.";
+const UNCONFIRMED_TEXT: &str =
+    "The receiver did not confirm that the keys reached the target computer. Check what arrived there before you send it again.";
+
+/// Long enough to still be typing when the test does the next thing.
+fn long_text() -> String {
+    "the quick brown fox jumps over the lazy dog\n".repeat(400)
+}
+
+fn type_long(r: &Rig) {
+    r.h.send(UiCommand::TypeText { text: long_text(), options: Default::default(), skip_unsupported: false });
+    wait(&r.h, "typing under way", |s| s.typing.as_ref().is_some_and(|t| t.done > 0));
+}
+
+fn type_short(r: &Rig, text: &str) {
+    r.h.send(UiCommand::TypeText { text: text.into(), options: Default::default(), skip_unsupported: false });
+}
+
+/// Wait until what the receiver was sent satisfies `pred`.
+fn wait_log(m: &MockReceiver, what: &str, pred: impl Fn(&[HostMsg]) -> bool) -> Vec<HostMsg> {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = m.received();
+        if pred(&log) {
+            return log;
+        }
+        if Instant::now() > end {
+            panic!("timed out waiting for {what}; received: {log:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The keyboard reports sent after the last `ReleaseAll` (`None`: there was
+/// no `ReleaseAll`).
+fn keyboards_after_release(log: &[HostMsg]) -> Option<Vec<KeyboardReport>> {
+    let i = log.iter().rposition(|m| *m == HostMsg::ReleaseAll)?;
+    Some(log[i + 1..].iter().filter_map(|m| if let HostMsg::Keyboard(r) = m { Some(*r) } else { None }).collect())
+}
+
+/// The receiver reports its target's USB state; wait until the controller has it.
+fn report_status(r: &Rig, st: DeviceStatus) {
+    assert!(r.mock.notify(&DeviceMsg::Status(st)));
+    wait(&r.h, "target status", |s| s.usb == Some(st));
+}
+
+/// Take control and hold Left Shift down on the target.
+fn capture_holding_shift(r: &Rig) {
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::Capture);
+    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
+    r.be.key(usage::LEFT_SHIFT, true);
+    wait_log(&r.mock, "Shift down on the target", |log| log.last() == Some(&HostMsg::Keyboard(SHIFT_HELD)));
+}
+
+/// Stopping a job releases what the job left down, and nothing else: a key
+/// the user holds (captured input) is down again right after.
+#[test]
+fn cancelled_job_releases_then_holds_the_users_keys_again() {
+    let r = rig();
+    capture_holding_shift(&r);
+    type_long(&r);
+    r.mock.clear_log();
+    r.h.send(UiCommand::CancelMacro);
+    wait(&r.h, "typing cancelled", |s| s.typing.is_none());
+    wait_log(&r.mock, "release, then Shift again", |log| keyboards_after_release(log) == Some(vec![SHIFT_HELD]));
+    // That is the end of it: the job sends nothing more, and nothing lets go of Shift.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(keyboards_after_release(&r.mock.received()), Some(vec![SHIFT_HELD]));
+    assert!(r.h.state().last_error.is_none(), "{:?}", r.h.state().last_error);
+    // The user's own release still arrives.
+    r.be.key(usage::LEFT_SHIFT, false);
+    wait_log(&r.mock, "Shift up", |log| log.last() == Some(&HostMsg::Keyboard(KeyboardReport::EMPTY)));
+}
+
+/// The same when the job fails (here: the receiver stops confirming keys).
+#[test]
+fn failed_job_releases_then_holds_the_users_keys_again() {
+    let r = rig();
+    capture_holding_shift(&r);
+    type_long(&r);
+    r.mock.set_auto_sync_ack(false);
+    let s = wait(&r.h, "typing failed", |s| s.last_error.is_some());
+    // Nothing known about the target: say what is known, and what to do.
+    assert_eq!(s.last_error.unwrap(), format!("Type text stopped. {UNCONFIRMED_TEXT}"));
+    wait(&r.h, "typing over", |s| s.typing.is_none());
+    wait_log(&r.mock, "release, then Shift again", |log| keyboards_after_release(log) == Some(vec![SHIFT_HELD]));
+}
+
+/// The emergency release lets go of everything, the user's keys included,
+/// also while a job is running; and the job stops.
+#[test]
+fn emergency_release_during_a_job_leaves_nothing_held() {
+    let r = rig();
+    capture_holding_shift(&r);
+    type_long(&r);
+    r.be.key(usage::RIGHT_SHIFT, true);
+    let s = wait(&r.h, "emergency release", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    let Phase::AutoReleased { reason, .. } = &s.phase else { unreachable!() };
+    assert!(reason.contains("emergency"), "{reason}");
+    wait(&r.h, "typing cancelled", |s| s.typing.is_none());
+    wait_release_all(&r.mock);
+    // Let everything that is still on its way arrive.
+    std::thread::sleep(Duration::from_millis(300));
+    let after = keyboards_after_release(&r.mock.received()).expect("ReleaseAll");
+    let held: Vec<_> = after.iter().filter(|k| **k != KeyboardReport::EMPTY).collect();
+    assert!(held.is_empty(), "keys down after the emergency release: {held:?}");
+    r.be.key(usage::LEFT_SHIFT, false);
+    r.be.key(usage::RIGHT_SHIFT, false);
+}
+
+/// The target goes to sleep while text is typed: the receiver stops
+/// confirming keys and says why. The error names the reason, and the next
+/// job is refused before anything is sent, until the target is awake again.
+#[test]
+fn typing_into_a_sleeping_target_says_so_and_refuses_more() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    type_long(&r);
+    r.mock.set_auto_sync_ack(false);
+    assert!(r.mock.notify(&DeviceMsg::Status(ASLEEP)));
+    let s = wait(&r.h, "typing failed", |s| s.last_error.is_some());
+    assert_eq!(s.last_error.unwrap(), format!("Type text stopped. {ASLEEP_TEXT}"));
+    wait(&r.h, "typing over", |s| s.typing.is_none());
+
+    // Still asleep: nothing is started.
+    wait_release_all(&r.mock);
+    r.h.send(UiCommand::ClearError);
+    wait(&r.h, "error cleared", |s| s.last_error.is_none());
+    r.mock.clear_log();
+    type_short(&r, "ab");
+    let s = wait(&r.h, "refused", |s| s.last_error.is_some());
+    assert_eq!(s.last_error.unwrap(), format!("Nothing was sent. {ASLEEP_TEXT}"));
+    assert!(s.typing.is_none());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(keyboards(&r.mock).is_empty(), "{:?}", r.mock.received());
+
+    // Awake again: typing works.
+    r.mock.set_auto_sync_ack(true);
+    report_status(&r, AWAKE);
+    r.h.send(UiCommand::ClearError);
+    wait(&r.h, "error cleared", |s| s.last_error.is_none());
+    type_short(&r, "ab");
+    let s = wait(&r.h, "typed", |s| s.typing.is_none() && keyboards(&r.mock).len() >= 4);
+    assert!(s.last_error.is_none(), "{:?}", s.last_error);
+}
+
+/// A macro: refused while the receiver has no computer on its USB side, and
+/// when the target falls asleep under it, the error says that.
+#[test]
+fn macro_and_a_target_that_is_not_listening() {
+    let steady = MacroEntry::test("steady", Some(1), false, &["Win+R"; 40], 20);
+    let r = rig_with(Arc::new(Granted), vec![steady], |_| {});
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    report_status(&r, NOT_CONNECTED);
+    r.mock.clear_log();
+    r.h.send(UiCommand::RunMacro("steady".into()));
+    let s = wait(&r.h, "refused", |s| s.last_error.is_some());
+    assert_eq!(s.last_error.unwrap(), format!("Nothing was sent. {NOT_CONNECTED_TEXT}"));
+    assert!(s.macro_progress.is_none());
+    assert!(s.macros[0].needs_confirm, "a macro that did not start has not been run");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(keyboards(&r.mock).is_empty(), "{:?}", r.mock.received());
+
+    report_status(&r, AWAKE);
+    r.h.send(UiCommand::ClearError);
+    wait(&r.h, "error cleared", |s| s.last_error.is_none());
+    r.h.send(UiCommand::RunMacro("steady".into()));
+    wait(&r.h, "macro under way", |s| s.macro_progress.as_ref().is_some_and(|p| p.done >= 1));
+    r.mock.set_auto_sync_ack(false);
+    assert!(r.mock.notify(&DeviceMsg::Status(ASLEEP)));
+    let s = wait(&r.h, "macro failed", |s| s.last_error.is_some());
+    assert_eq!(s.last_error.unwrap(), format!("steady stopped. {ASLEEP_TEXT}"));
+    wait(&r.h, "macro over", |s| s.macro_progress.is_none());
+}
+
+/// A soft key is not refused up front, but its error is as plain.
+#[test]
+fn soft_key_to_a_sleeping_target_says_so() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.mock.set_auto_sync_ack(false);
+    report_status(&r, ASLEEP);
+    r.h.send(UiCommand::SendSoftKey(parse_chord("Win+R").unwrap()));
+    let s = wait(&r.h, "chord failed", |s| s.last_error.is_some());
+    assert_eq!(s.last_error.unwrap(), format!("Win+R did not go through. {ASLEEP_TEXT}"));
+}
+
+/// What a session reported about its target says nothing about the next
+/// one: after a reconnect, an old "asleep" must not refuse jobs.
+#[test]
+fn target_status_is_forgotten_with_the_session() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    report_status(&r, ASLEEP);
+    r.mock.drop_link();
+    wait(&r.h, "status forgotten", |s| s.usb.is_none());
+    wait(&r.h, "reconnected", |s| s.link_up);
+    r.mock.clear_log();
+    type_short(&r, "ab");
+    let s = wait(&r.h, "typed", |s| s.typing.is_none() && keyboards(&r.mock).len() >= 4);
+    assert!(s.last_error.is_none(), "{:?}", s.last_error);
+}
+
+// ------------------------------------------- forgetting a saved receiver ---
+
+fn previous_key() -> ReceiverInfo {
+    ReceiverInfo { dev_id: OTHER, psk: [9; 32], name: "bench-1 (previous key)".into(), layout: Layout::EnUs, ..Default::default() }
+}
+
+/// A saved receiver that is not plugged into this computer (here: the entry
+/// a setup with an unknown outcome leaves behind) can be forgotten.
+#[test]
+fn forget_a_saved_receiver_that_is_not_plugged_in() {
+    let store = MemStore::with(vec![bench1(), previous_key()]);
+    let r = local_rig(store.clone(), FakeUsb::new());
+    // Two receivers: none is chosen at start.
+    wait(&r.h, "listed", |s| s.receivers.len() == 2);
+    r.h.send(UiCommand::SelectReceiver(ID));
+    wait(&r.h, "connected", |s| s.target_dev_id == Some(ID) && s.link_up);
+
+    // Not the selected one: it goes, the connection stays.
+    r.h.send(UiCommand::ForgetReceiver(OTHER));
+    let s = wait(&r.h, "forgotten", |s| s.receivers.len() == 1);
+    assert_eq!(store.names(), ["bench-1"]);
+    assert_eq!((s.target_dev_id, s.link_up), (Some(ID), true));
+    assert!(s.last_error.is_none(), "{:?}", s.last_error);
+
+    // Gone already (a second click): said, and nothing changes.
+    r.h.send(UiCommand::ForgetReceiver(OTHER));
+    let s = wait(&r.h, "warning", |s| s.last_error.is_some());
+    assert_eq!(s.last_error.unwrap(), "That receiver is not saved on this computer any more.");
+    assert_eq!(store.names(), ["bench-1"]);
+}
+
+/// Forgetting the selected receiver also ends the connection to it.
+#[test]
+fn forgetting_the_selected_receiver_disconnects() {
+    let store = MemStore::with(vec![bench1(), previous_key()]);
+    let r = local_rig(store.clone(), FakeUsb::new());
+    wait(&r.h, "listed", |s| s.receivers.len() == 2);
+    r.h.send(UiCommand::SelectReceiver(ID));
+    wait(&r.h, "connected", |s| s.target_dev_id == Some(ID) && s.link_up);
+    r.h.send(UiCommand::ForgetReceiver(ID));
+    let s = wait(&r.h, "forgotten", |s| s.receivers.len() == 1 && s.target_dev_id.is_none());
+    assert_eq!(store.names(), ["bench-1 (previous key)"]);
+    assert_eq!((s.phase.clone(), s.link_up), (Phase::NoReceivers, false));
+    let end = Instant::now() + Duration::from_secs(5);
+    while r.mock.is_connected() {
+        assert!(Instant::now() < end, "still connected to a forgotten receiver");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A setup or update keeps track of the keys involved until it is done:
+/// nothing is forgotten under it.
+#[test]
+fn forget_waits_for_a_running_setup() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    // The update waits (in vain) for the board to restart.
+    usb.ignores_restart.store(true, Ordering::SeqCst);
+    let r = local_rig(store.clone(), usb.clone());
+    wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::UpdateLocal);
+    wait(&r.h, "job running", |s| s.local_job.as_ref().is_some_and(|j| j.running()));
+    r.h.send(UiCommand::ForgetReceiver(ID));
+    let s = wait(&r.h, "refused", |s| s.last_error.is_some());
+    assert_eq!(s.last_error.unwrap(), "Wait until the receiver setup or update is done, then forget it.");
+    assert_eq!(store.names(), ["bench-1"]);
+    let _ = job_done(&r);
+    assert_eq!(store.names(), ["bench-1"]);
+}

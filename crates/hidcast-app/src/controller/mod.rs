@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use hidcast_capture::{CaptureBackend, Command, EventSink, HidKey, HotkeyConfig, Mode, Output, ReleaseReason, Router, RouterConfig};
-use hidcast_link::{Connection, Connector, DisconnectReason, Layout, Link, LinkConfig, LinkEvent, LinkHandle, MouseSource};
+use hidcast_link::{Connection, Connector, DisconnectReason, Layout, Link, LinkConfig, LinkError, LinkEvent, LinkHandle, MouseSource};
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::hid::KeyboardReport;
 use hidcast_proto::msg::DeviceStatus;
@@ -173,6 +173,15 @@ pub trait MacroProvider: Send + Sync + 'static {
     }
 }
 
+/// [`MacroProvider`] without macros (the terminal front-end, where they
+/// can't be run: see [`ControllerConfig::macro_keys`]).
+pub struct NoMacros;
+impl MacroProvider for NoMacros {
+    fn for_target(&self, _rx: &ReceiverInfo) -> Result<Vec<MacroEntry>, String> {
+        Ok(Vec::new())
+    }
+}
+
 /// App preferences the user changes in the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prefs {
@@ -287,6 +296,12 @@ pub struct ControllerConfig {
     /// The hotkey came from the command line: changing it in settings
     /// still works, for this run.
     pub hotkey_from_args: bool,
+    /// The command layer's keys 1–9 run macros. A macro is confirmed before
+    /// its first run on a target (and every time with `confirm = true`),
+    /// which takes a front-end that can ask. `hidcast connect` only prints,
+    /// so it turns the keys off: the layer doesn't offer them, and pressing
+    /// one says how to run a macro from the command line instead.
+    pub macro_keys: bool,
 }
 
 impl Default for ControllerConfig {
@@ -307,6 +322,7 @@ impl Default for ControllerConfig {
             restart_timeout: Duration::from_secs(20),
             packaged: false,
             hotkey_from_args: false,
+            macro_keys: true,
         }
     }
 }
@@ -573,6 +589,10 @@ pub enum UiCommand {
     SetLocalLayout(Layout),
     /// Remove the local receiver's key from this computer.
     ForgetLocal,
+    /// Remove a saved receiver's key from this computer, plugged in here or
+    /// not (one that is out of reach for good, or the spare entry a setup
+    /// with an unknown outcome leaves behind).
+    ForgetReceiver(u64),
     /// Hide a finished job's result.
     DismissLocalJob,
     /// Move the keys to the other backend.
@@ -874,13 +894,38 @@ enum Job {
     Progress(u64, usize, usize),
     /// Characters typed so far.
     TypeProgress(u64, usize),
-    Done(u64, String, Result<(), String>),
+    Done(u64, String, Result<(), JobError>),
+    /// A soft key or command-layer chord was sent, or not.
+    Chord(Vec<HidKey>, Result<(), JobError>),
     Notice(Notice),
     Error(String),
     Detected(Vec<Detected>),
     LocalStep(u64, local::JobStep),
     LocalDone(u64, Result<String, String>),
     KeyStoreSwitched(Result<usize, String>),
+}
+
+/// Why a typing job, macro or chord ended before it was done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobError {
+    /// Stopped by the user, or by a release.
+    Cancelled,
+    /// The receiver did not confirm that the keys reached the target. It
+    /// stays silent when it had to drop them, for example because the target
+    /// is asleep (see [`hidcast_proto::msg::HostMsg::Sync`]).
+    NotConfirmed,
+    Other(String),
+}
+
+impl From<LinkError> for JobError {
+    fn from(e: LinkError) -> Self {
+        match e {
+            // The only thing a chord or typed text waits for with a time
+            // limit is the receiver's answer to a Sync.
+            LinkError::Timeout(_) => JobError::NotConfirmed,
+            e => JobError::Other(e.to_string()),
+        }
+    }
 }
 
 struct RunningJob {
@@ -1087,6 +1132,11 @@ impl Core {
         }
         if let Some(j) = self.job.take() {
             j.cancel.cancel();
+            // The job no longer counts as running, so its `Job::Done` will
+            // not match anything and can't clear its progress: do it here,
+            // or the window would show a job that nothing can end.
+            self.s.typing = None;
+            self.s.macro_progress = None;
         }
         self.link_gen += 1;
         self.router.set_link_up(false);
@@ -1097,19 +1147,22 @@ impl Core {
         }
         self.s.link_up = false;
         self.s.leds = None;
-        self.s.usb = None;
-        self.clear_rssi();
+        self.clear_session_reports();
         self.s.connect_attempt = 0;
         self.s.link_detail = None;
         self.s.link_stopped = false;
         self.ever_active = false;
     }
 
-    /// Forget what the last session reported (signal, target OS).
-    fn clear_rssi(&mut self) {
+    /// Forget what the last session reported (signal, target OS, the
+    /// target's USB state): the next session reports them again, and until
+    /// then they are not known. In particular a "target asleep" from before
+    /// a reconnect must not keep jobs from starting.
+    fn clear_session_reports(&mut self) {
         self.s.rssi = None;
         self.s.rssi_live = false;
         self.s.target_os = None;
+        self.s.usb = None;
     }
 
     fn connect(&mut self, dev_id: u64) {
@@ -1194,7 +1247,7 @@ impl Core {
                 self.router.set_link_up(false);
                 let was_up = self.s.link_up;
                 self.s.link_up = false;
-                self.clear_rssi();
+                self.clear_session_reports();
                 self.s.link_detail = Some(why.to_string());
                 if was_up || why.is_fatal() {
                     self.notice(format!("[link] disconnected: {why}"));
@@ -1235,7 +1288,7 @@ impl Core {
             LinkEvent::Stopped => {
                 self.router.set_link_up(false);
                 self.s.link_up = false;
-                self.clear_rssi();
+                self.clear_session_reports();
                 self.s.link_stopped = true;
                 if self.s.link_detail.is_none() {
                     self.s.link_detail = Some("link stopped".into());
@@ -1280,10 +1333,11 @@ impl Core {
                 let os = self.s.effective_os;
                 let (del, lock) = (hidcast_macros::del_key(os), hidcast_macros::lock_key(os));
                 self.notice(format!(
-                    "[cmd] command layer: Esc/hotkey release, Del = {}, L = {} ({}), 1-9 macros",
+                    "[cmd] command layer: Esc/hotkey release, Del = {}, L = {} ({}){}",
                     del.label,
                     lock.label,
-                    hidcast_macros::chord_name(&lock.keys)
+                    hidcast_macros::chord_name(&lock.keys),
+                    if self.cfg.macro_keys { ", 1-9 macros" } else { "" }
                 ))
             }
             Ctl::CommandLayer(false) => {}
@@ -1293,6 +1347,11 @@ impl Core {
                 self.record_use(&keys);
                 self.send_chord(keys)
             }
+            // Nothing here could confirm the macro, so it must not be left
+            // waiting for a confirmation either.
+            Ctl::Command(Command::RunMacro(n)) if !self.cfg.macro_keys => self.notice(format!(
+                "[cmd] {n}: macros don't run in terminal mode. Release, quit with Ctrl+C, then run: hidcast send --macro {n}"
+            )),
             Ctl::Command(Command::RunMacro(n)) => {
                 let found = self.visible_macros().find(|m| m.slot == Some(n)).cloned();
                 match found {
@@ -1370,10 +1429,21 @@ impl Core {
                 }
                 match r {
                     Ok(()) => self.notice(format!("[macro] {name}: done")),
-                    Err(e) if e == macros::CANCELLED => self.notice(format!("[macro] {name}: cancelled")),
-                    Err(e) => self.warn(format!("{name} failed: {e}")),
+                    Err(JobError::Cancelled) => self.notice(format!("[macro] {name}: cancelled")),
+                    Err(JobError::NotConfirmed) => self.warn(format!("{name} stopped. {}", copy::not_delivered(self.s.usb))),
+                    Err(JobError::Other(e)) => self.warn(format!("{name} failed: {e}")),
                 }
             }
+            Job::Chord(keys, r) => match r {
+                Ok(()) => self.notice(format!("[cmd] sent {keys:?}")),
+                Err(JobError::NotConfirmed) => self.warn(format!(
+                    "{} did not go through. {}",
+                    hidcast_macros::chord_name(&keys),
+                    copy::not_delivered(self.s.usb)
+                )),
+                Err(JobError::Cancelled) => {}
+                Err(JobError::Other(e)) => self.warn(format!("chord failed: {e}")),
+            },
             Job::Notice(n) => {
                 let _ = self.notice_tx.send(n);
             }
@@ -1583,16 +1653,18 @@ impl Core {
             }
             UiCommand::ForgetLocal => {
                 if let Some(id) = self.local_known_id() {
-                    match self.receivers_src.forget(id) {
-                        Ok(()) => {
-                            if self.selected == Some(id) {
-                                self.disconnect_current();
-                                self.selected = None;
-                            }
-                            self.reload_receivers();
-                        }
-                        Err(e) => self.warn(format!("Forget failed: {e}")),
-                    }
+                    self.forget(id);
+                }
+            }
+            UiCommand::ForgetReceiver(id) => {
+                // A setup or update holds on to keys (the one it replaces,
+                // the one it writes) until it knows which the receiver has.
+                if self.local_task.is_some() {
+                    self.warn("Wait until the receiver setup or update is done, then forget it.");
+                } else if !self.receivers.iter().any(|r| r.dev_id == id) {
+                    self.warn("That receiver is not saved on this computer any more.");
+                } else {
+                    self.forget(id);
                 }
             }
             UiCommand::DismissLocalJob => {
@@ -1657,14 +1729,33 @@ impl Core {
         }
     }
 
-    /// Cancel the running macro/typing job (it stops at once) and release
-    /// everything on the target.
+    /// Delete receiver `id`'s key and settings from this computer, and stop
+    /// using it if it is the selected one.
+    fn forget(&mut self, id: u64) {
+        match self.receivers_src.forget(id) {
+            Ok(()) => {
+                if self.selected == Some(id) {
+                    self.disconnect_current();
+                    self.selected = None;
+                }
+                self.reload_receivers();
+            }
+            Err(e) => self.warn(format!("Forget failed: {e}")),
+        }
+    }
+
+    /// Cancel the running macro/typing job: it stops at once.
+    ///
+    /// Nothing is released from here. The job's own end does that: the link
+    /// lets go of whatever an unfinished job still held on the target and
+    /// then holds again what the user holds (captured input). A
+    /// release-all from here would make the link forget those keys, and a
+    /// modifier held down across the cancel would be up on the target.
+    /// Releases that must let go of everything (the hotkey, the emergency
+    /// release, a lost link) are the router's, and reach the link directly.
     fn cancel_job(&mut self) {
         if let Some(j) = &self.job {
             j.cancel.cancel();
-            if let Some(l) = self.current_link() {
-                l.release_all();
-            }
         }
     }
 
@@ -1686,11 +1777,8 @@ impl Core {
         let Some(l) = self.active_link() else { return };
         let jobs = self.job_tx.clone();
         tokio::spawn(async move {
-            let j = match l.send_chord(&keys).await {
-                Ok(()) => Job::Notice(Notice { warn: false, text: format!("[cmd] sent {keys:?}") }),
-                Err(e) => Job::Error(format!("chord failed: {e}")),
-            };
-            let _ = jobs.send(j);
+            let r = l.send_chord(&keys).await.map_err(JobError::from);
+            let _ = jobs.send(Job::Chord(keys, r));
         });
     }
 
@@ -1701,6 +1789,13 @@ impl Core {
             return None;
         }
         let l = self.active_link()?;
+        // The receiver drops keys for a target that is asleep or not there,
+        // and the job would fail at its first key a second later. Only what
+        // the receiver reported in this session counts; no report, no refusal.
+        if let Some(why) = copy::target_unreachable(self.s.usb) {
+            self.warn(format!("Nothing was sent. {why}"));
+            return None;
+        }
         let id = rand_id();
         let cancel = CancellationToken::new();
         let while_captured = self.router.mode() != Mode::Released;
@@ -2099,7 +2194,7 @@ impl Core {
         }
         self.s.stopped = true;
         self.s.link_up = false;
-        self.clear_rssi();
+        self.clear_session_reports();
         self.publish();
     }
 }

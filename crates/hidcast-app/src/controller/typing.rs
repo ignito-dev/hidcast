@@ -11,6 +11,8 @@ use std::time::Duration;
 use hidcast_link::{Layout, LinkHandle};
 use tokio_util::sync::CancellationToken;
 
+use super::JobError;
+
 /// Above this many characters, warn with the estimated time.
 pub const WARN_CHARS: usize = 20_000;
 /// Above this many characters, refuse.
@@ -285,8 +287,13 @@ impl TypingProgress {
 }
 
 /// Type `plan` on the target, reporting characters done after each chunk.
-/// Stops at once when `cancel` fires (the keystroke in flight is dropped
-/// and every key released).
+/// Stops at once when `cancel` fires: the keystroke in flight is dropped.
+///
+/// A chunk that is cancelled or fails part-way can leave its last key down.
+/// The link deals with that itself when the chunk's future ends: it tells
+/// the target to release everything and then holds again what the user
+/// holds (see [`LinkHandle::type_text`]). So nothing is released from here;
+/// [`LinkHandle::release_all`] would also drop the user's own held keys.
 pub async fn run(
     link: &LinkHandle,
     plan: &[Chunk],
@@ -294,32 +301,21 @@ pub async fn run(
     key_delay: Duration,
     cancel: &CancellationToken,
     mut progress: impl FnMut(usize) + Send,
-) -> Result<(), String> {
+) -> Result<(), JobError> {
     let mut done = 0;
     for c in plan {
-        let r = tokio::select! {
+        tokio::select! {
             biased;
-            _ = cancel.cancelled() => None,
+            _ = cancel.cancelled() => return Err(JobError::Cancelled),
             r = async {
                 match c {
-                    Chunk::Text(t) => link.type_text_paced(t, layout, key_delay).await.map_err(|e| e.to_string()),
+                    Chunk::Text(t) => link.type_text_paced(t, layout, key_delay).await,
                     Chunk::Wait(d) => {
                         tokio::time::sleep(*d).await;
                         Ok(())
                     }
                 }
-            } => Some(r),
-        };
-        match r {
-            None => {
-                link.release_all();
-                return Err(super::macros::CANCELLED.to_string());
-            }
-            Some(Err(e)) => {
-                link.release_all();
-                return Err(e);
-            }
-            Some(Ok(())) => {}
+            } => r?,
         }
         if let Chunk::Text(t) = c {
             done += t.chars().count();

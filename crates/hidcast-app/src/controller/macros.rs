@@ -8,6 +8,8 @@ use hidcast_link::{Layout, LinkHandle};
 use hidcast_macros::{Macro, MacroError, MacroSet, TargetOs};
 use tokio_util::sync::CancellationToken;
 
+use super::JobError;
+
 /// One macro, as the controller and UI see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MacroEntry {
@@ -68,12 +70,8 @@ pub fn for_target(set: &MacroSet, target: &str) -> Vec<MacroEntry> {
     set.for_target(target).into_iter().cloned().map(MacroEntry::new).collect()
 }
 
-/// Error text for a cancelled run (the controller reports it as a notice,
-/// not an error).
-pub const CANCELLED: &str = "cancelled";
-
 /// Run `m` on the target, reporting `(steps done, total)` after each step.
-/// Stops (and releases everything) when `cancel` fires.
+/// Stops when `cancel` fires; the runner releases what the macro held.
 pub async fn run(
     link: &LinkHandle,
     m: &MacroEntry,
@@ -81,10 +79,11 @@ pub async fn run(
     key_delay: Duration,
     cancel: &CancellationToken,
     progress: impl FnMut(usize, usize) + Send,
-) -> Result<(), String> {
+) -> Result<(), JobError> {
     hidcast_macros::run(link, &m.inner, layout, key_delay, cancel, progress).await.map_err(|e| match e {
-        MacroError::Cancelled => CANCELLED.to_string(),
-        e => e.to_string(),
+        MacroError::Cancelled => JobError::Cancelled,
+        MacroError::Link(e) => e.into(),
+        e => JobError::Other(e.to_string()),
     })
 }
 
