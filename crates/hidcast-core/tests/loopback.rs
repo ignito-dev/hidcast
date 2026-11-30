@@ -5,7 +5,7 @@ use hidcast_core::driver::{Driver, DriverConfig, EndReason, Event, JobOutcome};
 use hidcast_core::{HidKey, Layout, RejectReason};
 use hidcast_macros::MacroSet;
 use hidcast_proto::frame::MAX_FRAME_LEN;
-use hidcast_proto::hid::{KeyboardReport, MouseReport, usage};
+use hidcast_proto::hid::{KeyboardReport, MouseReport, button, usage};
 use hidcast_proto::keypage::KeyPage;
 use hidcast_proto::msg::{DeviceMsg, HostMsg};
 use hidcast_proto::session::DeviceEndpoint;
@@ -165,8 +165,237 @@ fn interactive_keys_with_swap() {
     s.d.key_up(HidKey::Keyboard(usage::LEFT_GUI));
     s.run(20);
     let kb = s.rx.keyboard();
-    // ⌘ and C coalesce into one snapshot; the swap re-sends it as Ctrl+C.
-    assert_eq!(kb, [down(0x08, 0x06), down(0x01, 0x06), KeyboardReport::EMPTY]);
+    // Every transition is its own snapshot, also the ones made between two
+    // frames (⌘ then C; C up then ⌘ up). The swap re-sends ⌘C as Ctrl+C.
+    assert_eq!(kb, [down(0x08, 0), down(0x08, 0x06), down(0x01, 0x06), down(0x01, 0), KeyboardReport::EMPTY]);
+}
+
+/// Only the keyboard and mouse reports, in the order the receiver got them.
+fn keys_and_mouse(got: &[HostMsg]) -> Vec<HostMsg> {
+    got.iter().filter(|m| matches!(m, HostMsg::Keyboard(_) | HostMsg::Mouse(_))).cloned().collect()
+}
+
+fn mouse(buttons: u8, dx: i16) -> HostMsg {
+    HostMsg::Mouse(MouseReport { buttons, dx, ..Default::default() })
+}
+
+/// Keys and mouse buttons wait in different places (the transition queue,
+/// the accumulator). Their order must survive the wait: a click and then a
+/// key is not the same input as the key and then the click.
+#[test]
+fn clicks_and_keys_keep_their_order() {
+    let mut s = Sim::new();
+    s.connect();
+    s.rx.got.clear();
+    let a = HidKey::Keyboard(0x04);
+    let shift = HidKey::Keyboard(usage::LEFT_SHIFT);
+    // All of it between two frames. Click into a field, type a letter.
+    s.d.mouse_button(button::LEFT, true);
+    s.d.mouse_button(button::LEFT, false);
+    s.d.key_down(a);
+    s.d.key_up(a);
+    // Shift+click, Shift released right after the button.
+    s.d.key_down(shift);
+    s.d.mouse_move(7, 0);
+    s.d.mouse_button(button::LEFT, true);
+    s.d.mouse_button(button::LEFT, false);
+    s.d.key_up(shift);
+    // Motion afterwards has no place in the order and goes last.
+    s.d.mouse_move(5, 0);
+    s.d.mouse_button(button::RIGHT, true);
+    s.run(200);
+    let e = KeyboardReport::EMPTY;
+    assert_eq!(
+        keys_and_mouse(&s.rx.got),
+        [
+            mouse(button::LEFT, 0),
+            mouse(0, 0),
+            HostMsg::Keyboard(down(0, 0x04)),
+            HostMsg::Keyboard(e),
+            HostMsg::Keyboard(down(0x02, 0)),
+            mouse(button::LEFT, 7),
+            mouse(0, 0),
+            HostMsg::Keyboard(e),
+            mouse(button::RIGHT, 5),
+        ]
+    );
+}
+
+/// Motion alone never joins the queue: it adds up while keys go out.
+#[test]
+fn motion_is_not_queued_ahead_of_keys() {
+    let mut s = Sim::new();
+    s.connect();
+    s.rx.got.clear();
+    for i in 0..10u8 {
+        s.d.mouse_move(3, 0);
+        s.d.key_down(HidKey::Keyboard(0x04 + i));
+        s.d.key_up(HidKey::Keyboard(0x04 + i));
+    }
+    s.run(300);
+    let got = keys_and_mouse(&s.rx.got);
+    assert_eq!(got.len(), 21, "{got:?}");
+    assert_eq!(got.last(), Some(&mouse(0, 30)), "one report for all the motion, after the keys");
+}
+
+/// The queue of unsent transitions is bounded: far more taps than it holds
+/// lose transitions, but nothing stays held on the target.
+#[test]
+fn burst_beyond_the_queue_leaves_nothing_held() {
+    let mut s = Sim::new();
+    s.connect();
+    s.rx.got.clear();
+    for i in 0..500u32 {
+        let k = HidKey::Keyboard(0x04 + (i % 20) as u8);
+        s.d.key_down(k);
+        s.d.mouse_button(button::LEFT, true);
+        s.d.key_down(HidKey::Consumer(0xE9));
+        s.d.key_up(k);
+        s.d.mouse_button(button::LEFT, false);
+        s.d.key_up(HidKey::Consumer(0xE9));
+    }
+    s.d.key_down(HidKey::Keyboard(usage::LEFT_SHIFT));
+    s.run(2_000);
+    let kb = s.rx.keyboard();
+    assert!(kb.len() < 100, "{} keyboard reports: the queue is not bounded", kb.len());
+    assert_eq!(kb.last(), Some(&down(0x02, 0)), "what is held last is what the target holds");
+    let last = |f: fn(&HostMsg) -> bool| s.rx.got.iter().rev().find(|m| f(m)).cloned();
+    assert_eq!(last(|m| matches!(m, HostMsg::Consumer(_))), Some(HostMsg::Consumer(0)));
+    assert_eq!(last(|m| matches!(m, HostMsg::Mouse(_))), Some(mouse(0, 0)));
+}
+
+/// Taps and clicks made with no session are not replayed when one starts:
+/// only what is held at that moment is asserted.
+#[test]
+fn input_while_disconnected_is_not_replayed() {
+    let mut s = Sim::new();
+    s.connect();
+    s.d.key_down(HidKey::Keyboard(0x04));
+    s.run(10);
+    s.drop_link();
+    s.rx.got.clear();
+
+    s.d.key_up(HidKey::Keyboard(0x04));
+    for u in [0x05, 0x06] {
+        s.d.key_down(HidKey::Keyboard(u));
+        s.d.key_up(HidKey::Keyboard(u));
+    }
+    s.d.key_down(HidKey::Consumer(0xE9));
+    s.d.key_up(HidKey::Consumer(0xE9));
+    s.d.mouse_button(button::LEFT, true);
+    s.d.mouse_button(button::LEFT, false);
+    s.d.mouse_button(button::RIGHT, true);
+    s.d.key_down(HidKey::Keyboard(usage::LEFT_SHIFT));
+
+    s.connect();
+    s.run(100);
+    let got: Vec<_> = s.rx.got.iter().filter(|m| **m != HostMsg::Heartbeat).cloned().collect();
+    // Shift and the right button are held (in no particular order).
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.contains(&HostMsg::Keyboard(down(0x02, 0))) && got.contains(&mouse(button::RIGHT, 0)), "{got:?}");
+}
+
+/// A key pressed and released entirely while a job runs is not sent, and
+/// neither is a media key; the job's own reports are untouched.
+#[test]
+fn input_made_entirely_during_a_job_is_not_sent() {
+    let mut s = Sim::new();
+    s.connect();
+    s.rx.got.clear();
+    let job = s.d.type_text("ab", Layout::EnUs, None).unwrap();
+    for _ in 0..10 {
+        s.d.key_down(HidKey::Keyboard(0x1B));
+        s.d.key_down(HidKey::Consumer(0xE9));
+        s.run(2);
+        s.d.key_up(HidKey::Keyboard(0x1B));
+        s.d.key_up(HidKey::Consumer(0xE9));
+        s.run(2);
+    }
+    assert!(s.d.is_busy(), "every tap was made while the job ran");
+    s.run(500);
+    assert!(s.events.contains(&Event::JobDone { job, outcome: JobOutcome::Done }));
+    let e = KeyboardReport::EMPTY;
+    assert_eq!(s.rx.keyboard(), [down(0, 0x04), e, down(0, 0x05), e]);
+    assert_eq!(s.rx.count(|m| matches!(m, HostMsg::Consumer(_))), 0);
+}
+
+/// What the user holds comes back after a job whatever way it ends, and
+/// only after the last of several jobs.
+#[test]
+fn held_keys_return_after_cancelled_failed_and_queued_jobs() {
+    let shift = down(0x02, 0);
+    let e = KeyboardReport::EMPTY;
+    let relevant = |s: &Sim| -> Vec<HostMsg> {
+        s.rx.got.iter().filter(|m| matches!(m, HostMsg::Keyboard(_) | HostMsg::Consumer(_) | HostMsg::ReleaseAll)).cloned().collect()
+    };
+    let held = |s: &mut Sim| {
+        s.connect();
+        s.d.key_down(HidKey::Keyboard(usage::LEFT_SHIFT));
+        s.d.key_down(HidKey::Consumer(0xE9));
+        s.run(20);
+        s.rx.got.clear();
+    };
+
+    // Cancelled while 'x' is down: everything is released, then Shift and
+    // the media key are pressed again.
+    let mut s = Sim::new();
+    held(&mut s);
+    let job = s.d.type_text("xxxx", Layout::EnUs, None).unwrap();
+    s.run(6);
+    s.d.cancel(job);
+    s.run(100);
+    assert_eq!(
+        relevant(&s),
+        [HostMsg::Keyboard(down(0, 0x1B)), HostMsg::ReleaseAll, HostMsg::Keyboard(shift), HostMsg::Consumer(0xE9)]
+    );
+
+    // Failed (no acknowledgement): the same.
+    let mut s = Sim::new();
+    held(&mut s);
+    s.rx.ack_syncs = false;
+    s.d.type_text("x", Layout::EnUs, None).unwrap();
+    s.run(1_500);
+    assert_eq!(
+        relevant(&s),
+        [HostMsg::Keyboard(down(0, 0x1B)), HostMsg::ReleaseAll, HostMsg::Keyboard(shift), HostMsg::Consumer(0xE9)]
+    );
+
+    // Two jobs in a row: Shift is not pressed in between.
+    let mut s = Sim::new();
+    held(&mut s);
+    s.d.type_text("a", Layout::EnUs, None).unwrap();
+    s.d.send_chord(&[HidKey::Keyboard(usage::LEFT_CTRL), HidKey::Consumer(0xCD)]).unwrap();
+    s.run(500);
+    assert!(!s.d.is_busy());
+    assert_eq!(
+        relevant(&s),
+        [
+            HostMsg::Keyboard(down(0, 0x04)),
+            HostMsg::Keyboard(e),
+            HostMsg::Keyboard(down(0x01, 0)),
+            HostMsg::Consumer(0xCD),
+            HostMsg::Keyboard(e),
+            HostMsg::Consumer(0),
+            HostMsg::Keyboard(shift),
+            HostMsg::Consumer(0xE9),
+        ]
+    );
+}
+
+/// The swap applies to interactive keys only. Toggled while a job runs, it
+/// takes effect on held keys when the job ends.
+#[test]
+fn swap_toggled_during_a_job_applies_when_it_ends() {
+    let mut s = Sim::new();
+    s.connect();
+    s.d.key_down(HidKey::Keyboard(usage::LEFT_GUI));
+    s.run(20);
+    s.rx.got.clear();
+    s.d.type_text("a", Layout::EnUs, None).unwrap();
+    s.run(4);
+    s.d.set_swap_ctrl_gui(true);
+    s.run(500);
+    assert_eq!(s.rx.keyboard(), [down(0, 0x04), KeyboardReport::EMPTY, down(0x01, 0)]);
 }
 
 #[test]

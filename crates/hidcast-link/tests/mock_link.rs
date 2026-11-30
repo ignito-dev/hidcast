@@ -6,7 +6,7 @@ use std::time::Duration;
 use hidcast_capture::HidKey;
 use hidcast_link::mock::MockReceiver;
 use hidcast_link::{DisconnectReason, Layout, Link, LinkConfig, LinkError, LinkEvent, LinkHandle, MouseSource, TargetOs};
-use hidcast_proto::hid::{KeyboardReport, MouseAccumulator, modifier, usage};
+use hidcast_proto::hid::{KeyboardReport, MouseAccumulator, MouseReport, button, modifier, usage};
 use hidcast_proto::msg::{DeviceMsg, DeviceStatus, HostMsg, RejectReason};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, sleep, timeout};
@@ -63,22 +63,214 @@ async fn handshake_then_active() {
     link.wait_active(Duration::from_millis(1)).await.unwrap();
 }
 
+/// Every keyboard snapshot is a key going down or up: a burst the link can't
+/// send as fast as it arrives is delivered whole and in order, not reduced to
+/// its last snapshot.
 #[tokio::test(start_paused = true)]
-async fn keyboard_latest_snapshot_wins() {
+async fn keyboard_burst_is_sent_in_order() {
     let rx = MockReceiver::new(ID, PSK);
     rx.set_write_latency(Duration::from_millis(10));
     let (link, mut ev) = start(&rx, cfg(), None);
     active(&mut ev).await;
     rx.clear_log();
-    for i in 0..50u8 {
-        link.set_keyboard(kb(0, &[4 + (i % 20)]));
+    let mut sent = Vec::new();
+    for i in 0..25u8 {
+        sent.extend([kb(0, &[4 + i]), KeyboardReport::EMPTY]);
+    }
+    sent.push(kb(modifier::LEFT_SHIFT, &[0x1D]));
+    for r in &sent {
+        link.set_keyboard(*r);
+        // The same snapshot again changes nothing and is not sent twice.
+        link.set_keyboard(*r);
+    }
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(keyboards(&rx.received()), sent);
+    assert!(link.stats().max_in_flight <= 2);
+}
+
+/// The queue of unsent transitions is bounded. A burst beyond it loses
+/// transitions, but the target still ends up with the state held last (and
+/// with nothing held once that is released).
+#[tokio::test(start_paused = true)]
+async fn burst_beyond_the_queue_ends_in_the_latest_state() {
+    let rx = MockReceiver::new(ID, PSK);
+    rx.set_write_latency(Duration::from_millis(10));
+    let (link, mut ev) = start(&rx, cfg(), None);
+    active(&mut ev).await;
+    rx.clear_log();
+    for i in 0..500u32 {
+        link.set_keyboard(kb(0, &[4 + (i % 20) as u8]));
+        link.set_consumer(0x00E9);
+        link.set_keyboard(KeyboardReport::EMPTY);
+        link.set_consumer(0);
     }
     link.set_keyboard(kb(modifier::LEFT_SHIFT, &[0x1D]));
-    sleep(Duration::from_millis(200)).await;
-    let k = keyboards(&rx.received());
-    assert_eq!(*k.last().unwrap(), kb(modifier::LEFT_SHIFT, &[0x1D]));
-    assert!(k.len() <= 2, "burst was not coalesced: {} snapshots sent", k.len());
-    assert!(link.stats().max_in_flight <= 2);
+    sleep(Duration::from_secs(2)).await;
+    let msgs = rx.received();
+    let k = keyboards(&msgs);
+    assert_eq!(k.last(), Some(&kb(modifier::LEFT_SHIFT, &[0x1D])));
+    assert!(k.len() < 100, "{} of 1001 snapshots sent: the queue is not bounded", k.len());
+    let consumer = msgs.iter().rev().find(|m| matches!(m, HostMsg::Consumer(_)));
+    assert_eq!(consumer, Some(&HostMsg::Consumer(0)), "the media key must not stay held");
+
+    rx.clear_log();
+    link.set_keyboard(KeyboardReport::EMPTY);
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(keyboards(&rx.received()), vec![KeyboardReport::EMPTY]);
+}
+
+/// Only the keyboard and mouse reports, in the order the receiver got them.
+fn keys_and_mouse(msgs: &[HostMsg]) -> Vec<HostMsg> {
+    msgs.iter().filter(|m| matches!(m, HostMsg::Keyboard(_) | HostMsg::Mouse(_))).cloned().collect()
+}
+
+fn mouse(buttons: u8, dx: i16) -> HostMsg {
+    HostMsg::Mouse(MouseReport { buttons, dx, ..Default::default() })
+}
+
+/// A link with a mouse source and both write slots busy for 50 ms, so
+/// whatever is submitted next has to wait together.
+async fn stalled_link_with_mouse(rx: &MockReceiver) -> (LinkHandle, Arc<Mutex<MouseAccumulator>>, Events) {
+    let acc = Arc::new(Mutex::new(MouseAccumulator::new()));
+    let (link, mut ev) = start(rx, cfg(), Some(acc.clone() as Arc<dyn MouseSource>));
+    active(&mut ev).await;
+    rx.set_write_latency(Duration::from_millis(50));
+    link.identify();
+    link.set_system(0x82);
+    sleep(Duration::from_millis(1)).await;
+    assert_eq!(link.stats().max_in_flight, 2, "both write slots are taken");
+    rx.clear_log();
+    (link, acc, ev)
+}
+
+/// Keys and mouse buttons wait in different places (the link's queue, the
+/// mouse source). Their order must survive the wait: a click and then a key
+/// is not the same input as the key and then the click.
+///
+/// The events are 1 ms apart, far closer than the 50 ms a write slot takes,
+/// so all of them wait together. (The source is shared state the link reads
+/// when a key command reaches it, so events are told apart only as fast as
+/// the actor handles commands: well under a millisecond, stalled or not.)
+#[tokio::test(start_paused = true)]
+async fn clicks_and_keys_keep_their_order_while_waiting() {
+    let rx = MockReceiver::new(ID, PSK);
+    let (link, acc, _ev) = stalled_link_with_mouse(&rx).await;
+    let step = || sleep(Duration::from_millis(1));
+    let button = async |down: bool| {
+        acc.lock().unwrap().set_button(button::LEFT, down);
+        link.mouse_dirty();
+        step().await;
+    };
+    let key = async |r: KeyboardReport| {
+        link.set_keyboard(r);
+        step().await;
+    };
+    let shift = kb(modifier::LEFT_SHIFT, &[]);
+
+    // Click into a field, type a letter.
+    button(true).await;
+    button(false).await;
+    key(kb(0, &[0x04])).await;
+    key(KeyboardReport::EMPTY).await;
+    // Shift+click, Shift released right after the button.
+    key(shift).await;
+    button(true).await;
+    button(false).await;
+    key(KeyboardReport::EMPTY).await;
+    // A press that nothing follows stays in the source until there is room.
+    button(true).await;
+
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        keys_and_mouse(&rx.received()),
+        vec![
+            mouse(button::LEFT, 0),
+            mouse(0, 0),
+            HostMsg::Keyboard(kb(0, &[0x04])),
+            HostMsg::Keyboard(KeyboardReport::EMPTY),
+            HostMsg::Keyboard(shift),
+            mouse(button::LEFT, 0),
+            mouse(0, 0),
+            HostMsg::Keyboard(KeyboardReport::EMPTY),
+            mouse(button::LEFT, 0),
+        ]
+    );
+}
+
+/// The source may already hold a button change when the link gets to a key
+/// that was pressed before it (the source is updated directly, commands
+/// travel through a channel). `mouse_dirty` is what places the change in
+/// the command stream: it came after Shift here, so the click stays after.
+#[tokio::test(start_paused = true)]
+async fn button_changed_after_a_key_is_not_moved_ahead_of_it() {
+    let rx = MockReceiver::new(ID, PSK);
+    let (link, acc, _ev) = stalled_link_with_mouse(&rx).await;
+    let shift = kb(modifier::LEFT_SHIFT, &[]);
+    // No pause anywhere: the link sees all of this at once.
+    link.set_keyboard(shift);
+    for down in [true, false] {
+        acc.lock().unwrap().set_button(button::LEFT, down);
+        link.mouse_dirty();
+    }
+    link.set_keyboard(KeyboardReport::EMPTY);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        keys_and_mouse(&rx.received()),
+        vec![
+            HostMsg::Keyboard(shift),
+            mouse(button::LEFT, 0),
+            mouse(0, 0),
+            HostMsg::Keyboard(KeyboardReport::EMPTY),
+        ]
+    );
+}
+
+/// Motion has no place in the order of keys: it stays in the source and adds
+/// up while keys go out, and a key never waits behind it.
+#[tokio::test(start_paused = true)]
+async fn waiting_motion_is_not_queued_ahead_of_keys() {
+    let rx = MockReceiver::new(ID, PSK);
+    let (link, acc, _ev) = stalled_link_with_mouse(&rx).await;
+    for i in 0..10u8 {
+        acc.lock().unwrap().add_motion(3, 0);
+        link.mouse_dirty();
+        link.set_keyboard(kb(0, &[4 + i]));
+    }
+    sleep(Duration::from_secs(1)).await;
+    let got = keys_and_mouse(&rx.received());
+    assert_eq!(got.len(), 11, "{got:?}");
+    assert_eq!(got.last(), Some(&mouse(0, 30)), "one report for all the motion, after the keys");
+}
+
+/// Keys typed while there is no session are not typed later: only what is
+/// held when the session starts is asserted.
+#[tokio::test(start_paused = true)]
+async fn keys_typed_while_disconnected_are_not_replayed() {
+    let rx = MockReceiver::new(ID, PSK);
+    let (link, mut ev) = start(&rx, cfg(), None);
+    active(&mut ev).await;
+    link.set_keyboard(kb(0, &[0x04]));
+    sleep(Duration::from_millis(20)).await;
+    rx.fail_next_connects(1);
+    rx.drop_link();
+    until(&mut ev, |e| matches!(e, LinkEvent::Disconnected(DisconnectReason::ConnectFailed(_)))).await;
+    rx.clear_log();
+
+    // Released, a few taps, a media key tap, then Shift is held.
+    link.set_keyboard(KeyboardReport::EMPTY);
+    for u in [0x05, 0x06, 0x07] {
+        link.set_keyboard(kb(0, &[u]));
+        link.set_keyboard(KeyboardReport::EMPTY);
+    }
+    link.set_consumer(0x00E9);
+    link.set_consumer(0);
+    link.set_keyboard(kb(modifier::LEFT_SHIFT, &[]));
+
+    active(&mut ev).await;
+    sleep(Duration::from_millis(50)).await;
+    let msgs = rx.received();
+    assert_eq!(keyboards(&msgs), vec![kb(modifier::LEFT_SHIFT, &[])]);
+    assert!(!msgs.iter().any(|m| matches!(m, HostMsg::Consumer(_))), "{msgs:?}");
 }
 
 #[tokio::test(start_paused = true)]
