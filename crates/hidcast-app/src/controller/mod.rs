@@ -271,7 +271,8 @@ pub type LinkTweak = Arc<dyn Fn(&mut LinkConfig) + Send + Sync>;
 
 pub struct ControllerConfig {
     pub router: RouterConfig,
-    /// Receiver to select at start (dev_id). Default: the only known one.
+    /// Receiver to select at start (dev_id). Default: the only known one,
+    /// or of several the only one the first scan finds.
     pub initial: Option<u64>,
     /// Connect to the selected receiver at start.
     pub autoconnect: bool,
@@ -1458,6 +1459,14 @@ impl Core {
                             }
                         }
                         self.notice(format!("[scan] {} of your receivers in range", self.scan.len()));
+                        // Nothing chosen yet (several are saved): one answer
+                        // is the choice. More than one is left to the user.
+                        if self.cfg.autoconnect
+                            && self.selected.is_none()
+                            && let Some(id) = only_in_range(&self.receivers, &self.scan)
+                        {
+                            self.connect(id);
+                        }
                     }
                     Err(e) => self.warn(format!("scan failed: {e}")),
                 }
@@ -2265,6 +2274,15 @@ impl Core {
         self.s.link_up = false;
         self.clear_session_reports();
         self.publish();
+    }
+}
+
+/// The one saved receiver the last scan found, if it found exactly one.
+fn only_in_range(receivers: &[ReceiverInfo], scan: &HashMap<u64, Option<i16>>) -> Option<u64> {
+    let mut found = receivers.iter().map(|r| r.dev_id).filter(|id| scan.contains_key(id));
+    match (found.next(), found.next()) {
+        (Some(id), None) => Some(id),
+        _ => None,
     }
 }
 

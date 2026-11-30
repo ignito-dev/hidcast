@@ -280,6 +280,7 @@ impl HidcastView {
                 "macro-editor" => self.open_macro_editor(None, window, cx),
                 "macro-step-edit" => self.open_macro_editor(Some(0), window, cx),
                 "settings-keys" => self.confirm_key_store(KeyBackend::Keychain, window, cx),
+                "receivers" => self.open_receivers(window, cx),
                 _ => {}
             }
         }
@@ -365,7 +366,11 @@ impl HidcastView {
     /// picker, signal or identify).
     fn header(&self, s: &UiState, local: bool, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let cmd = self.cmd.clone();
-        let receivers = s.receivers.clone();
+        // The ones the last search found come first: with many saved, the
+        // one to pick is otherwise somewhere in the middle.
+        let mut receivers = s.receivers.clone();
+        receivers.sort_by_key(|r| !r.in_range);
+        let view = cx.entity().downgrade();
         let others = s.others_in_range.clone();
         let scanning = s.scanning;
         let name = s.target.clone().unwrap_or_else(|| "Choose a receiver".into());
@@ -412,11 +417,17 @@ impl HidcastView {
                     menu = menu.separator().label(format!("Nearby, not set up: {}", others.join(", ")));
                 }
                 let c = cmd.clone();
-                menu.separator().item(
-                    PopupMenuItem::new(if scanning { "Searching…" } else { "Search again" })
-                        .disabled(scanning)
-                        .on_click(move |_, _, _| c.send(UiCommand::Rescan)),
-                )
+                let v = view.clone();
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new(if scanning { "Searching…" } else { "Search again" })
+                            .disabled(scanning)
+                            .on_click(move |_, _, _| c.send(UiCommand::Rescan)),
+                    )
+                    // Where to remove the ones that are gone.
+                    .item(PopupMenuItem::new("Saved receivers…").on_click(move |_, window, cx| {
+                        let _ = v.update(cx, |this, cx| this.open_receivers(window, cx));
+                    }))
             });
 
         let bars = s.signal_bars();
