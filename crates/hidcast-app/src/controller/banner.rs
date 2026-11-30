@@ -93,6 +93,7 @@ pub fn status_text(s: &UiState) -> Option<String> {
         Phase::Searching => format!("Searching for {t}…"),
         Phase::Connecting => format!("Connecting to {t}…"),
         Phase::Released => format!("Connected to {t} · released"),
+        Phase::Pending => format!("Waiting to control {t}: let go of all keys and mouse buttons"),
         Phase::Captured | Phase::CommandLayer => return None,
         Phase::AutoReleased { reason, .. } => {
             format!("Auto-released: Reason: {reason}. Your keyboard and mouse control THIS computer again.")
@@ -100,7 +101,8 @@ pub fn status_text(s: &UiState) -> Option<String> {
     })
 }
 
-/// Whether the phase means input goes to the target.
+/// Whether the phase means input goes to the target. Not yet in
+/// [`Phase::Pending`]: there it still goes to this computer.
 pub fn is_captured(p: &Phase) -> bool {
     matches!(p, Phase::Captured | Phase::CommandLayer)
 }
@@ -149,6 +151,10 @@ mod tests {
         // A grab and its end are announced by the controller's notices.
         assert_eq!(status_text(&st(Phase::Captured, p)), None);
         assert_eq!(status_text(&st(Phase::CommandLayer, p)), None);
+        assert_eq!(
+            status_text(&st(Phase::Pending, p)).unwrap(),
+            "Waiting to control bench-1: let go of all keys and mouse buttons"
+        );
     }
 
     #[test]
@@ -172,6 +178,7 @@ mod tests {
         assert!(is_captured(&Phase::Captured));
         assert!(is_captured(&Phase::CommandLayer));
         assert!(!is_captured(&Phase::Released));
+        assert!(!is_captured(&Phase::Pending), "nothing goes to the target yet");
         assert!(!is_captured(&Phase::AutoReleased { reason: String::new(), until: Instant::now() }));
     }
 }

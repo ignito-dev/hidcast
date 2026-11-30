@@ -37,7 +37,8 @@ fn note(icon: IconName, color: Hsla, text: impl Into<SharedString>, p: &Palette)
         .items_start()
         .gap(px(8.))
         .child(div().pt(px(1.)).child(Icon::new(icon).size(px(15.)).text_color(color)))
-        .child(div().flex_1().text_color(p.text).child(text.into()))
+        // `min_w_0`: let a long text wrap instead of running out of the window.
+        .child(div().flex_1().min_w_0().text_color(p.text).child(text.into()))
 }
 
 /// The receiver view's fixed intro (px): illustration, heading, sentence.
@@ -207,7 +208,12 @@ impl HidcastView {
         let host = copy::host(s.platform);
         let no_fw = d.bundled.is_none();
         let fw_missing = || note(IconName::Info, p.muted, "This version of HIDCast has no firmware for this board, so it can't set it up or update it.", p);
-        let mut col = div().flex().flex_col().gap(px(22.));
+        // Above everything that would write it.
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(22.))
+            .when(d.bundled_is_dev(), |c| c.child(note(IconName::TriangleAlert, theme::red(), local::DEV_FIRMWARE_WARNING, p)));
         match &d.kind {
             LocalKind::New(kind) => {
                 col = col

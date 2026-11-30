@@ -2,8 +2,9 @@
 //! router, the BLE link and a front-end (GUI window or `hidcast connect`).
 //!
 //! No UI toolkit, audio, clipboard or OS-specific code lives here: the
-//! capture backend, permission checks, radio and receiver list are injected
-//! ([`Deps`]), so this module can later move into a shared core crate.
+//! capture backend, permission checks, session watcher, radio and receiver
+//! list are injected ([`Deps`]), so this module can later move into a
+//! shared core crate.
 //!
 //! Threads:
 //! - a tokio runtime (owned by [`ControllerHandle`]) runs the controller task
@@ -22,6 +23,7 @@ pub mod copy;
 pub mod editing;
 pub mod local;
 pub mod macros;
+pub mod session;
 pub mod target;
 pub mod typing;
 pub mod usage;
@@ -50,6 +52,7 @@ pub use banner::KeyPlatform;
 use local::{Detected, LocalDevice, LocalJobKind, LocalJobView, LocalKind, LocalUsb};
 use macros::MacroEntry;
 pub use hidcast_macros::{Macro, MacroSet};
+use session::{SessionEvent, SessionSource, SessionState};
 use typing::{TypeOptions, TypingProgress};
 pub use target::{SwapSetting, TargetOs};
 
@@ -253,6 +256,9 @@ pub struct Deps {
     /// `None` = no input capture at all (view-only / smoke test).
     pub backend: Option<Box<dyn CaptureBackend>>,
     pub permissions: Arc<dyn Permissions>,
+    /// Screen lock, session switches and sleep on this computer: control
+    /// returns to it then (see [`session`]).
+    pub session: Arc<dyn SessionSource>,
     pub radio: Arc<dyn Radio>,
     pub receivers: Arc<dyn ReceiverSource>,
     pub macros: Arc<dyn MacroProvider>,
@@ -334,6 +340,10 @@ pub enum Phase {
     Connecting,
     /// Connected; input stays on this computer.
     Released,
+    /// Control was asked for while a key or mouse button was down, and
+    /// starts once everything is let go (Linux). Until then input still
+    /// goes to this computer and nothing reaches the target.
+    Pending,
     /// Input goes to the target.
     Captured,
     /// Captured, and the next key is a command.
@@ -723,6 +733,9 @@ impl Controller {
             hotkey: cfg.router.hotkey.clone(),
             cfg,
             permissions: deps.permissions,
+            session_src: deps.session,
+            session: SessionState::default(),
+            session_return: None,
             radio: deps.radio,
             receivers_src: deps.receivers,
             macro_src: deps.macros,
@@ -810,15 +823,17 @@ fn pump_loop(
             Output::Consumer(u) => fwd(&|l| l.set_consumer(u)),
             Output::System(u) => fwd(&|l| l.set_system(u)),
             Output::ReleaseAll => fwd(&|l| l.release_all()),
-            Output::Engaged => {
-                if let Some(b) = backend.as_mut()
-                    && let Err(e) = b.set_grab(true)
-                {
-                    let _ = ctl.send(Ctl::GrabFailed(e.to_string()));
-                    router.force_release();
+            Output::Engaged => match backend.as_mut().map_or(Ok(()), |b| b.set_grab(true)) {
+                Ok(()) => {
+                    let _ = ctl.send(Ctl::Engaged);
                 }
-                let _ = ctl.send(Ctl::Engaged);
-            }
+                // Not captured after all: let go and say why, instead of
+                // announcing a grab that isn't one.
+                Err(e) => {
+                    let _ = ctl.send(Ctl::GrabFailed(e.to_string()));
+                    router.on_grab_failed();
+                }
+            },
             Output::Released(r) => {
                 if let Some(b) = backend.as_mut() {
                     let _ = b.set_grab(false);
@@ -948,6 +963,12 @@ struct Core {
     cfg: ControllerConfig,
     hotkey: HotkeyConfig,
     permissions: Arc<dyn Permissions>,
+    session_src: Arc<dyn SessionSource>,
+    /// What the session source has reported so far.
+    session: SessionState,
+    /// Why control was returned when the session went away, kept to show
+    /// when the user is back: nobody sees a banner on a locked screen.
+    session_return: Option<String>,
     radio: Arc<dyn Radio>,
     receivers_src: Arc<dyn ReceiverSource>,
     macro_src: Arc<dyn MacroProvider>,
@@ -1001,6 +1022,9 @@ impl Core {
         mut link_rx: mpsc::UnboundedReceiver<(u64, LinkEvent)>,
         mut jobs: mpsc::UnboundedReceiver<Job>,
     ) {
+        // First, so that the state the session is in at start (the app can
+        // be started in a locked one) is known as early as possible.
+        let mut session = self.session_src.watch();
         self.startup();
         self.publish();
         let mut tick = tokio::time::interval(self.cfg.tick);
@@ -1014,6 +1038,7 @@ impl Core {
                     Some(c) => self.ui(c),
                 },
                 Some(e) = ctl.recv() => self.ctl(e),
+                Some(e) = session.recv() => self.session_event(e),
                 Some((g, e)) = link_rx.recv() => if g == self.link_gen { self.link_event(e) },
                 Some(j) = jobs.recv() => self.job(j),
                 _ = poll.tick() => {
@@ -1367,7 +1392,44 @@ impl Core {
                     self.cancel_job();
                 }
             }
-            Ctl::GrabFailed(e) => self.warn(format!("grab failed: {e}")),
+            Ctl::GrabFailed(e) => self.warn(format!("Could not take over the keyboard and mouse: {e}")),
+        }
+    }
+
+    /// The OS session changed (see [`session`]). This records it and says
+    /// so; returning control and refusing to take it is done by
+    /// [`Core::refresh_local`], on the publish that follows every event.
+    ///
+    /// What happens to a running macro or "Type text":
+    /// - Started while captured: it ends with the forced release, as on any
+    ///   automatic release.
+    /// - Started from the window while released: a screen lock or a session
+    ///   switch does not stop it. It sends a fixed text the user chose and
+    ///   takes nothing from this computer's keyboard, and the screen locking
+    ///   by itself halfway through a long text is the expected case (nobody
+    ///   touches this keyboard meanwhile), not a reason to cut the text off.
+    /// - Sleep stops it either way: the link is about to drop, and stopping
+    ///   now releases its keys on the target while that can still be sent.
+    fn session_event(&mut self, e: SessionEvent) {
+        let before = self.session.away();
+        self.session.apply(e);
+        let after = self.session.away();
+        log::info!("[session] {e:?}");
+        if e == SessionEvent::PreparingForSleep
+            && let Some(j) = &self.job
+        {
+            self.notice(format!("[macro] {}: cancelled, this computer is going to sleep", j.name));
+            self.cancel_job();
+        }
+        match (before, after) {
+            (_, Some(a)) if before != after => self.notice(format!("[session] {}", copy::session_blocked(a, self.cfg.platform))),
+            (Some(_), None) => {
+                self.notice("[session] this computer is in use again");
+                if let Some(why) = self.session_return.take() {
+                    self.auto_released = Some((why, Instant::now() + self.cfg.auto_release_banner));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1977,12 +2039,16 @@ impl Core {
         }
 
         let job_on_target = self.local_task.as_ref().is_some_and(|t| t.1.is_some() && t.1 == self.selected);
-        let blocked = if self.s.local_device.as_ref().is_some_and(|d| d.is_target) {
-            Some(local::loop_reason(self.cfg.platform))
+        // Locked, switched away from or going to sleep: the hotkey must do
+        // nothing (the capture backend may still see it), and control goes
+        // back. It stays back afterwards: taking it again is the user's call.
+        let away = self.session.away();
+        let (blocked, by_session) = if self.s.local_device.as_ref().is_some_and(|d| d.is_target) {
+            (Some(local::loop_reason(self.cfg.platform)), None)
         } else if job_on_target {
-            Some("This receiver is being updated. Wait until it is done.".to_string())
+            (Some("This receiver is being updated. Wait until it is done.".to_string()), None)
         } else {
-            None
+            (away.map(|a| copy::session_blocked(a, self.cfg.platform)), away)
         };
         let allow = blocked.is_none() && !self.recording_hotkey;
         if allow != self.router.engage_allowed() {
@@ -1993,7 +2059,16 @@ impl Core {
             && self.release_reason.is_none()
         {
             self.notice(format!("releasing: {why}"));
-            self.release_reason = Some(why.clone());
+            let reason = match by_session {
+                // Read when the user is back, so in the past tense.
+                Some(a) => {
+                    let r = copy::session_returned(a, self.cfg.platform);
+                    self.session_return = Some(r.clone());
+                    r
+                }
+                None => why.clone(),
+            };
+            self.release_reason = Some(reason);
             self.router.force_release();
         }
         self.s.control_blocked = blocked;
@@ -2093,7 +2168,10 @@ impl Core {
 
     fn phase(&mut self, now: Instant) -> Phase {
         match self.router.mode() {
-            Mode::Grabbed | Mode::PendingGrab => return Phase::Captured,
+            Mode::Grabbed => return Phase::Captured,
+            // Not captured yet: the router still passes everything to this
+            // computer.
+            Mode::PendingGrab => return Phase::Pending,
             Mode::Command => return Phase::CommandLayer,
             Mode::Released => {}
         }

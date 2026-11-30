@@ -48,6 +48,13 @@ async-trait = "0.1.92"
 # Single instance: a second launch asks the first to show its window.
 interprocess = "2.4.10"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Screen lock, session switches and sleep, from logind and the screen savers
+# (session_linux.rs). The same D-Bus client, at the same versions, that
+# btleplug's BlueZ backend already brings in: nothing new is built or linked.
+dbus = { version = "0.9.12", features = ["futures"] }
+dbus-tokio = "0.7.6"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Overlay click-through, reduced-motion setting, Dock icon (gui/native.rs).
 objc2 = "0.6"

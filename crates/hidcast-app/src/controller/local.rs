@@ -95,6 +95,23 @@ pub fn key_only(running: Option<&FwInfo>, bundled: Option<&BundledInfo>, bootloa
         && b.flavor == r.flavor
 }
 
+/// Whether to recommend installing the bundled firmware over what runs
+/// (the panel then makes "Update firmware" its main button).
+///
+/// Another version or the other flavor is worth offering, except in one
+/// direction: development firmware is recommended only to a receiver that
+/// already runs development firmware. An app built from source carries a
+/// development image, and a receiver with one can be made to give up its
+/// key by the computer it is plugged into, so the app must not nudge anyone
+/// to put it over release firmware (or over firmware it can't identify).
+/// Doing it on purpose stays possible.
+pub fn update_recommended(running: &FwInfo, bundled: &BundledInfo) -> bool {
+    if bundled.flavor == Some(Flavor::Dev) && running.flavor != Some(Flavor::Dev) {
+        return false;
+    }
+    bundled.version.is_some_and(|v| v != running.version) || (bundled.flavor.is_some() && bundled.flavor != running.flavor)
+}
+
 /// Why a write failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteError {
@@ -507,7 +524,7 @@ pub struct LocalDevice {
     pub summary: String,
     /// `None`: this build has no firmware for the board.
     pub bundled: Option<BundledInfo>,
-    /// The bundled firmware differs (version or flavor) from what runs.
+    /// Installing the bundled firmware is suggested ([`update_recommended`]).
     pub update_recommended: bool,
     pub update_path: UpdatePath,
     /// The last reset was a crash, watchdog or lockup.
@@ -531,6 +548,11 @@ impl LocalDevice {
     /// else plugged in that it could be confused with.
     pub fn can_write(&self) -> bool {
         self.bundled.is_some() && self.conflict.is_none() && !matches!(self.kind, LocalKind::UnsupportedBoard | LocalKind::Unreadable(_))
+    }
+    /// Setup and update would install development firmware
+    /// ([`DEV_FIRMWARE_WARNING`]).
+    pub fn bundled_is_dev(&self) -> bool {
+        self.bundled.as_ref().is_some_and(|b| b.flavor == Some(Flavor::Dev))
     }
     pub fn bundled_text(&self) -> String {
         match &self.bundled {
@@ -664,8 +686,7 @@ pub fn resolve(
                 (Some(_), None) => LocalKind::UnknownKey,
             };
             let b = bundled(&i.board);
-            let update_recommended =
-                b.as_ref().is_some_and(|b| b.version.is_some_and(|v| v != i.version) || (b.flavor.is_some() && b.flavor != i.flavor));
+            let update_recommended = b.as_ref().is_some_and(|b| update_recommended(i, b));
             let r = i.last_reset;
             let summary = match (&kind, known) {
                 (LocalKind::Known, Some(k)) => format!("{} is plugged into {host}.", copy::target_label(&k.name)),
@@ -706,6 +727,11 @@ pub fn loop_reason(p: KeyPlatform) -> String {
 pub const MANUAL_BOOTLOADER: &str = "Double-tap the reset pads (RST to GND) to put it in update mode.";
 
 pub const REPLACE_KEY_WARNING: &str = "Any other computer paired with this receiver will stop working with it.";
+
+/// Shown above setup and update when the app's firmware for the board is a
+/// development build (an app built from source, not a release).
+pub const DEV_FIRMWARE_WARNING: &str =
+    "This build of HIDCast installs development firmware. Whatever computer the receiver is then plugged into can read its key. For development only.";
 
 // ------------------------------------------------------------------- jobs ---
 
@@ -1190,6 +1216,66 @@ mod tests {
     }
     fn bundled(_: &str) -> Option<BundledInfo> {
         Some(BundledInfo { version: Some((0, 2, 0)), flavor: Some(Flavor::Release) })
+    }
+
+    #[test]
+    fn update_recommendations() {
+        let fw = |v: (u8, u8, u8), flavor: Option<Flavor>| FwInfo {
+            dev_id: Some(5),
+            version: v,
+            flavor,
+            board: "nicenano".into(),
+            last_reset: ResetInfo::default(),
+        };
+        let app = |v: Option<(u8, u8, u8)>, flavor: Option<Flavor>| BundledInfo { version: v, flavor };
+        let (dev, rel) = (Some(Flavor::Dev), Some(Flavor::Release));
+
+        // A release app: another version, or getting rid of dev firmware.
+        let release = app(Some((2, 1, 0)), rel);
+        assert!(update_recommended(&fw((2, 0, 0), rel), &release));
+        assert!(!update_recommended(&fw((2, 1, 0), rel), &release), "already there");
+        assert!(update_recommended(&fw((2, 1, 0), dev), &release), "dev firmware on the receiver");
+        assert!(update_recommended(&fw((2, 0, 0), None), &release), "old firmware that doesn't say");
+
+        // An app carrying dev firmware never suggests it over release
+        // firmware, whatever the versions...
+        let source = app(Some((2, 1, 0)), dev);
+        assert!(!update_recommended(&fw((2, 0, 0), rel), &source), "older release");
+        assert!(!update_recommended(&fw((2, 1, 0), rel), &source), "same version");
+        assert!(!update_recommended(&fw((2, 2, 0), rel), &source));
+        assert!(!update_recommended(&fw((2, 0, 0), None), &source), "can't tell what runs: not over that either");
+        // ... but still to a receiver that runs dev firmware already.
+        assert!(update_recommended(&fw((2, 0, 0), dev), &source));
+        assert!(!update_recommended(&fw((2, 1, 0), dev), &source), "already there");
+
+        // Bundled version or flavor not known.
+        assert!(!update_recommended(&fw((2, 0, 0), rel), &app(None, rel)));
+        assert!(update_recommended(&fw((2, 0, 0), dev), &app(None, rel)));
+        assert!(update_recommended(&fw((2, 0, 0), rel), &app(Some((2, 1, 0)), None)));
+        assert!(!update_recommended(&fw((2, 1, 0), rel), &app(Some((2, 1, 0)), None)));
+    }
+
+    #[test]
+    fn dev_firmware_in_the_app() {
+        let p = KeyPlatform::Other;
+        let rs = [rx(5, "Line 4")];
+        let dev_app = |_: &str| Some(BundledInfo { version: Some((0, 3, 0)), flavor: Some(Flavor::Dev) });
+        // A release receiver: warned, not nudged, still possible.
+        let d = resolve(&[running(Some(5), Flavor::Release, (0, 2, 0))], &rs, None, &dev_app, p).unwrap();
+        assert!(d.bundled_is_dev());
+        assert!(!d.update_recommended);
+        assert!(d.can_write());
+        assert_eq!(d.bundled_text(), "0.3.0 (dev)");
+        // A dev receiver: the newer dev build is suggested, with the warning.
+        let d = resolve(&[running(Some(5), Flavor::Dev, (0, 2, 0))], &rs, None, &dev_app, p).unwrap();
+        assert!(d.bundled_is_dev());
+        assert!(d.update_recommended);
+        // A new dongle is warned about too.
+        let boot = Detected::Bootloader { kind: BootloaderKind::Uf2, location: "/media/NICENANO".into(), board: Some("nicenano".into()), model: None };
+        assert!(resolve(&[boot], &rs, None, &dev_app, p).unwrap().bundled_is_dev());
+        // A release app: no warning. No firmware for the board: none either.
+        assert!(!resolve(&[running(Some(5), Flavor::Dev, (0, 2, 0))], &rs, None, &bundled, p).unwrap().bundled_is_dev());
+        assert!(!resolve(&[running(Some(5), Flavor::Dev, (0, 2, 0))], &rs, None, &|_| None, p).unwrap().bundled_is_dev());
     }
 
     #[test]

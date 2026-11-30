@@ -80,6 +80,11 @@ pub trait EventSink: Send + Sync {
     /// The backend lost its hook/tap (disabled by the OS or user). The sink
     /// should release any grab.
     fn on_capture_lost(&self) {}
+
+    /// The backend could not take the input devices over, so local input
+    /// would also reach this computer. The sink should release the grab:
+    /// the user must not be told that their input is captured when it is not.
+    fn on_grab_failed(&self) {}
 }
 
 #[derive(Debug, thiserror::Error)]

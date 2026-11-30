@@ -388,6 +388,12 @@ someone plugs them into a host again. So:
 - **Emergency release:** both Shift keys held for 3 s, whatever the hotkey is.
 - Control returns when the link is down for more than 2 s, when the backend loses its hook or
   tap, and when the window closes.
+- On Linux, control returns, and can't be taken, while this computer's session is locked,
+  switched away from or about to sleep (`hidcast-app/src/controller/session.rs`, fed by logind
+  and the desktop's screen saver service). macOS and Windows have no such watcher yet.
+- On Linux the grab is all or nothing: if a keyboard or mouse can't be taken over, control stays
+  local and the window says so. A take-control request made with a key held waits for the key
+  to be let go, shows that it is waiting, and gives up after 5 s.
 - On Linux the kernel releases the grab if the app dies.
 
 ---

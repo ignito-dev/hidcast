@@ -16,7 +16,7 @@ exclude = ["firmware"]
 [workspace.package]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-version = "2.5.0"
+version = "2.6.0"
 
 # Fast, debuggable builds while developing (the defaults, stated).
 [profile.dev]

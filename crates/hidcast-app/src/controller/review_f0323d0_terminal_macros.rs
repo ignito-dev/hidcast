@@ -117,6 +117,7 @@ fn rig(macro_keys: bool) -> (ControllerHandle, MockReceiver, Keys) {
     let deps = Deps {
         backend: Some(Box::new(keys.clone())),
         permissions: Arc::new(Granted),
+        session: Arc::new(session::NoSessionEvents),
         radio: Arc::new(OneRadio(mock.clone())),
         receivers: Arc::new(One),
         macros: Arc::new(Macros(vec![quick])),

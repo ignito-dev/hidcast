@@ -447,6 +447,7 @@ pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
     let deps = Deps {
         backend: Some(backend),
         permissions: Arc::new(DesktopPermissions),
+        session: desktop_session(),
         radio: Arc::new(BleRadio),
         receivers: Arc::new(FixedReceivers(vec![rx])),
         // No macros here (see `macro_keys` below), so none are loaded.
@@ -591,6 +592,24 @@ impl Permissions for DesktopPermissions {
     fn secure_input_active(&self) -> bool {
         secure_input_active()
     }
+}
+
+/// This OS's watcher for screen lock, session switches and sleep.
+///
+/// Only Linux has one. Its capture backend reads the input devices
+/// themselves, below the lock screen and across sessions, so nothing else
+/// would stop the hotkey or a running capture there. On macOS and Windows
+/// the lock screen and other users' sessions are kept apart from a
+/// session's event tap or keyboard hook by the OS. A watcher for them is
+/// another [`controller::session::SessionSource`] returned here (macOS: the
+/// `com.apple.screenIsLocked` / `screenIsUnlocked` distributed
+/// notifications and NSWorkspace's session and sleep notifications;
+/// Windows: `WTSRegisterSessionNotification` and `WM_POWERBROADCAST`).
+pub fn desktop_session() -> Arc<dyn controller::session::SessionSource> {
+    #[cfg(target_os = "linux")]
+    return Arc::new(crate::session_linux::LogindSession);
+    #[cfg(not(target_os = "linux"))]
+    return Arc::new(controller::session::NoSessionEvents);
 }
 
 /// A fixed receiver list.

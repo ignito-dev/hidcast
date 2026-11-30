@@ -66,6 +66,7 @@ fn rig(macros: Vec<MacroEntry>) -> ControllerHandle {
     let deps = Deps {
         backend: None,
         permissions: Arc::new(NoPermissions),
+        session: Arc::new(session::NoSessionEvents),
         radio: Arc::new(TwoRadios { a: MockReceiver::new(A, PSK_A), b: MockReceiver::new(B, PSK_B) }),
         receivers: Arc::new(Two),
         macros: Arc::new(Macros(macros)),

@@ -4,11 +4,24 @@
 //! device. Hotplug is handled by rescanning `/dev/input` every 2 s. The
 //! kernel drops the grab automatically when the process exits.
 //!
+//! A grab is all or nothing: if a device can't be grabbed, every device is
+//! let go again and the sink is told ([`EventSink::on_grab_failed`]), so
+//! nobody is shown "captured" while a keyboard still types into this
+//! computer. The exception is a device another program already holds
+//! exclusively (a key remapper such as keyd or kmonad, a VM with evdev
+//! passthrough): the kernel then delivers its events to that program only,
+//! neither to us nor to the desktop, so there is nothing to take over and
+//! nothing that could leak. A remapper's own virtual keyboard is a device
+//! like any other and is grabbed.
+//!
+//! A device that disappears (unplugged, Bluetooth keyboard asleep) can't
+//! send the releases of what it held, so they are sent for it.
+//!
 //! Works on X11, Wayland and the console. Needs read access to
 //! `/dev/input/event*` (the `input` group or a udev rule) — that is
 //! keylogger-level access, so document it to users.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -95,6 +108,46 @@ struct Dev {
     hires_h: bool,
     /// Motion accumulated until SYN_REPORT: dx, dy, v120, h120.
     pending: (i32, i32, i32, i32),
+    held: Held,
+}
+
+/// The keys and buttons one device has down, as reported to the sink.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Held {
+    keys: BTreeSet<u16>,
+    buttons: u8,
+}
+
+impl Held {
+    fn key(&mut self, code: u16, down: bool) {
+        if down {
+            self.keys.insert(code);
+        } else {
+            self.keys.remove(&code);
+        }
+    }
+
+    fn button(&mut self, bit: u8, down: bool) {
+        if down {
+            self.buttons |= bit;
+        } else {
+            self.buttons &= !bit;
+        }
+    }
+
+    /// Tell the sink that everything this device held is up. For a device
+    /// that is gone: its own releases will never come, and the sink would
+    /// keep the keys down on the target, and wait for them before the next
+    /// grab.
+    fn release_all(&mut self, sink: &dyn EventSink) {
+        for code in std::mem::take(&mut self.keys) {
+            sink.on_event(RawEvent::Key { code: OsKey::Evdev(code), down: false, repeat: false });
+        }
+        for bit in (0..8).map(|b| 1u8 << b).filter(|b| self.buttons & b != 0) {
+            sink.on_event(RawEvent::MouseButton { button: bit, down: false });
+        }
+        self.buttons = 0;
+    }
 }
 
 fn open_device(path: &Path) -> io::Result<Option<Dev>> {
@@ -116,7 +169,7 @@ fn open_device(path: &Path) -> io::Result<Option<Dev>> {
     let hires_v = rel.is_some_and(|r| r.contains(RelativeAxisCode::REL_WHEEL_HI_RES));
     let hires_h = rel.is_some_and(|r| r.contains(RelativeAxisCode::REL_HWHEEL_HI_RES));
     log::info!("evdev: using {} ({})", path.display(), dev.name().unwrap_or("?"));
-    Ok(Some(Dev { path: path.to_owned(), dev, grabbed: false, hires_v, hires_h, pending: (0, 0, 0, 0) }))
+    Ok(Some(Dev { path: path.to_owned(), dev, grabbed: false, hires_v, hires_h, pending: (0, 0, 0, 0), held: Held::default() }))
 }
 
 struct Shared {
@@ -220,14 +273,96 @@ impl Drop for EvdevBackend {
     }
 }
 
-fn apply_grab(d: &mut Dev, want: bool) {
-    if d.grabbed == want {
+/// How `EVIOCGRAB` went for one device.
+#[derive(Debug, PartialEq, Eq)]
+enum GrabTry {
+    Grabbed,
+    /// Another program holds the device exclusively (`EBUSY`).
+    Busy,
+    /// The device is going away (`ENODEV`); the next read drops it.
+    Gone,
+    Failed(String),
+}
+
+fn classify_grab(r: io::Result<()>) -> GrabTry {
+    match r {
+        Ok(()) => GrabTry::Grabbed,
+        Err(e) => match e.raw_os_error() {
+            Some(libc::EBUSY) => GrabTry::Busy,
+            Some(libc::ENODEV) => GrabTry::Gone,
+            _ => GrabTry::Failed(e.to_string()),
+        },
+    }
+}
+
+/// The outcome of grabbing every device.
+#[derive(Default, Debug)]
+struct GrabTally {
+    grabbed: usize,
+    busy: usize,
+    failed: Option<String>,
+}
+
+impl GrabTally {
+    fn add(&mut self, path: &Path, t: GrabTry) {
+        match t {
+            GrabTry::Grabbed => self.grabbed += 1,
+            GrabTry::Busy => self.busy += 1,
+            GrabTry::Gone => {}
+            GrabTry::Failed(e) => {
+                self.failed.get_or_insert_with(|| format!("{}: {e}", path.display()));
+            }
+        }
+    }
+
+    /// `Err`: input is not exclusively ours, with the reason. One device
+    /// that can't be grabbed is enough, and so is every device being held
+    /// by someone else: then nothing typed here reaches us at all. No
+    /// devices is not a failure (a Bluetooth keyboard that fell asleep
+    /// while captured): there is nothing to leak, and it is grabbed when it
+    /// comes back.
+    fn verdict(self) -> Result<(), String> {
+        if let Some(e) = self.failed {
+            return Err(format!("could not grab {e}"));
+        }
+        if self.grabbed == 0 && self.busy > 0 {
+            return Err("every keyboard and mouse is held by another program".into());
+        }
+        Ok(())
+    }
+}
+
+fn ungrab(d: &mut Dev) {
+    if d.grabbed {
+        if let Err(e) = d.dev.ungrab() {
+            // Nothing more to do: the kernel drops the grab with the fd.
+            log::debug!("evdev: ungrab {}: {e}", d.path.display());
+        }
+        d.grabbed = false;
+    }
+}
+
+/// Grab every device, or none: see the module docs. `warned` keeps a failure
+/// that repeats (the sink still asks for the grab) to one log line.
+fn sync_grab(sink: &dyn EventSink, sh: &Shared, devs: &mut [Dev], warned: &mut bool) {
+    let want = sh.grab_req.load(Ordering::Acquire) || sink.wants_grab();
+    if !want {
+        *warned = false;
+        devs.iter_mut().for_each(ungrab);
         return;
     }
-    let r = if want { d.dev.grab() } else { d.dev.ungrab() };
-    match r {
-        Ok(()) => d.grabbed = want,
-        Err(e) => log::warn!("evdev: {} {}: {e}", if want { "grab" } else { "ungrab" }, d.path.display()),
+    let mut tally = GrabTally::default();
+    for d in devs.iter_mut() {
+        let t = if d.grabbed { GrabTry::Grabbed } else { classify_grab(d.dev.grab()) };
+        d.grabbed = t == GrabTry::Grabbed;
+        tally.add(&d.path, t);
+    }
+    if let Err(why) = tally.verdict() {
+        if !std::mem::replace(warned, true) {
+            log::warn!("evdev: {why}; releasing every device");
+        }
+        devs.iter_mut().for_each(ungrab);
+        sink.on_grab_failed();
     }
 }
 
@@ -236,9 +371,11 @@ fn process(sink: &dyn EventSink, d: &mut Dev, ty: u16, code: u16, value: i32) {
         EV_KEY => {
             if let Some(b) = evdev_button(code) {
                 if value != 2 {
+                    d.held.button(b, value != 0);
                     sink.on_event(RawEvent::MouseButton { button: b, down: value != 0 });
                 }
             } else if !(0x100..0x160).contains(&code) {
+                d.held.key(code, value != 0);
                 sink.on_event(RawEvent::Key { code: OsKey::Evdev(code), down: value != 0, repeat: value == 2 });
             }
         }
@@ -270,11 +407,9 @@ fn process(sink: &dyn EventSink, d: &mut Dev, ty: u16, code: u16, value: i32) {
 fn run(sink: Arc<dyn EventSink>, sh: Arc<Shared>, mut devs: Vec<Dev>, mut seen: HashSet<PathBuf>) {
     let mut last_scan = Instant::now();
     let mut events = Vec::with_capacity(64);
+    let mut grab_warned = false;
     while !sh.stop.load(Ordering::Acquire) {
-        let want = sh.grab_req.load(Ordering::Acquire) || sink.wants_grab();
-        for d in devs.iter_mut() {
-            apply_grab(d, want);
-        }
+        sync_grab(&*sink, &sh, &mut devs, &mut grab_warned);
 
         let mut fds: Vec<libc::pollfd> = Vec::with_capacity(devs.len() + 1);
         fds.push(libc::pollfd { fd: sh.wake_fd, events: libc::POLLIN, revents: 0 });
@@ -311,14 +446,12 @@ fn run(sink: Arc<dyn EventSink>, sh: Arc<Shared>, mut devs: Vec<Dev>, mut seen: 
             }
             // Apply grab changes from the router right away (e.g. the
             // deferred grab once the last key is released).
-            let want = sh.grab_req.load(Ordering::Acquire) || sink.wants_grab();
-            for d in devs.iter_mut() {
-                apply_grab(d, want);
-            }
+            sync_grab(&*sink, &sh, &mut devs, &mut grab_warned);
         }
         for i in dead.into_iter().rev() {
-            let d = devs.remove(i);
+            let mut d = devs.remove(i);
             seen.remove(&d.path);
+            d.held.release_all(&*sink);
         }
 
         if last_scan.elapsed() >= RESCAN_EVERY {
@@ -337,9 +470,7 @@ fn run(sink: Arc<dyn EventSink>, sh: Arc<Shared>, mut devs: Vec<Dev>, mut seen: 
             }
         }
     }
-    for d in devs.iter_mut() {
-        apply_grab(d, false);
-    }
+    devs.iter_mut().for_each(ungrab);
     sink.on_capture_lost();
 }
 
@@ -353,5 +484,79 @@ mod tests {
         assert_eq!(evdev_button(0x113), Some(button::BACK));
         assert_eq!(evdev_button(0x115), Some(button::FORWARD));
         assert_eq!(evdev_button(0x14A), None); // BTN_TOUCH
+    }
+
+    #[derive(Default)]
+    struct Log(std::sync::Mutex<Vec<RawEvent>>);
+    impl EventSink for Log {
+        fn on_event(&self, ev: RawEvent) -> crate::Verdict {
+            self.0.lock().unwrap().push(ev);
+            crate::Verdict::Pass
+        }
+    }
+
+    #[test]
+    fn a_vanished_device_releases_what_it_held() {
+        const KEY_A: u16 = 30;
+        const KEY_LEFTSHIFT: u16 = 42;
+        let mut h = Held::default();
+        h.key(KEY_LEFTSHIFT, true);
+        h.key(KEY_A, true);
+        h.key(KEY_A, true); // autorepeat
+        h.key(KEY_A, false);
+        h.key(KEY_A, true);
+        h.button(button::LEFT, true);
+        h.button(button::RIGHT, true);
+        h.button(button::RIGHT, false);
+        let log = Log::default();
+        h.release_all(&log);
+        assert_eq!(
+            *log.0.lock().unwrap(),
+            vec![
+                RawEvent::Key { code: OsKey::Evdev(KEY_A), down: false, repeat: false },
+                RawEvent::Key { code: OsKey::Evdev(KEY_LEFTSHIFT), down: false, repeat: false },
+                RawEvent::MouseButton { button: button::LEFT, down: false },
+            ]
+        );
+        assert_eq!(h, Held::default());
+        // Nothing held: nothing sent.
+        h.release_all(&log);
+        assert_eq!(log.0.lock().unwrap().len(), 3);
+    }
+
+    fn tally(tries: Vec<GrabTry>) -> Result<(), String> {
+        let mut t = GrabTally::default();
+        for (i, x) in tries.into_iter().enumerate() {
+            t.add(Path::new(&format!("/dev/input/event{i}")), x);
+        }
+        t.verdict()
+    }
+
+    #[test]
+    fn grab_is_all_or_nothing() {
+        use GrabTry::*;
+        assert_eq!(tally(vec![Grabbed, Grabbed]), Ok(()));
+        // One device that can't be grabbed spoils it, wherever it is.
+        let e = tally(vec![Grabbed, Failed("Operation not permitted".into()), Grabbed]).unwrap_err();
+        assert_eq!(e, "could not grab /dev/input/event1: Operation not permitted");
+        assert!(tally(vec![Failed("x".into()), Busy]).is_err());
+        // Held by a remapper: its events reach neither us nor the desktop.
+        assert_eq!(tally(vec![Busy, Grabbed]), Ok(()));
+        // Unplugged in this very moment.
+        assert_eq!(tally(vec![Gone, Grabbed]), Ok(()));
+        // Everything held by someone else: nothing typed here would reach us.
+        assert_eq!(tally(vec![Busy, Busy]).unwrap_err(), "every keyboard and mouse is held by another program");
+        // No device left (the only keyboard fell asleep): nothing to leak.
+        assert_eq!(tally(vec![Gone]), Ok(()));
+        assert_eq!(tally(vec![]), Ok(()));
+    }
+
+    #[test]
+    fn grab_errors_by_kind() {
+        assert_eq!(classify_grab(Ok(())), GrabTry::Grabbed);
+        assert_eq!(classify_grab(Err(io::Error::from_raw_os_error(libc::EBUSY))), GrabTry::Busy);
+        assert_eq!(classify_grab(Err(io::Error::from_raw_os_error(libc::ENODEV))), GrabTry::Gone);
+        assert!(matches!(classify_grab(Err(io::Error::from_raw_os_error(libc::EPERM))), GrabTry::Failed(_)));
+        assert!(matches!(classify_grab(Err(io::Error::other("odd"))), GrabTry::Failed(_)));
     }
 }
