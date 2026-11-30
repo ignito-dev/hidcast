@@ -131,7 +131,7 @@ async fn main(spawner: Spawner) {
     #[cfg(feature = "test-mode")]
     spawner.spawn(test_mode::run().unwrap());
     #[cfg(feature = "test-mode")]
-    clockcheck::start(p.TIMER2);
+    clockcheck::start(p.TIMER2, p.RTC2);
 
     interrupt::USBD.set_priority(APP_IRQ_PRIORITY);
     let driver = nrf_usb::Driver::new(p.USBD, Irqs, HardwareVbusDetect::new(Irqs));

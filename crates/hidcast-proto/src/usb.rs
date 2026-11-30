@@ -46,7 +46,8 @@ pub mod request {
     /// signatures to tune the OS classifier. **Dev firmware only**.
     pub const GET_OS_FINGERPRINT: u8 = 0x11;
     /// IN: postcard-encoded [`super::ClockSample`], for measuring the board's
-    /// 32 MHz crystal against the host's clock. **Dev firmware only**.
+    /// 32 MHz crystal and its low-frequency clock against the host's clock.
+    /// **Dev firmware only**.
     pub const GET_CLOCK_SAMPLE: u8 = 0x12;
 }
 
@@ -234,10 +235,12 @@ impl ResetInfo {
 
 pub const DEVICE_INFO_MAX_LEN: usize = 64;
 
-/// One reading of the receiver's crystal-driven counter
-/// ([`request::GET_CLOCK_SAMPLE`]). The radio's carrier is synthesised from
-/// the same 32 MHz crystal, so the counter's rate error in ppm is the
-/// carrier's frequency error in ppm.
+/// One reading of the receiver's two free-running counters
+/// ([`request::GET_CLOCK_SAMPLE`]), one per clock:
+/// - the 32 MHz crystal. The radio's carrier is synthesised from it, so the
+///   counter's rate error in ppm is the carrier's frequency error in ppm.
+/// - the low-frequency (32.768 kHz) clock, see [`LfClock`]. Bluetooth times
+///   its radio events from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClockSample {
     /// Free-running 1 MHz counter clocked from HFCLK (wraps after ~71 min).
@@ -245,9 +248,44 @@ pub struct ClockSample {
     /// HFCLK was running from the crystal (not the internal RC oscillator)
     /// when the sample was taken.
     pub crystal: bool,
+    /// The low-frequency clock, read at the same moment. Appended after
+    /// `crystal`; `None` from firmware that predates it.
+    pub lf: Option<LfSample>,
 }
 
-pub const CLOCK_SAMPLE_MAX_LEN: usize = 8;
+/// The low-frequency half of a [`ClockSample`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LfSample {
+    /// Free-running counter clocked from the LFCLK at [`LF_HZ`]. It is
+    /// [`LF_COUNTER_BITS`] wide (wraps after 512 s).
+    pub ticks: u32,
+    /// The LFCLK was running from the 32.768 kHz crystal (not the RC
+    /// oscillator) when the sample was taken.
+    pub crystal: bool,
+}
+
+/// Nominal rate of [`LfSample::ticks`].
+pub const LF_HZ: f64 = 32_768.0;
+/// Width of [`LfSample::ticks`] (an nRF RTC counter).
+pub const LF_COUNTER_BITS: u32 = 24;
+
+impl ClockSample {
+    /// Decode a `GET_CLOCK_SAMPLE` reply, accepting firmware without `lf`.
+    pub fn decode(data: &[u8]) -> Result<Self, postcard::Error> {
+        #[derive(Deserialize)]
+        struct Legacy {
+            micros: u32,
+            crystal: bool,
+        }
+        postcard::from_bytes::<ClockSample>(data).or_else(|e| {
+            postcard::from_bytes::<Legacy>(data)
+                .map(|l| ClockSample { micros: l.micros, crystal: l.crystal, lf: None })
+                .map_err(|_| e)
+        })
+    }
+}
+
+pub const CLOCK_SAMPLE_MAX_LEN: usize = 16;
 
 /// Bluetooth LE allows a transmitter's centre frequency to be off by at most
 /// 150 kHz (Core 5.4 Vol 6 Part A §3.1): about 61 ppm at 2.44 GHz.
@@ -328,9 +366,13 @@ mod tests {
     #[test]
     fn clock_sample_fits() {
         let mut buf = [0u8; CLOCK_SAMPLE_MAX_LEN];
-        let c = ClockSample { micros: u32::MAX, crystal: true };
+        let c = ClockSample { micros: u32::MAX, crystal: true, lf: Some(LfSample { ticks: u32::MAX, crystal: true }) };
         let enc = postcard::to_slice(&c, &mut buf).unwrap();
-        assert_eq!(postcard::from_bytes::<ClockSample>(enc).unwrap(), c);
+        assert_eq!(ClockSample::decode(enc).unwrap(), c);
+        // Firmware before the low-frequency counter sent only the first two fields.
+        let n = postcard::to_slice(&ClockSample { lf: None, ..c }, &mut buf).unwrap().len();
+        assert_eq!(ClockSample::decode(&buf[..n - 1]).unwrap(), ClockSample { lf: None, ..c });
+        assert!(ClockSample::decode(&[]).is_err());
     }
 
     #[test]

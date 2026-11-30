@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "hidcast-fw"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "bt-hci",
  "cortex-m",
@@ -889,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "hidcast-proto"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "chacha20poly1305",
  "heapless 0.9.4",
