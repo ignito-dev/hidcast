@@ -126,6 +126,13 @@ impl Handler for VendorHandler {
                 Ok(s) => InResponse::Accepted(s),
                 Err(_) => InResponse::Rejected,
             },
+            // Dev builds: one reading of the crystal-driven counter, for
+            // measuring the board's 32 MHz crystal (see clockcheck.rs).
+            #[cfg(feature = "test-mode")]
+            request::GET_CLOCK_SAMPLE => match postcard::to_slice(&crate::clockcheck::sample(), buf) {
+                Ok(s) => InResponse::Accepted(s),
+                Err(_) => InResponse::Rejected,
+            },
             _ => InResponse::Rejected,
         })
     }
