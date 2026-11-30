@@ -144,7 +144,7 @@ pub const USB_STATES: &[&str] = &["usb-known", "usb-known-update", "usb-flashing
 /// Receiver-view states: also rendered tall (`<phase>-tall-<tag>.png`) so
 /// the whole body shows.
 fn also_tall(phase: &str) -> bool {
-    phase.starts_with("usb-") || matches!(phase, "send-keys-recent" | "type-text-sending" | "more" | "receivers")
+    phase.starts_with("usb-") || matches!(phase, "send-keys-recent" | "type-text-sending" | "more")
 }
 
 /// One render: (name, "Send keys" top or the receiver view's body line, header ink (y, x), scale).
