@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use hidcast_proto::os_detect::{OsFingerprint, FINGERPRINT_MAX_LEN};
-use hidcast_proto::usb::{self, request, DeviceInfo, DEVICE_INFO_MAX_LEN};
+use hidcast_proto::usb::{self, request, ClockSample, DeviceInfo, CLOCK_SAMPLE_MAX_LEN, DEVICE_INFO_MAX_LEN};
 use nusb::transfer::{ControlIn, ControlOut, ControlType, Recipient, TransferError};
 use nusb::MaybeFuture;
 
@@ -111,26 +111,41 @@ impl Receiver {
     /// ([`request::GET_OS_FINGERPRINT`]). Release firmware stalls it
     /// ([`Error::Refused`]).
     pub fn get_os_fingerprint(&self) -> Result<OsFingerprint> {
+        let data = self.dev_in("GET_OS_FINGERPRINT", request::GET_OS_FINGERPRINT, FINGERPRINT_MAX_LEN)?;
+        postcard::from_bytes(&data).map_err(|e| Error::BadDeviceInfo(format!("OS fingerprint: {e} ({} bytes)", data.len())))
+    }
+
+    /// Dev firmware only: one reading of the receiver's crystal-driven
+    /// counter ([`request::GET_CLOCK_SAMPLE`]), see [`clock_error_ppm`].
+    /// Release firmware (and firmware that predates it) stalls it
+    /// ([`Error::Refused`]).
+    pub fn get_clock_sample(&self) -> Result<ClockSample> {
+        let data = self.dev_in("GET_CLOCK_SAMPLE", request::GET_CLOCK_SAMPLE, CLOCK_SAMPLE_MAX_LEN)?;
+        postcard::from_bytes(&data).map_err(|e| Error::BadDeviceInfo(format!("clock sample: {e} ({} bytes)", data.len())))
+    }
+
+    /// A vendor IN request only dev firmware answers: a stall is
+    /// [`Error::Refused`].
+    fn dev_in(&self, op: &'static str, req: u8, max_len: usize) -> Result<Vec<u8>> {
         let r = self
             .interface
             .control_in(
                 ControlIn {
                     control_type: ControlType::Vendor,
                     recipient: Recipient::Interface,
-                    request: request::GET_OS_FINGERPRINT,
+                    request: req,
                     value: 0,
                     index: self.iface_num as u16,
-                    length: FINGERPRINT_MAX_LEN as u16,
+                    length: max_len as u16,
                 },
                 TIMEOUT,
             )
             .wait();
-        let data = match r {
-            Ok(d) => d,
-            Err(TransferError::Stall) => return Err(Error::Refused("GET_OS_FINGERPRINT")),
-            Err(source) => return Err(Error::Transfer { op: "GET_OS_FINGERPRINT", source }),
-        };
-        postcard::from_bytes(&data).map_err(|e| Error::BadDeviceInfo(format!("OS fingerprint: {e} ({} bytes)", data.len())))
+        match r {
+            Ok(d) => Ok(d),
+            Err(TransferError::Stall) => Err(Error::Refused(op)),
+            Err(source) => Err(Error::Transfer { op, source }),
+        }
     }
 
     pub fn identify(&self) -> Result<()> {
@@ -150,9 +165,63 @@ pub fn decode_device_info(data: &[u8]) -> Result<DeviceInfo> {
     DeviceInfo::decode(data).map_err(|e| Error::BadDeviceInfo(format!("{e} ({} bytes)", data.len())))
 }
 
+/// How fast the receiver's crystal runs relative to the host's clock, in
+/// parts per million (positive = fast), from `(host seconds, counter)`
+/// readings in time order: the least-squares slope of device time against
+/// host time. The counter may wrap (it is a `u32` of microseconds); readings
+/// must be less than one wrap (~71 min) apart. `None` with fewer than two
+/// readings or no time span.
+pub fn clock_error_ppm(samples: &[(f64, u32)]) -> Option<f64> {
+    let (t0, first) = *samples.first()?;
+    let mut prev = first;
+    let mut dev_us = 0u64;
+    // Device seconds since the first reading, unwrapped.
+    let pts: Vec<(f64, f64)> = samples
+        .iter()
+        .map(|&(t, c)| {
+            dev_us += u64::from(c.wrapping_sub(prev));
+            prev = c;
+            (t - t0, dev_us as f64 / 1e6)
+        })
+        .collect();
+    let n = pts.len() as f64;
+    let mean_x = pts.iter().map(|p| p.0).sum::<f64>() / n;
+    let mean_y = pts.iter().map(|p| p.1).sum::<f64>() / n;
+    let sxx: f64 = pts.iter().map(|p| (p.0 - mean_x).powi(2)).sum();
+    let sxy: f64 = pts.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
+    (pts.len() >= 2 && sxx > 0.0).then(|| (sxy / sxx - 1.0) * 1e6)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Readings every 0.25 s from a crystal `ppm` fast, with ±0.4 ms of
+    /// alternating host-side timing jitter.
+    fn readings(ppm: f64, start: u32, secs: f64) -> Vec<(f64, u32)> {
+        (0..=(secs * 4.0) as u32)
+            .map(|i| {
+                let t = f64::from(i) * 0.25;
+                let jitter = if i % 2 == 0 { 0.0004 } else { -0.0004 };
+                let dev = (t * (1.0 + ppm / 1e6) * 1e6).round() as u64;
+                (t + jitter, start.wrapping_add(dev as u32))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clock_error_from_readings() {
+        for ppm in [0.0, 12.0, -35.0, 180.0, -900.0] {
+            let got = clock_error_ppm(&readings(ppm, 1000, 30.0)).unwrap();
+            assert!((got - ppm).abs() < 2.0, "{ppm} ppm measured as {got}");
+        }
+        // The counter wrapping mid-run changes nothing.
+        let got = clock_error_ppm(&readings(75.0, u32::MAX - 5_000_000, 30.0)).unwrap();
+        assert!((got - 75.0).abs() < 2.0, "wrapped: {got}");
+        assert_eq!(clock_error_ppm(&[]), None);
+        assert_eq!(clock_error_ppm(&[(0.0, 5)]), None);
+        assert_eq!(clock_error_ppm(&[(1.0, 5), (1.0, 9)]), None);
+    }
 
     #[test]
     fn device_info_roundtrip_and_garbage() {

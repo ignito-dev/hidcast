@@ -45,6 +45,9 @@ pub mod request {
     /// [`crate::os_detect::FINGERPRINT_MAX_LEN`] bytes), for collecting
     /// signatures to tune the OS classifier. **Dev firmware only**.
     pub const GET_OS_FINGERPRINT: u8 = 0x11;
+    /// IN: postcard-encoded [`super::ClockSample`], for measuring the board's
+    /// 32 MHz crystal against the host's clock. **Dev firmware only**.
+    pub const GET_CLOCK_SAMPLE: u8 = 0x12;
 }
 
 /// No longer used by the firmware (the 30 s plug-in window reopened on
@@ -231,6 +234,27 @@ impl ResetInfo {
 
 pub const DEVICE_INFO_MAX_LEN: usize = 64;
 
+/// One reading of the receiver's crystal-driven counter
+/// ([`request::GET_CLOCK_SAMPLE`]). The radio's carrier is synthesised from
+/// the same 32 MHz crystal, so the counter's rate error in ppm is the
+/// carrier's frequency error in ppm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockSample {
+    /// Free-running 1 MHz counter clocked from HFCLK (wraps after ~71 min).
+    pub micros: u32,
+    /// HFCLK was running from the crystal (not the internal RC oscillator)
+    /// when the sample was taken.
+    pub crystal: bool,
+}
+
+pub const CLOCK_SAMPLE_MAX_LEN: usize = 8;
+
+/// Bluetooth LE allows a transmitter's centre frequency to be off by at most
+/// 150 kHz (Core 5.4 Vol 6 Part A §3.1): about 61 ppm at 2.44 GHz.
+pub const BLE_MAX_CARRIER_OFFSET_KHZ: f64 = 150.0;
+/// Mid-band carrier used to turn a crystal error into a carrier offset.
+pub const BLE_MID_CARRIER_MHZ: f64 = 2440.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +323,14 @@ mod tests {
         let enc = postcard::to_slice(&info_os(Some(Flavor::Release), Some(TargetOs::MacOs)), &mut buf).unwrap();
         let old: OldInfo = postcard::from_bytes(enc).unwrap();
         assert_eq!(old.flavor, Some(Flavor::Release));
+    }
+
+    #[test]
+    fn clock_sample_fits() {
+        let mut buf = [0u8; CLOCK_SAMPLE_MAX_LEN];
+        let c = ClockSample { micros: u32::MAX, crystal: true };
+        let enc = postcard::to_slice(&c, &mut buf).unwrap();
+        assert_eq!(postcard::from_bytes::<ClockSample>(enc).unwrap(), c);
     }
 
     #[test]

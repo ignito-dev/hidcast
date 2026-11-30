@@ -22,6 +22,8 @@ macro_rules! dlog {
 mod ble;
 mod board;
 mod clock;
+#[cfg(feature = "test-mode")]
+mod clockcheck;
 mod cmd;
 mod keypage;
 mod led;
@@ -128,6 +130,8 @@ async fn main(spawner: Spawner) {
     spawner.spawn(cmd::link_failsafe().unwrap());
     #[cfg(feature = "test-mode")]
     spawner.spawn(test_mode::run().unwrap());
+    #[cfg(feature = "test-mode")]
+    clockcheck::start(p.TIMER2);
 
     interrupt::USBD.set_priority(APP_IRQ_PRIORITY);
     let driver = nrf_usb::Driver::new(p.USBD, Irqs, HardwareVbusDetect::new(Irqs));
