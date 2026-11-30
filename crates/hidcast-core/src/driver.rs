@@ -19,15 +19,28 @@
 //! rejections and owns the reconnect backoff, so every platform behaves the
 //! same. Time is a monotonic millisecond clock chosen by the platform.
 //!
-//! **Pacing.** Desired state (keyboard snapshot, consumer and system usages,
-//! mouse accumulator) is turned into frames only when [`Driver::next_frame`]
+//! **Pacing.** Input is turned into frames only when [`Driver::next_frame`]
 //! is called and the frame budget allows: a token bucket of
 //! [`DriverConfig::frame_burst`] frames refilled every
 //! [`DriverConfig::frame_interval_ms`]. iOS reports no completion for
 //! writes without response, so this budget (plus the platform's
-//! "can send" flag) is what keeps a backlog from building: bursts of key
-//! changes collapse into the newest snapshot and mouse motion stays in its
-//! accumulator until there's room, exactly like the desktop link.
+//! "can send" flag) is what keeps a backlog from building. What waits for
+//! it is treated like on the desktop link:
+//!
+//! - Key and button transitions are kept, in the order they were made
+//!   across keyboard, media keys and mouse buttons. A touch UI reports a tap
+//!   as down and up in one callback, long before the next frame can go out;
+//!   it still arrives as a press and a release. Only a full queue
+//!   ([`TransitionQueue`]) falls back to the final state of each interface,
+//!   which loses taps but never leaves a key held.
+//! - Mouse motion and scrolling add up in the accumulator until there's
+//!   room.
+//!
+//! None of it outlives the connection: input made while not connected is
+//! not replayed, a new session only asserts what is held at that moment.
+//!
+//! **Jobs and live input.** A chord, typing or macro job owns the keyboard,
+//! consumer and system reports while it runs (see [`Driver::key_down`]).
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -37,7 +50,7 @@ use hidcast_capture::layout::{Layout, LayoutError, Stroke};
 use hidcast_macros::{Macro, MacroError, Step};
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::frame::{KIND_HANDSHAKE, MAX_FRAME_LEN};
-use hidcast_proto::hid::{KeyboardReport, KeyboardState, MouseAccumulator};
+use hidcast_proto::hid::{KeyboardReport, KeyboardState, MouseAccumulator, Transition, TransitionQueue};
 use hidcast_proto::msg::{DeviceMsg, DeviceStatus, HEARTBEAT_INTERVAL_MS, HostMsg, NONCE_LEN, RejectReason, TargetOs};
 use hidcast_proto::session::{HostEndpoint, SessionError};
 
@@ -203,35 +216,16 @@ enum Phase {
     Closing,
 }
 
-#[derive(Default)]
-struct Desired {
-    kb: KeyboardReport,
-    consumer: u16,
-    system: u8,
-    kb_dirty: bool,
-    consumer_dirty: bool,
-    system_dirty: bool,
-    release_all: bool,
-    identify: bool,
-}
+/// Transitions kept while they wait for frame budget. A tap is two of them,
+/// so this is some seconds of fast typing into a stalled connection; beyond
+/// that the queue falls back to the final state.
+const QUEUE_LEN: usize = 64;
 
-impl Desired {
-    fn set_kb(&mut self, r: KeyboardReport) {
-        self.kb = r;
-        self.kb_dirty = true;
-    }
-    fn set_consumer(&mut self, u: u16) {
-        self.consumer = u;
-        self.consumer_dirty = true;
-    }
-    fn set_system(&mut self, u: u8) {
-        self.system = u;
-        self.system_dirty = true;
-    }
-    fn release_all(&mut self) {
-        *self = Desired { identify: self.identify, release_all: true, ..Default::default() };
-    }
-}
+/// Most reports moved from the mouse accumulator into the queue in one go.
+/// The accumulator keeps fewer button changes apart than this, so the limit
+/// only matters when one of them comes with more motion than a few reports
+/// carry; what is left then simply goes out after the queue.
+const MOUSE_SEAL_MAX: usize = 32;
 
 pub struct Driver {
     cfg: DriverConfig,
@@ -240,10 +234,19 @@ pub struct Driver {
     /// Plaintext handshake frames and replies: sent first, not paced.
     outbox: VecDeque<Vec<u8>>,
     events: VecDeque<Event>,
-    want: Desired,
-    /// Keys the user holds (interactive input), before the ⌘/Ctrl swap.
+    /// Transitions waiting for frame budget, oldest first. Only filled
+    /// during a session, and emptied when it ends.
+    out: TransitionQueue<QUEUE_LEN>,
+    release_all: bool,
+    identify: bool,
+    /// What the user holds (interactive input): keys before the ⌘/Ctrl
+    /// swap, and the consumer and system usage (0 = none). Tracked at all
+    /// times; sent only during a session and while no job runs.
     keys: KeyboardState,
+    consumer: u16,
+    system: u8,
     swap_ctrl_gui: bool,
+    /// Motion, and the button changes made after everything in `out`.
     mouse: MouseAccumulator,
     credit: u64,
     last_refill: u64,
@@ -269,8 +272,12 @@ impl Driver {
             phase: Phase::Disconnected,
             outbox: VecDeque::new(),
             events: VecDeque::new(),
-            want: Desired::default(),
+            out: TransitionQueue::new(),
+            release_all: false,
+            identify: false,
             keys: KeyboardState::new(),
+            consumer: 0,
+            system: 0,
             swap_ctrl_gui: false,
             mouse: MouseAccumulator::new(),
             credit: 0,
@@ -344,10 +351,13 @@ impl Driver {
         self.outbox.clear();
         self.mouse = MouseAccumulator::new();
         self.fail_jobs("the connection to the receiver was lost");
-        // Re-asserted after a reconnect (the receiver released everything
-        // when this session died), as on the desktop.
-        self.want.release_all = false;
-        self.want.identify = false;
+        // Nothing that was waiting to be sent is replayed in the next
+        // session. What the user still holds then is asserted afresh (the
+        // receiver released everything when this session died), as on the
+        // desktop.
+        self.out.reset();
+        self.release_all = false;
+        self.identify = false;
         if was_active {
             self.rejects = 0;
             self.backoff = self.cfg.backoff_min_ms;
@@ -462,20 +472,35 @@ impl Driver {
     // ------------------------------------------------------- user input ---
 
     /// The ⌘/Ctrl (GUI/Ctrl) swap for interactive keys (not for jobs, whose
-    /// keys are spelled out).
+    /// keys are spelled out). Keys held at the moment are sent again under
+    /// the new mapping; while a job runs, that happens when it ends.
     pub fn set_swap_ctrl_gui(&mut self, on: bool) {
         if self.swap_ctrl_gui != on {
             self.swap_ctrl_gui = on;
-            if self.keys.any_pressed() {
-                self.push_keys();
-            }
+            self.send_live();
         }
     }
 
+    /// A key the user pressed (interactive input).
+    ///
+    /// Every press and release reaches the target, in order, however
+    /// quickly they follow each other. Two exceptions:
+    ///
+    /// - With no session, only what is held is tracked, and asserted when a
+    ///   session starts. Taps made meanwhile are not replayed.
+    /// - While a chord, typing or macro job runs ([`is_busy`](Self::is_busy)),
+    ///   the job alone decides what the keyboard, consumer and system
+    ///   reports say: otherwise a held modifier would change the typed text,
+    ///   a key pressed at the wrong moment would replace one of the job's,
+    ///   and the job's releases would let go of keys the user still holds.
+    ///   What the user holds is tracked meanwhile and sent when the last job
+    ///   finishes, fails or is cancelled. A key pressed and released
+    ///   entirely during a job is therefore never sent.
     pub fn key_down(&mut self, k: HidKey) {
         self.key(k, true);
     }
 
+    /// A key the user let go of; see [`key_down`](Self::key_down).
     pub fn key_up(&mut self, k: HidKey) {
         self.key(k, false);
     }
@@ -483,31 +508,77 @@ impl Driver {
     fn key(&mut self, k: HidKey, down: bool) {
         match k {
             HidKey::Keyboard(u) => {
-                let changed = if down { self.keys.press(u) } else { self.keys.release(u) };
-                if changed {
-                    self.push_keys();
+                if down {
+                    self.keys.press(u);
+                } else {
+                    self.keys.release(u);
                 }
             }
+            // One usage at a time: a new one replaces the old, and only the
+            // release of the current one clears it.
             HidKey::Consumer(u) => {
                 if down {
-                    self.want.set_consumer(u);
-                } else if self.want.consumer == u {
-                    self.want.set_consumer(0);
+                    self.consumer = u;
+                } else if self.consumer == u {
+                    self.consumer = 0;
                 }
             }
             HidKey::System(u) => {
                 if down {
-                    self.want.set_system(u);
-                } else if self.want.system == u {
-                    self.want.set_system(0);
+                    self.system = u;
+                } else if self.system == u {
+                    self.system = 0;
                 }
             }
         }
+        self.send_live();
     }
 
-    fn push_keys(&mut self) {
+    /// The keyboard report for what the user holds.
+    fn live_keyboard(&self) -> KeyboardReport {
         let r = self.keys.report();
-        self.want.set_kb(if self.swap_ctrl_gui { r.swap_ctrl_gui() } else { r });
+        if self.swap_ctrl_gui { r.swap_ctrl_gui() } else { r }
+    }
+
+    /// Bring the target to what the user holds, unless a job owns the
+    /// reports or there is no session (then this runs again when the job
+    /// ends, or the session starts). A no-op for what the target holds
+    /// already.
+    fn send_live(&mut self) {
+        if self.phase != Phase::Active || !self.jobs.is_empty() {
+            return;
+        }
+        self.submit(Transition::Keyboard(self.live_keyboard()));
+        self.submit(Transition::Consumer(self.consumer));
+        self.submit(Transition::System(self.system));
+    }
+
+    /// Queue a keyboard, consumer or system transition for the target.
+    fn submit(&mut self, t: Transition) {
+        if !self.out.changes(&t) {
+            return;
+        }
+        // Mouse state normally waits in the accumulator until the queue is
+        // empty. A button that changed before this transition has to stay
+        // ahead of it, though (a click into a text field and then a letter,
+        // a Ctrl+click whose Ctrl comes up right after): those reports join
+        // the queue first. Plain motion has no such place and keeps adding
+        // up.
+        for _ in 0..MOUSE_SEAL_MAX {
+            if !self.mouse.has_button_change() {
+                break;
+            }
+            let Some(r) = self.mouse.take() else { break };
+            self.out.push(Transition::Mouse(r));
+        }
+        self.out.push(t);
+    }
+
+    /// Tell the target to release everything, ahead of anything else. What
+    /// was queued for it is dropped.
+    fn release_target(&mut self) {
+        self.out.reset();
+        self.release_all = true;
     }
 
     /// Relative pointer motion (target pixels / mickeys).
@@ -517,9 +588,19 @@ impl Driver {
         }
     }
 
-    /// `mask`: [`hidcast_proto::hid::button`] bits.
+    /// `mask`: [`hidcast_proto::hid::button`] bits. Like keys, every press
+    /// and release during a session reaches the target, in order with the
+    /// keys around it.
     pub fn mouse_button(&mut self, mask: u8, down: bool) {
-        self.mouse.set_button(mask, down);
+        if self.is_active() {
+            self.mouse.set_button(mask, down);
+            return;
+        }
+        // No session: clicks made now must not be replayed later. Keep only
+        // what is held, to assert once a session is up.
+        let held = if down { self.mouse.buttons() | mask } else { self.mouse.buttons() & !mask };
+        self.mouse = MouseAccumulator::new();
+        self.mouse.set_button(held, true);
     }
 
     /// Scroll in detents: `wheel` > 0 away from the user, `pan` > 0 right.
@@ -533,13 +614,15 @@ impl Driver {
     /// else). Also forgets locally held keys and buttons.
     pub fn release_all(&mut self) {
         self.keys.clear();
+        self.consumer = 0;
+        self.system = 0;
         self.mouse = MouseAccumulator::new();
-        self.want.release_all();
+        self.release_target();
     }
 
     /// Blink the receiver's LED.
     pub fn identify(&mut self) {
-        self.want.identify = true;
+        self.identify = true;
     }
 
     /// Cancel jobs, send `ReleaseAll`, then ask the platform to close
@@ -628,10 +711,9 @@ impl Driver {
     fn became_active(&mut self, now: u64) {
         self.phase = Phase::Active;
         self.was_active = true;
-        let w = &mut self.want;
-        w.kb_dirty = !w.kb.is_empty();
-        w.consumer_dirty = w.consumer != 0;
-        w.system_dirty = w.system != 0;
+        // The target holds nothing yet: assert what the user holds now.
+        self.out.reset();
+        self.send_live();
         self.last_send = now;
         self.events.push_back(Event::Active);
     }
@@ -655,25 +737,24 @@ impl Driver {
         }
     }
 
-    /// Highest priority first, like the desktop link.
+    /// Highest priority first, like the desktop link. Queued transitions go
+    /// before a job's `Sync` (which vouches for them) and before the mouse
+    /// accumulator (whose state is newer than anything queued).
     fn pick(&mut self, now: u64) -> Option<HostMsg> {
-        let w = &mut self.want;
-        Some(if w.release_all {
-            w.release_all = false;
+        Some(if self.release_all {
+            self.release_all = false;
             HostMsg::ReleaseAll
-        } else if w.kb_dirty {
-            w.kb_dirty = false;
-            HostMsg::Keyboard(w.kb)
-        } else if w.consumer_dirty {
-            w.consumer_dirty = false;
-            HostMsg::Consumer(w.consumer)
-        } else if w.system_dirty {
-            w.system_dirty = false;
-            HostMsg::System(w.system)
+        } else if let Some(t) = self.out.pop() {
+            match t {
+                Transition::Keyboard(r) => HostMsg::Keyboard(r),
+                Transition::Consumer(u) => HostMsg::Consumer(u),
+                Transition::System(u) => HostMsg::System(u),
+                Transition::Mouse(m) => HostMsg::Mouse(m),
+            }
         } else if let Some(n) = self.sync_request.take() {
             HostMsg::Sync(n)
-        } else if w.identify {
-            w.identify = false;
+        } else if self.identify {
+            self.identify = false;
             HostMsg::Identify
         } else if let Some(m) = self.mouse.take() {
             HostMsg::Mouse(m)
@@ -736,13 +817,14 @@ impl Driver {
                 let id = job.id;
                 self.jobs.pop_front();
                 self.events.push_back(Event::JobDone { job: id, outcome: JobOutcome::Done });
+                self.send_live();
                 continue;
             };
             match op {
-                Op::Kb(r) => self.want.set_kb(r),
-                Op::Consumer(u) => self.want.set_consumer(u),
-                Op::System(u) => self.want.set_system(u),
-                Op::ReleaseAll => self.want.release_all(),
+                Op::Kb(r) => self.submit(Transition::Keyboard(r)),
+                Op::Consumer(u) => self.submit(Transition::Consumer(u)),
+                Op::System(u) => self.submit(Transition::System(u)),
+                Op::ReleaseAll => self.release_target(),
                 Op::Sync => {
                     let id = self.sync_next;
                     self.sync_next = self.sync_next.wrapping_add(1);
@@ -758,24 +840,25 @@ impl Driver {
         }
     }
 
+    /// The running job failed or was cancelled: some of its keys may be
+    /// down, so the target releases everything; then, unless another job is
+    /// waiting, what the user holds is pressed again.
     fn fail_front(&mut self, outcome: JobOutcome) {
         if let Some(j) = self.jobs.pop_front() {
             self.sync_request = None;
-            self.want.release_all();
+            self.release_target();
             self.events.push_back(Event::JobDone { job: j.id, outcome });
+            self.send_live();
         }
     }
 
+    /// The connection is gone. Whatever the jobs held goes with it: the
+    /// next session asserts only what the user holds.
     fn fail_jobs(&mut self, why: &str) {
-        let had = !self.jobs.is_empty();
         for j in self.jobs.drain(..) {
             self.events.push_back(Event::JobDone { job: j.id, outcome: JobOutcome::Failed(why.to_string()) });
         }
         self.sync_request = None;
-        if had {
-            // Whatever the job held must not be re-asserted on reconnect.
-            self.want.release_all();
-        }
     }
 }
 

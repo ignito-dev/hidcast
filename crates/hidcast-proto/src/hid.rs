@@ -239,55 +239,27 @@ impl MouseReport {
     }
 }
 
-/// Accumulates motion between sends (host-side coalescing) and keeps the
-/// remainder when a single report can't carry it all.
+/// Motion and button state waiting to go out as one or more reports.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct MouseAccumulator {
+struct PendingMouse {
     buttons: u8,
-    buttons_dirty: bool,
     dx: i32,
     dy: i32,
     wheel: i32,
     pan: i32,
 }
 
-impl MouseAccumulator {
-    pub const fn new() -> Self {
-        Self { buttons: 0, buttons_dirty: false, dx: 0, dy: 0, wheel: 0, pan: 0 }
+impl PendingMouse {
+    const fn new(buttons: u8) -> Self {
+        Self { buttons, dx: 0, dy: 0, wheel: 0, pan: 0 }
     }
 
-    pub fn add_motion(&mut self, dx: i32, dy: i32) {
-        self.dx = self.dx.saturating_add(dx);
-        self.dy = self.dy.saturating_add(dy);
+    fn has_motion(&self) -> bool {
+        self.dx != 0 || self.dy != 0 || self.wheel != 0 || self.pan != 0
     }
 
-    pub fn add_scroll(&mut self, wheel: i32, pan: i32) {
-        self.wheel = self.wheel.saturating_add(wheel);
-        self.pan = self.pan.saturating_add(pan);
-    }
-
-    pub fn set_button(&mut self, mask: u8, down: bool) {
-        let new = if down { self.buttons | mask } else { self.buttons & !mask };
-        if new != self.buttons {
-            self.buttons = new;
-            self.buttons_dirty = true;
-        }
-    }
-
-    pub fn buttons(&self) -> u8 {
-        self.buttons
-    }
-
-    pub fn is_pending(&self) -> bool {
-        self.buttons_dirty || self.dx != 0 || self.dy != 0 || self.wheel != 0 || self.pan != 0
-    }
-
-    /// Take a report if anything is pending. Motion beyond the report's range
-    /// stays queued for the next call.
-    pub fn take(&mut self) -> Option<MouseReport> {
-        if !self.is_pending() {
-            return None;
-        }
+    /// One report's worth. Motion beyond a report's range stays behind.
+    fn take(&mut self) -> MouseReport {
         fn take16(v: &mut i32) -> i16 {
             let c = (*v).clamp(i16::MIN as i32 + 1, i16::MAX as i32);
             *v -= c;
@@ -298,14 +270,106 @@ impl MouseAccumulator {
             *v -= c;
             c as i8
         }
-        self.buttons_dirty = false;
-        Some(MouseReport {
+        MouseReport {
             buttons: self.buttons,
             dx: take16(&mut self.dx),
             dy: take16(&mut self.dy),
             wheel: take8(&mut self.wheel),
             pan: take8(&mut self.pan),
-        })
+        }
+    }
+}
+
+/// Button changes [`MouseAccumulator`] keeps apart while nothing is sent.
+const SEALED_MOUSE_REPORTS: usize = 16;
+
+/// Accumulates mouse state between sends (host-side coalescing).
+///
+/// Motion adds up for as long as nothing is sent, so a slow link gets one
+/// larger move instead of a backlog, and what a single report can't carry
+/// stays for the next one.
+///
+/// Button changes must not add up the same way: a press and its release
+/// would cancel out and the target would never see the click. So when a
+/// button changes back while its previous change is still unsent, the
+/// pending report is sealed (kept as it is, with the motion made up to that
+/// point) and a new one is started. [`take`](Self::take) hands out sealed
+/// reports first, oldest first. Changes of *different* buttons still share
+/// one report.
+#[derive(Clone, Debug, Default)]
+pub struct MouseAccumulator {
+    /// Reports closed by a later button change, oldest first.
+    sealed: heapless::Deque<PendingMouse, SEALED_MOUSE_REPORTS>,
+    /// The report still being added to. Its `buttons` are the current state.
+    open: PendingMouse,
+    /// Buttons whose state in `open` no report has carried yet.
+    changed: u8,
+}
+
+impl MouseAccumulator {
+    pub const fn new() -> Self {
+        Self { sealed: heapless::Deque::new(), open: PendingMouse::new(0), changed: 0 }
+    }
+
+    pub fn add_motion(&mut self, dx: i32, dy: i32) {
+        self.open.dx = self.open.dx.saturating_add(dx);
+        self.open.dy = self.open.dy.saturating_add(dy);
+    }
+
+    pub fn add_scroll(&mut self, wheel: i32, pan: i32) {
+        self.open.wheel = self.open.wheel.saturating_add(wheel);
+        self.open.pan = self.open.pan.saturating_add(pan);
+    }
+
+    pub fn set_button(&mut self, mask: u8, down: bool) {
+        let new = if down { self.open.buttons | mask } else { self.open.buttons & !mask };
+        let toggled = new ^ self.open.buttons;
+        if toggled == 0 {
+            return;
+        }
+        // Undoing a change the target hasn't seen would erase it: seal that
+        // report first. With no room left the newest state replaces the
+        // pending one instead, so an edge is lost but no button stays held.
+        if toggled & self.changed != 0 && self.sealed.push_back(self.open).is_ok() {
+            self.open = PendingMouse::new(new);
+            self.changed = toggled;
+        } else {
+            self.open.buttons = new;
+            self.changed |= toggled;
+        }
+    }
+
+    /// The buttons held now (the state after everything pending).
+    pub fn buttons(&self) -> u8 {
+        self.open.buttons
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.has_button_change() || self.open.has_motion()
+    }
+
+    /// A button change is waiting, not just motion. Unlike motion it has a
+    /// place in the order of other input: a click made before a key press
+    /// must reach the target before it.
+    pub fn has_button_change(&self) -> bool {
+        !self.sealed.is_empty() || self.changed != 0
+    }
+
+    /// Take a report if anything is pending. Motion beyond the report's range
+    /// stays queued for the next call.
+    pub fn take(&mut self) -> Option<MouseReport> {
+        if let Some(first) = self.sealed.front_mut() {
+            let r = first.take();
+            if !first.has_motion() {
+                self.sealed.pop_front();
+            }
+            return Some(r);
+        }
+        if !self.is_pending() {
+            return None;
+        }
+        self.changed = 0;
+        Some(self.open.take())
     }
 
     /// Drop all motion and release all buttons (returns the release report).
@@ -313,6 +377,157 @@ impl MouseAccumulator {
         *self = Self::new();
         MouseReport::default()
     }
+}
+
+/// One discrete change of input state on its way to the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transition {
+    Keyboard(KeyboardReport),
+    /// Consumer usage now held (0 = none).
+    Consumer(u16),
+    /// System Control usage now held (0 = none).
+    System(u8),
+    /// A mouse report that carries a button change (and the motion made
+    /// before it).
+    Mouse(MouseReport),
+}
+
+/// Key and button transitions waiting to be sent, in the order they were
+/// made (host side).
+///
+/// Motion can be added up while the link is busy; a press or a release
+/// can't: merged with the next change, a quick tap would never reach the
+/// target. So every change of the keyboard snapshot, the consumer usage and
+/// the system usage is queued, and so are the mouse reports that carry a
+/// button change when they have to keep their place among the others
+/// ([`MouseAccumulator::has_button_change`]).
+///
+/// A value equal to the one the target ends up with anyway is dropped.
+/// When all `N` places are taken the queue falls back to where each
+/// interface ends up: the transitions in between are lost, but never the
+/// final state, so nothing stays held.
+#[derive(Clone, Debug)]
+pub struct TransitionQueue<const N: usize> {
+    q: heapless::Deque<Transition, N>,
+    /// What the target holds once everything queued has been sent.
+    kb: KeyboardReport,
+    consumer: u16,
+    system: u8,
+}
+
+impl<const N: usize> Default for TransitionQueue<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> TransitionQueue<N> {
+    pub const fn new() -> Self {
+        // After falling back: one place per interface, plus the new entry.
+        const { assert!(N >= 5) };
+        Self { q: heapless::Deque::new(), kb: KeyboardReport::EMPTY, consumer: 0, system: 0 }
+    }
+
+    /// Would [`push`](Self::push) queue `t`, or does the target end up in
+    /// that state anyway?
+    pub fn changes(&self, t: &Transition) -> bool {
+        match *t {
+            Transition::Keyboard(r) => r != self.kb,
+            Transition::Consumer(u) => u != self.consumer,
+            Transition::System(u) => u != self.system,
+            Transition::Mouse(_) => true,
+        }
+    }
+
+    pub fn push(&mut self, t: Transition) {
+        if !self.changes(&t) {
+            return;
+        }
+        // Motion split over several reports, or taken at different times
+        // with nothing queued in between: one report again if it fits.
+        if let (Transition::Mouse(m), Some(Transition::Mouse(last))) = (&t, self.q.back_mut())
+            && last.buttons == m.buttons
+            && let Some(sum) = add_motion(last, m)
+        {
+            *last = sum;
+            return;
+        }
+        if self.q.is_full() {
+            self.fall_back();
+        }
+        let _ = self.q.push_back(t);
+        match t {
+            Transition::Keyboard(r) => self.kb = r,
+            Transition::Consumer(u) => self.consumer = u,
+            Transition::System(u) => self.system = u,
+            Transition::Mouse(_) => {}
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<Transition> {
+        self.q.pop_front()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.q.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.q.len()
+    }
+
+    /// The target holds nothing (it was told to release everything, or a new
+    /// session starts): forget what is queued.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Replace everything queued with the state each interface ends in.
+    fn fall_back(&mut self) {
+        let (mut kb, mut consumer, mut system) = (false, false, false);
+        let mut mouse: Option<MouseReport> = None;
+        while let Some(t) = self.q.pop_front() {
+            match t {
+                Transition::Keyboard(_) => kb = true,
+                Transition::Consumer(_) => consumer = true,
+                Transition::System(_) => system = true,
+                Transition::Mouse(m) => {
+                    mouse = Some(match mouse {
+                        Some(sum) => MouseReport {
+                            buttons: m.buttons,
+                            dx: sum.dx.saturating_add(m.dx).max(-i16::MAX),
+                            dy: sum.dy.saturating_add(m.dy).max(-i16::MAX),
+                            wheel: sum.wheel.saturating_add(m.wheel).max(-i8::MAX),
+                            pan: sum.pan.saturating_add(m.pan).max(-i8::MAX),
+                        },
+                        None => m,
+                    })
+                }
+            }
+        }
+        let ends = [
+            kb.then_some(Transition::Keyboard(self.kb)),
+            consumer.then_some(Transition::Consumer(self.consumer)),
+            system.then_some(Transition::System(self.system)),
+            mouse.map(Transition::Mouse),
+        ];
+        for t in ends.into_iter().flatten() {
+            let _ = self.q.push_back(t);
+        }
+    }
+}
+
+/// `a` followed by `b` as one report, if the motion fits the range reports
+/// use on the wire (symmetric: the most negative value is left out, as in
+/// [`MouseAccumulator::take`]).
+fn add_motion(a: &MouseReport, b: &MouseReport) -> Option<MouseReport> {
+    Some(MouseReport {
+        buttons: b.buttons,
+        dx: a.dx.checked_add(b.dx).filter(|v| *v != i16::MIN)?,
+        dy: a.dy.checked_add(b.dy).filter(|v| *v != i16::MIN)?,
+        wheel: a.wheel.checked_add(b.wheel).filter(|v| *v != i8::MIN)?,
+        pan: a.pan.checked_add(b.pan).filter(|v| *v != i8::MIN)?,
+    })
 }
 
 #[cfg(test)]
@@ -390,6 +605,192 @@ mod tests {
         assert!(m.take().is_none());
         m.set_button(button::LEFT, false);
         assert_eq!(m.take().unwrap().buttons, 0);
+    }
+
+    fn mouse(buttons: u8, dx: i16) -> MouseReport {
+        MouseReport { buttons, dx, ..Default::default() }
+    }
+
+    fn drain(m: &mut MouseAccumulator) -> std::vec::Vec<MouseReport> {
+        core::iter::from_fn(|| m.take()).collect()
+    }
+
+    #[test]
+    fn click_between_two_sends_keeps_both_edges() {
+        let mut m = MouseAccumulator::new();
+        m.add_motion(5, 0);
+        m.set_button(button::LEFT, true);
+        m.add_motion(7, 0);
+        m.set_button(button::LEFT, false);
+        m.add_motion(1, 0);
+        assert!(m.has_button_change());
+        assert_eq!(m.buttons(), 0);
+        // The press with the motion up to the release, then the release.
+        assert_eq!(drain(&mut m), [mouse(button::LEFT, 12), mouse(0, 1)]);
+        assert!(!m.is_pending());
+
+        // A double click.
+        for down in [true, false, true, false] {
+            m.set_button(button::LEFT, down);
+        }
+        assert_eq!(drain(&mut m), [mouse(button::LEFT, 0), mouse(0, 0), mouse(button::LEFT, 0), mouse(0, 0)]);
+    }
+
+    #[test]
+    fn changes_of_different_buttons_share_a_report() {
+        let mut m = MouseAccumulator::new();
+        m.set_button(button::LEFT, true);
+        m.set_button(button::RIGHT, true);
+        assert_eq!(drain(&mut m), [mouse(button::LEFT | button::RIGHT, 0)]);
+        // The target has seen both presses, so the releases are new changes.
+        m.set_button(button::LEFT, false);
+        m.set_button(button::RIGHT, false);
+        assert_eq!(drain(&mut m), [mouse(0, 0)]);
+        // Right goes down and up while left's press is still waiting.
+        m.set_button(button::LEFT, true);
+        m.set_button(button::RIGHT, true);
+        m.set_button(button::RIGHT, false);
+        assert_eq!(drain(&mut m), [mouse(button::LEFT | button::RIGHT, 0), mouse(button::LEFT, 0)]);
+    }
+
+    #[test]
+    fn motion_alone_is_not_a_button_change() {
+        let mut m = MouseAccumulator::new();
+        m.add_motion(3, 0);
+        m.add_scroll(1, 0);
+        assert!(m.is_pending());
+        assert!(!m.has_button_change());
+        // A sealed report with more motion than one report carries keeps its
+        // place ahead of the release.
+        m.set_button(button::LEFT, true);
+        m.add_motion(40_000, 0);
+        m.set_button(button::LEFT, false);
+        let got = drain(&mut m);
+        assert_eq!(got.iter().map(|r| r.buttons).collect::<std::vec::Vec<_>>(), [button::LEFT, button::LEFT, 0]);
+        assert_eq!(got.iter().map(|r| r.dx as i32).sum::<i32>(), 40_003);
+        assert_eq!(got[0].wheel, 1);
+    }
+
+    #[test]
+    fn more_clicks_than_fit_never_leave_a_button_held() {
+        let mut m = MouseAccumulator::new();
+        for _ in 0..100 {
+            m.set_button(button::LEFT, true);
+            m.set_button(button::LEFT, false);
+        }
+        m.set_button(button::RIGHT, true);
+        assert_eq!(m.buttons(), button::RIGHT);
+        let got = drain(&mut m);
+        assert!(got.len() <= SEALED_MOUSE_REPORTS + 1, "{} reports", got.len());
+        assert_eq!(got.last().unwrap().buttons, button::RIGHT);
+        // Reset drops what is sealed too.
+        m.set_button(button::RIGHT, false);
+        m.set_button(button::RIGHT, true);
+        m.reset();
+        assert!(!m.is_pending());
+        assert_eq!(m.buttons(), 0);
+    }
+
+    fn key(u: u8) -> Transition {
+        Transition::Keyboard(KeyboardReport { modifiers: 0, keys: [u, 0, 0, 0, 0, 0] })
+    }
+
+    const KEYS_UP: Transition = Transition::Keyboard(KeyboardReport::EMPTY);
+
+    fn drain_queue<const N: usize>(q: &mut TransitionQueue<N>) -> std::vec::Vec<Transition> {
+        core::iter::from_fn(|| q.pop()).collect()
+    }
+
+    #[test]
+    fn transitions_keep_their_order_across_interfaces() {
+        let mut q = TransitionQueue::<16>::new();
+        let all = [
+            key(4),
+            KEYS_UP,
+            Transition::Mouse(mouse(button::LEFT, 0)),
+            Transition::Mouse(mouse(0, 0)),
+            Transition::Consumer(0xE9),
+            Transition::Consumer(0),
+            key(5),
+            KEYS_UP,
+            key(5),
+            Transition::System(0x82),
+            KEYS_UP,
+            Transition::System(0),
+        ];
+        for t in all {
+            q.push(t);
+        }
+        assert_eq!(q.len(), all.len());
+        assert_eq!(drain_queue(&mut q), all);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn state_the_target_ends_up_with_anyway_is_not_queued() {
+        let mut q = TransitionQueue::<16>::new();
+        // Nothing is held to begin with.
+        for t in [KEYS_UP, Transition::Consumer(0), Transition::System(0)] {
+            assert!(!q.changes(&t));
+            q.push(t);
+        }
+        assert!(q.is_empty());
+        q.push(key(4));
+        q.push(key(4));
+        assert_eq!(drain_queue(&mut q), [key(4)]);
+        // Sent or not, the last value pushed is what the target ends up with.
+        q.push(key(4));
+        assert!(q.is_empty());
+        // After a reset the target holds nothing again.
+        q.reset();
+        q.push(key(4));
+        assert_eq!(drain_queue(&mut q), [key(4)]);
+    }
+
+    #[test]
+    fn mouse_reports_with_the_same_buttons_merge_when_adjacent() {
+        let mut q = TransitionQueue::<16>::new();
+        q.push(Transition::Mouse(mouse(button::LEFT, 10)));
+        q.push(Transition::Mouse(mouse(button::LEFT, 5)));
+        q.push(Transition::Mouse(mouse(0, 1)));
+        q.push(key(4));
+        q.push(Transition::Mouse(mouse(0, 2)));
+        // Too much for one report: kept apart.
+        q.push(Transition::Mouse(mouse(0, i16::MAX)));
+        assert_eq!(
+            drain_queue(&mut q),
+            [
+                Transition::Mouse(mouse(button::LEFT, 15)),
+                Transition::Mouse(mouse(0, 1)),
+                key(4),
+                Transition::Mouse(mouse(0, 2)),
+                Transition::Mouse(mouse(0, i16::MAX)),
+            ]
+        );
+    }
+
+    #[test]
+    fn full_queue_falls_back_to_the_final_state() {
+        let mut q = TransitionQueue::<8>::new();
+        q.push(Transition::Consumer(0xE9));
+        q.push(Transition::Mouse(mouse(button::LEFT, 3)));
+        for _ in 0..40 {
+            q.push(key(4));
+            q.push(KEYS_UP);
+            assert!(q.len() <= 8);
+        }
+        q.push(key(5));
+        q.push(Transition::Mouse(mouse(0, 4)));
+        q.push(Transition::Consumer(0));
+        q.push(KEYS_UP);
+        let got = drain_queue(&mut q);
+        // Whatever was dropped on the way, every interface ends released.
+        let last = |f: fn(&Transition) -> bool| got.iter().rev().find(|t| f(t)).copied();
+        assert_eq!(last(|t| matches!(t, Transition::Keyboard(_))), Some(KEYS_UP));
+        assert_eq!(last(|t| matches!(t, Transition::Consumer(_))), Some(Transition::Consumer(0)));
+        assert_eq!(last(|t| matches!(t, Transition::Mouse(_))), Some(Transition::Mouse(mouse(0, 4))));
+        // The press the target was owed before the overflow still arrives.
+        assert!(got.contains(&Transition::Mouse(mouse(button::LEFT, 3))), "{got:?}");
     }
 
     #[test]
