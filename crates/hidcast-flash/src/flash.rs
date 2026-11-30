@@ -1,5 +1,9 @@
 //! Putting firmware on a board: the [`Flasher`] trait and its UF2 and Nordic
-//! DFU implementations, plus helpers to wait for the result to enumerate.
+//! DFU implementations.
+//!
+//! Waiting for the written board to come back is left to the caller: with
+//! more than one receiver on the same computer, only the caller knows which
+//! one it wrote (see `hidcast-app`'s `controller::local`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,7 +12,7 @@ use std::time::{Duration, Instant};
 use hidcast_proto::board::{BoardProfile, Bootloader, UF2_FAMILY_NRF52840};
 use hidcast_proto::keypage::KeyPage;
 
-use crate::detect::{self, HidcastUsb, Uf2Drive};
+use crate::detect::Uf2Drive;
 use crate::dfu::{DfuConnection, DfuProgress};
 use crate::error::{Error, Result};
 use crate::image::FlashImage;
@@ -41,20 +45,35 @@ impl Mode {
 /// Progress events for UIs.
 #[derive(Clone, Debug)]
 pub enum Progress {
-    /// Bytes handed to the OS / bootloader so far.
+    /// Bytes handed to the OS / bootloader so far. Sent once with `done: 0`
+    /// before the first byte goes out.
     Writing { done: usize, total: usize },
     /// The bootloader reset before we finished closing the file (normal).
     BootloaderReset,
     WaitingForDriveToVanish,
-    WaitingForReceiver,
-    ReceiverFound { serial: Option<String> },
     Dfu(DfuProgress),
+}
+
+/// How a finished flash ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    /// The bootloader took the image: it acknowledged the last step (DFU),
+    /// or restarted once it had the last block (UF2).
+    Confirmed,
+    /// Everything was sent and checked, but the bootloader's answer to the
+    /// last step never came. It normally resets right then, so this is
+    /// usually a success; it is known only once the application shows up.
+    Unconfirmed,
 }
 
 pub trait Flasher {
     fn profile(&self) -> &'static BoardProfile;
     /// Write `firmware` (already validated against the profile) in `mode`.
-    fn flash(&mut self, firmware: &FlashImage, mode: &Mode, progress: &mut dyn FnMut(Progress)) -> Result<()>;
+    ///
+    /// Every [`Progress`] event means data is going to the board. An error
+    /// returned before the first one therefore left the board as it was;
+    /// after it, the board may hold any part of the image, the key included.
+    fn flash(&mut self, firmware: &FlashImage, mode: &Mode, progress: &mut dyn FnMut(Progress)) -> Result<Activation>;
 }
 
 /// Assemble the image for `mode`, validating the firmware first. For
@@ -116,14 +135,25 @@ fn drive_present(root: &Path) -> bool {
 /// drive disappears right afterwards: the bootloader resets as soon as it has
 /// received the last block, often before the OS finishes closing the file.
 /// Returns `true` if such a reset was observed.
+///
+/// That holds only for an error at the very end. The bootloader cannot have
+/// the last block before the OS was handed it, so a drive that goes away
+/// earlier (or was gone before the file could be created) was unplugged, and
+/// that is an error.
 pub fn write_uf2_to_drive(root: &Path, data: &[u8], progress: &mut dyn FnMut(Progress)) -> Result<bool> {
     let path: PathBuf = root.join(UF2_FILE_NAME);
     let total = data.len();
+    let mut f = std::fs::File::create(&path).map_err(|e| Error::io(&path, e))?;
+    // From here the board may have part of the image, also when the very
+    // first write fails half-way.
+    progress(Progress::Writing { done: 0, total });
+    let mut done = 0;
+    // Set once the OS has been offered every byte.
+    let mut all_offered = false;
     let res: std::io::Result<()> = (|| {
-        let mut f = std::fs::File::create(&path)?;
-        let mut done = 0;
         // 64 blocks (32 KiB) per write so progress moves.
         for chunk in data.chunks(64 * uf2::BLOCK_SIZE) {
+            all_offered = done + chunk.len() == total;
             f.write_all(chunk)?;
             done += chunk.len();
             progress(Progress::Writing { done, total });
@@ -134,6 +164,7 @@ pub fn write_uf2_to_drive(root: &Path, data: &[u8], progress: &mut dyn FnMut(Pro
     })();
     match res {
         Ok(()) => Ok(false),
+        Err(e) if !all_offered => Err(Error::io(path, e)),
         Err(e) => {
             // Give the OS a moment to notice the unmount.
             let t0 = Instant::now();
@@ -167,14 +198,15 @@ impl Flasher for Uf2Flasher {
         self.profile
     }
 
-    fn flash(&mut self, firmware: &FlashImage, mode: &Mode, progress: &mut dyn FnMut(Progress)) -> Result<()> {
+    fn flash(&mut self, firmware: &FlashImage, mode: &Mode, progress: &mut dyn FnMut(Progress)) -> Result<Activation> {
         let data = build_uf2(firmware, self.profile, mode, self.family)?;
         let reset_seen = write_uf2_to_drive(&self.drive.root, &data, progress)?;
         if !reset_seen {
             progress(Progress::WaitingForDriveToVanish);
             wait_drive_gone(&self.drive.root, self.vanish_timeout)?;
         }
-        Ok(())
+        // The bootloader restarts only once it has every block.
+        Ok(Activation::Confirmed)
     }
 }
 
@@ -207,7 +239,7 @@ impl Flasher for NordicDfuFlasher {
         self.profile
     }
 
-    fn flash(&mut self, firmware: &FlashImage, mode: &Mode, progress: &mut dyn FnMut(Progress)) -> Result<()> {
+    fn flash(&mut self, firmware: &FlashImage, mode: &Mode, progress: &mut dyn FnMut(Progress)) -> Result<Activation> {
         match mode {
             // The DFU bootloader replaces the whole application bank, so we
             // can't preserve a key page we don't know. Updates over DFU must
@@ -228,45 +260,6 @@ impl Flasher for NordicDfuFlasher {
         let payload = Self::dfu_payload(firmware, self.profile, mode)?;
         let mut conn = DfuConnection::open_serial(&self.port_name)?;
         conn.flash(&payload, &mut |p| progress(Progress::Dfu(p)))
-    }
-}
-
-/// Wait for a HIDCast receiver to enumerate. With `serial`, wait for that one.
-pub fn wait_for_receiver(
-    serial: Option<&str>,
-    timeout: Duration,
-    progress: &mut dyn FnMut(Progress),
-) -> Result<HidcastUsb> {
-    progress(Progress::WaitingForReceiver);
-    let t0 = Instant::now();
-    loop {
-        let found = detect::find_hidcast_devices().into_iter().find(|d| serial.is_none() || d.serial_number() == serial);
-        if let Some(d) = found {
-            progress(Progress::ReceiverFound { serial: d.serial_number().map(str::to_owned) });
-            return Ok(d);
-        }
-        if t0.elapsed() > timeout {
-            return Err(Error::Timeout { what: "the HIDCast receiver to enumerate on USB", secs: timeout.as_secs() });
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-}
-
-/// Wait for a UF2 drive (optionally with a given profile) to be mounted,
-/// e.g. after sending ENTER_BOOTLOADER.
-pub fn wait_for_uf2_drive(profile: Option<&BoardProfile>, timeout: Duration) -> Result<Uf2Drive> {
-    let t0 = Instant::now();
-    loop {
-        if let Some(d) = detect::find_uf2_drives()
-            .into_iter()
-            .find(|d| profile.is_none_or(|p| d.profile.is_some_and(|dp| dp.name == p.name)))
-        {
-            return Ok(d);
-        }
-        if t0.elapsed() > timeout {
-            return Err(Error::Timeout { what: "the UF2 bootloader drive to mount", secs: timeout.as_secs() });
-        }
-        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -323,15 +316,32 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("INFO_UF2.TXT"), "UF2 Bootloader 0.6.0\nBoard-ID: nRF52840-nicenano\n").unwrap();
         let data = build_uf2(&fw(), &NICENANO, &Mode::Update, None).unwrap();
-        let mut events = 0;
-        assert!(!write_uf2_to_drive(&dir, &data, &mut |_| events += 1).unwrap());
-        assert!(events > 0);
+        let mut events = vec![];
+        assert!(!write_uf2_to_drive(&dir, &data, &mut |p| events.push(p)).unwrap());
+        assert!(matches!(events.first(), Some(Progress::Writing { done: 0, .. })), "announced before the first byte");
+        assert!(matches!(events.last(), Some(Progress::Writing { done, total }) if done == total));
         assert_eq!(std::fs::read(dir.join(UF2_FILE_NAME)).unwrap(), data);
-        let drive = detect::probe_uf2_drive(&dir).unwrap();
+        let drive = crate::detect::probe_uf2_drive(&dir).unwrap();
         assert_eq!(drive.profile.unwrap().name, "nicenano");
         std::fs::remove_file(dir.join("INFO_UF2.TXT")).unwrap();
         wait_drive_gone(&dir, Duration::from_secs(1)).unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An error with no progress event before it means nothing was sent:
+    /// callers undo their bookkeeping (a saved key) on exactly that.
+    #[test]
+    fn errors_before_any_write_report_no_progress() {
+        let root = std::env::temp_dir().join(format!("hidcast-no-such-drive-{}", std::process::id()));
+        let drive = Uf2Drive { root, info: Default::default(), profile: Some(&NICENANO) };
+        let mut f = Uf2Flasher::new(drive, &NICENANO).unwrap();
+        let mut events = 0;
+        // The drive is gone: the file can't even be created.
+        assert!(f.flash(&fw(), &Mode::Update, &mut |_| events += 1).is_err());
+        // The firmware does not fit the board: refused before any I/O.
+        let bad = FlashImage::from_bin(&[0; 16], 0x1000).unwrap();
+        assert!(f.flash(&bad, &Mode::Update, &mut |_| events += 1).is_err());
+        assert_eq!(events, 0);
     }
 
     #[test]

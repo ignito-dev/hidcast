@@ -10,13 +10,15 @@ use clap::{Parser, Subcommand};
 use hidcast_flash::detect;
 use hidcast_flash::flash::{self, NordicDfuFlasher};
 use hidcast_flash::mgmt::Receiver;
-use hidcast_flash::{Flasher, Mode, Progress};
+use hidcast_flash::{Activation, Flasher, Mode, Progress};
 use hidcast_proto::board::{self, BoardProfile, Bootloader};
 use hidcast_proto::keypage::KeyPage;
 use hidcast_proto::usb::{Flavor, LfClock};
 
-use crate::controller::local::{self, BootloaderKind, BundledInfo, FwInfo, default_receiver_name};
-use crate::dongle::{Target, pick_target, wait_for_bootloader};
+use crate::controller::local::{
+    self, BootloaderKind, BundledInfo, Conflict, Detected, Expect, FwInfo, NoBootloader, RestartError, default_receiver_name,
+};
+use crate::dongle::{self, Target, pick_target, wait_for_bootloader};
 use crate::firmware;
 use crate::store::{dev_id_hex, effective_layout, KeyStore, ReceiverMeta};
 
@@ -386,23 +388,39 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
         None => None,
     };
 
-    // A running receiver we came from (for update over DFU, a key-only
-    // write, and messages).
-    let mut came_from_dev_id: Option<u64> = None;
-    let mut came_from_fw: Option<FwInfo> = None;
+    // The running receiver we came from (for update over DFU, a key-only
+    // write, finding it again afterwards, and messages).
+    let mut came: Option<CameFrom> = None;
 
     // Find what we're flashing. A dry run with --board needs no hardware.
     let target = if a.dry_run.is_some() && want.is_some() {
         None
+    } else if a.dry_run.is_some() {
+        // Nothing is written to a board, so any bootloader will do to tell
+        // which board this is.
+        Some(pick_target(want)?.ok_or_else(|| anyhow!("no board detected; pass --board NAME for a dry run"))?)
+    } else if a.serial.is_some() {
+        // --serial names a running receiver. A board that happens to sit in
+        // its bootloader is not it.
+        let (c, t) = enter_bootloader(a.serial.as_deref(), store, want, false)?;
+        came = Some(c);
+        Some(t)
     } else {
         match pick_target(want)? {
-            Some(t) => Some(t),
-            None if a.dry_run.is_some() => bail!("no board detected; pass --board NAME for a dry run"),
+            Some(t) => {
+                let running = dongle::running_serials().len();
+                if running > 0 {
+                    eprintln!(
+                        "Note: flashing the board in bootloader mode. The {running} running receiver(s) also connected are \
+                         left alone; pass --serial to flash one of those instead."
+                    );
+                }
+                Some(t)
+            }
             None => {
                 // A running HIDCast receiver: ask it to enter its bootloader.
-                let (id, t) = enter_bootloader(a.serial.as_deref(), store, want, false)?;
-                came_from_dev_id = id.as_ref().map(|i| i.0);
-                came_from_fw = id.and_then(|i| i.1);
+                let (c, t) = enter_bootloader(None, store, want, false)?;
+                came = Some(c);
                 Some(t)
             }
         }
@@ -447,7 +465,7 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
     let (mode, new_key) = if a.update {
         if is_dfu {
             // Nordic DFU rewrites the whole app bank; re-send the known key.
-            let id = came_from_dev_id.ok_or_else(|| {
+            let id = came.as_ref().and_then(|c| c.dev_id).ok_or_else(|| {
                 anyhow!("firmware-only update over Nordic DFU needs the receiver running so its dev_id can be read")
             })?;
             let psk = store
@@ -466,7 +484,7 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
         // only the blocks it gets). Nordic DFU needs the whole application.
         let image = BundledInfo { version: firmware::version(&source, profile.name), flavor: fw_flavor };
         let kind = if is_dfu { BootloaderKind::NordicDfu } else { BootloaderKind::Uf2 };
-        if !a.full && local::key_only(came_from_fw.as_ref(), Some(&image), kind) {
+        if !a.full && local::key_only(came.as_ref().and_then(|c| c.fw.as_ref()), Some(&image), kind) {
             eprintln!(
                 "The receiver already runs this firmware ({}): writing only the new key. Pass --full to rewrite the firmware too.",
                 local::fw_text(image.version, image.flavor)
@@ -526,62 +544,136 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
 
     let target = target.ok_or_else(|| anyhow!("internal: no target"))?;
 
+    // How to find this board again once it runs. The receivers running now
+    // are not it (it is in its bootloader), so none of them will be taken
+    // for it afterwards.
+    let serial = came.as_ref().and_then(|c| c.serial.clone());
+    let expect = Expect {
+        dev_id: mode.key().map(|k| k.dev_id).or(came.as_ref().and_then(|c| c.dev_id)),
+        bystanders: dongle::running_serials().into_iter().filter(|s| s.is_none() || *s != serial).collect(),
+        serial,
+    };
+
     // Save the key before writing, so a flashed board is never orphaned; roll
-    // back if the flash fails.
+    // back if the flash fails before anything was sent.
     let saved = match (&mode, new_key) {
         (Mode::Provision(k) | Mode::KeyOnly(k), true) => Some(store.add(k.dev_id, &k.psk, &friendly(k)?, profile.name)?),
         _ => None,
     };
+    let kept = |m: &ReceiverMeta| format!("The new key stays in the key store as {:?} (`hidcast receivers forget {}` removes it).", m.name, m.dev_id);
 
-    let mut progress = |p: Progress| match p {
-        Progress::Writing { done, total } => eprint!("\r  writing {:>3}%", done * 100 / total.max(1)),
-        Progress::BootloaderReset => eprintln!("\n  bootloader reset (expected)"),
-        Progress::WaitingForDriveToVanish => eprintln!("\n  waiting for the bootloader to restart..."),
-        Progress::WaitingForReceiver => eprintln!("  waiting for HIDCast receiver to enumerate..."),
-        Progress::ReceiverFound { serial } => eprintln!("  receiver found (serial {})", serial.as_deref().unwrap_or("?")),
-        Progress::Dfu(d) => eprint!("\r  DFU: {d:?}            "),
+    // A flasher reports progress only once data goes to the board.
+    let sent = std::cell::Cell::new(false);
+    let mut progress = |p: Progress| {
+        sent.set(true);
+        match p {
+            Progress::Writing { done, total } => eprint!("\r  writing {:>3}%", done * 100 / total.max(1)),
+            Progress::BootloaderReset => eprintln!("\n  bootloader reset (expected)"),
+            Progress::WaitingForDriveToVanish => eprintln!("\n  waiting for the bootloader to restart..."),
+            Progress::Dfu(d) => eprint!("\r  DFU: {d:?}            "),
+        }
     };
 
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<Activation> {
         match &target {
             Target::Uf2(drive) => eprintln!("Flashing via UF2 drive {} (familyID {})", drive.root.display(), hex(family)),
             Target::Dfu(port) => eprintln!("Flashing via Nordic DFU on {} (untested on hardware)", port.port_name),
         }
         let mut flasher: Box<dyn Flasher> = target.flasher(profile, Some(family))?;
-        flasher.flash(&fw, &mode, &mut progress)?;
-        Ok(())
+        Ok(flasher.flash(&fw, &mode, &mut progress)?)
     })();
-    if let Err(e) = result {
-        if let Some(m) = &saved
-            && let Err(e2) = store.forget(&m.dev_id) {
-                eprintln!("warning: could not remove unused key {}: {e2:#}", m.dev_id);
+    let activation = match result {
+        Ok(a) => a,
+        Err(e) => {
+            match &saved {
+                // Part of the image may be on the board, the key included.
+                Some(m) if sent.get() => eprintln!("\nThe write failed part-way, so the board may hold the new key. {}", kept(m)),
+                Some(m) => {
+                    if let Err(e2) = store.forget(&m.dev_id) {
+                        eprintln!("warning: could not remove unused key {}: {e2:#}", m.dev_id);
+                    }
+                }
+                None => {}
             }
-        return Err(e.context("flashing failed"));
+            return Err(e.context("flashing failed"));
+        }
+    };
+    match activation {
+        Activation::Confirmed => eprintln!("Flash written."),
+        Activation::Unconfirmed => eprintln!(
+            "\nFlash written, but not confirmed: the bootloader's answer to the last step was lost (it restarts at that point)."
+        ),
     }
-    eprintln!("Flash written.");
     if let Some(m) = &saved {
-        println!("Provisioned receiver {:?}, dev_id {} (key in {})", m.name, m.dev_id, store.describe());
+        let what = if activation == Activation::Confirmed { "Provisioned receiver" } else { "Saved the key for receiver" };
+        println!("{what} {:?}, dev_id {} (key in {})", m.name, m.dev_id, store.describe());
     }
 
     if a.no_wait {
+        if activation == Activation::Unconfirmed {
+            eprintln!("Not waiting for the receiver (--no-wait): check with `hidcast info` that it came up.");
+        }
         return Ok(());
     }
-    let dev = flash::wait_for_receiver(None, Duration::from_secs(a.wait_secs), &mut progress).context(
-        "the board was flashed but no HIDCast receiver showed up; if the firmware has no USB yet this is expected",
-    )?;
-    let info = Receiver::open_device(&dev).and_then(|r| r.get_info()).context("reading DeviceInfo")?;
+    eprintln!("  waiting for the receiver to start...");
+    let back = dongle::wait_running(&expect, Duration::from_secs(a.wait_secs)).map_err(|e| {
+        let what = match e {
+            RestartError::NotSeen => {
+                let others = match expect.bystanders.len() {
+                    0 => String::new(),
+                    n => format!(" (the {n} other receiver(s) connected are not it)"),
+                };
+                format!(
+                    "the board was flashed but did not show up as a HIDCast receiver within {}s{others}; \
+                     if the firmware has no USB yet this is expected.",
+                    a.wait_secs
+                )
+            }
+            RestartError::Unreadable(e) => format!("the board was flashed and came back, but its DeviceInfo can't be read: {e}."),
+            RestartError::Several => "the board was flashed, but more than one new receiver appeared, so it is unclear which one it is; \
+                                      unplug the others and check with `hidcast info`."
+                .to_string(),
+        };
+        match &saved {
+            Some(m) => anyhow!("{what} {}", kept(m)),
+            None => anyhow!(what),
+        }
+    })?;
+    let info = &back.info;
+    eprintln!("  receiver found (serial {})", back.serial.as_deref().unwrap_or("?"));
     println!(
         "Receiver running: fw {}.{}.{}, board {}, dev_id {}",
-        info.fw_version.0,
-        info.fw_version.1,
-        info.fw_version.2,
+        info.version.0,
+        info.version.1,
+        info.version.2,
         info.board,
         info.dev_id.map(dev_id_hex).unwrap_or_else(|| "none (unprovisioned)".into())
     );
     if let Some(k) = mode.key()
-        && info.dev_id != Some(k.dev_id) {
-            bail!("receiver reports dev_id {:?}, expected {}: key page not applied", info.dev_id.map(dev_id_hex), dev_id_hex(k.dev_id));
+        && info.dev_id != Some(k.dev_id)
+    {
+        let got = info.dev_id.map(dev_id_hex).unwrap_or_else(|| "none".into());
+        let wrote = dev_id_hex(k.dev_id);
+        if !back.certain {
+            // Only "a receiver that was not there before": too little to
+            // call the write failed, or to throw the key away on.
+            let kept = saved.as_ref().map(|m| format!(" {}", kept(m))).unwrap_or_default();
+            bail!(
+                "a receiver appeared with dev_id {got}, not the {wrote} that was written. It may not be the board that was \
+                 flashed; check with `hidcast info`.{kept}"
+            );
         }
+        // The very board that was written reports another ID, so the key
+        // did not take and nothing needs it.
+        let mut removed = String::new();
+        if let Some(m) = &saved {
+            match store.forget(&m.dev_id) {
+                Ok(_) => removed = format!("; the unused key {:?} was removed from the key store again", m.name),
+                Err(e) => eprintln!("warning: could not remove unused key {}: {e:#}", m.dev_id),
+            }
+        }
+        bail!("the receiver came back with dev_id {got}, not {wrote}: the key page was not applied{removed}");
+    }
     Ok(())
 }
 
@@ -606,12 +698,16 @@ fn flavor_name(f: Option<Flavor>) -> &'static str {
     f.map(|f| f.name()).unwrap_or("unknown-flavor")
 }
 
-/// A running receiver's dev_id and what it ran (when readable).
-type CameFrom = (u64, Option<FwInfo>);
+/// The running receiver a bootloader was reached from: how to find it again
+/// (its USB serial), its key's ID and what it ran, each when readable.
+struct CameFrom {
+    serial: Option<String>,
+    dev_id: Option<u64>,
+    fw: Option<FwInfo>,
+}
 
 /// Put the receiver plugged into *this* computer's USB into its bootloader
-/// and wait for it there. Returns its dev_id (if known) with what it ran,
-/// and the bootloader.
+/// and wait for it there. Returns what it was, and the bootloader.
 ///
 /// Dev firmware accepts the USB vendor request. Release firmware refuses it
 /// (otherwise the target PC could use it to read the key page), so then we
@@ -619,17 +715,59 @@ type CameFrom = (u64, Option<FwInfo>);
 /// over USB, its key from the key store) and send the sealed
 /// `EnterBootloader`. The receiver being on our USB is what makes that safe:
 /// the bootloader mounts here, not on a target PC.
+///
+/// The bootloader returned is the receiver's own: one that appeared after
+/// the request and says it is the receiver's board. Another board that could
+/// be taken for it must not be connected.
 fn enter_bootloader(
     serial: Option<&str>,
     store: &KeyStore,
     want: Option<&'static BoardProfile>,
     ble_only: bool,
-) -> Result<(Option<CameFrom>, Target)> {
-    let r = Receiver::open(serial).map_err(crate::dongle::no_board_error)?;
+) -> Result<(CameFrom, Target)> {
+    // What is here before the receiver is asked to restart.
+    let found = dongle::attached();
+    let r = Receiver::open(serial).map_err(|e| match serial {
+        Some(s) if found.iter().any(|d| matches!(d, Detected::Bootloader { .. })) => anyhow!(
+            "can't open the running receiver with serial {s}: {e}. A board in bootloader mode is connected; \
+             to flash that one, leave out --serial."
+        ),
+        Some(s) => anyhow!("can't open the running receiver with serial {s}: {e}"),
+        None => crate::dongle::no_board_error(e),
+    })?;
     let info = r.get_info().ok();
     let dev_id = info.as_ref().and_then(|i| i.dev_id);
-    let running = info.as_ref().map(crate::dongle::fw_info);
-    let came = |id: Option<u64>| id.map(|i| (i, running.clone()));
+    let came = CameFrom { serial: r.serial_number.clone(), dev_id, fw: info.as_ref().map(crate::dongle::fw_info) };
+    // The board its bootloader must say it is.
+    let board = match (want, info.as_ref().and_then(|i| board::by_name(&i.board))) {
+        (Some(w), Some(b)) if w.name != b.name => bail!("--board {} given, but the receiver says it is a {}", w.name, b.name),
+        (Some(w), _) => Some(w.name),
+        (None, b) => b.map(|b| b.name),
+    };
+    let me = Detected::Running { serial: came.serial.clone(), info: Err("not read".into()) };
+    match local::conflict(&found, &me, board) {
+        Some(Conflict::OtherBootloader { location }) => bail!(
+            "a board in bootloader mode is already connected ({location}); unplug it first, so the receiver's own \
+             bootloader can't be mistaken for it"
+        ),
+        Some(Conflict::SameSerial) => bail!("more than one running receiver is connected and they can't be told apart; unplug the others"),
+        None => {}
+    }
+    let wait = || {
+        wait_for_bootloader(&me, board, &found, Duration::from_secs(15)).map_err(|e| match e {
+            NoBootloader::NotYet => anyhow!("the receiver did not reappear in bootloader mode within 15s; double-tap RST to GND instead"),
+            NoBootloader::Other { location } => anyhow!(
+                "a board in bootloader mode appeared at {location}, but it does not identify itself as {}, so it was left \
+                 alone. If you are sure it is the receiver, flash it as it is now: `hidcast flash --board NAME`.",
+                board.map(|b| format!("a {b}")).unwrap_or_else(|| "a known board".into())
+            ),
+            NoBootloader::Several => anyhow!("more than one board entered bootloader mode at once; unplug all but the receiver"),
+            NoBootloader::Unsure => anyhow!(
+                "another receiver disconnected at the same moment, so it is not certain which board is in bootloader mode; \
+                 nothing was written. Unplug the others and run this again."
+            ),
+        })
+    };
     match &info {
         Some(i) => eprintln!(
             "Found running receiver (board {}, {} firmware); asking it to enter the bootloader...",
@@ -643,7 +781,7 @@ fn enter_bootloader(
         Ok(()) => {
             eprintln!("  accepted over USB (dev firmware).");
             drop(r);
-            return Ok((came(dev_id), wait_for_bootloader(want, Duration::from_secs(15))?));
+            return Ok((came, wait()?));
         }
         Err(hidcast_flash::Error::Refused(_)) if ble_only => eprintln!("  --ble: skipping the USB request."),
         Err(hidcast_flash::Error::Refused(_)) => {
@@ -671,8 +809,8 @@ fn enter_bootloader(
         // The ack may be lost if the receiver reset first: look anyway.
         Err(e) => eprintln!("  {e:#}; checking whether it reached the bootloader anyway..."),
     }
-    let t = wait_for_bootloader(want, Duration::from_secs(15))?;
-    Ok((came(Some(id)), t))
+    let t = wait()?;
+    Ok((came, t))
 }
 
 /// Connect over BLE, send the sealed EnterBootloader, wait for the ack

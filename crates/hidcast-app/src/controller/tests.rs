@@ -564,7 +564,7 @@ fn user_release_keeps_panel_macro_running() {
 // ------------------------------------------------------ local receiver ---
 
 use hidcast_proto::usb::{Flavor, ResetInfo};
-use local::{BundledInfo, Detected, FwInfo, LocalKind, UsbBootloaderError, WriteMode};
+use local::{BundledInfo, Detected, Expect, FwInfo, LocalKind, NoBootloader, RestartError, Restarted, UsbBootloaderError, WriteError, WriteMode};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The key store in memory.
@@ -608,6 +608,9 @@ impl ReceiverSource for MemStore {
     }
     fn rename(&self, dev_id: u64, name: &str) -> Result<(), String> {
         let mut v = self.rx.lock().unwrap();
+        if v.iter().any(|(r, _)| r.name == name && r.dev_id != dev_id) {
+            return Err("exists".into());
+        }
         v.iter_mut().find(|(r, _)| r.dev_id == dev_id).ok_or("gone")?.0.name = name.into();
         Ok(())
     }
@@ -638,13 +641,41 @@ impl ReceiverSource for MemStore {
     }
 }
 
-/// This computer's USB, faked: what is plugged in, and a bootloader +
-/// flasher that records what it was asked to do.
+/// Where the fake board is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    Unplugged,
+    Running,
+    Bootloader,
+}
+
+/// This computer's USB, faked: one board the tests work on (serial "S",
+/// update drive "/fake") that moves between running and its bootloader as
+/// it is asked to, other things plugged in next to it, and a flasher that
+/// records what it was asked to do.
 struct FakeUsb {
-    found: Mutex<Vec<Detected>>,
+    at: Mutex<At>,
+    /// Other things plugged in. Listed before the board, so that code
+    /// taking "the first one found" gets the wrong one.
+    others: Mutex<Vec<Detected>>,
     calls: Mutex<Vec<String>>,
+    /// Where each write went (the bootloader's location).
+    written: Mutex<Vec<String>>,
     usb_refuses: AtomicBool,
-    fail_write: AtomicBool,
+    /// Writes fail like this.
+    write_error: Mutex<Option<WriteError>>,
+    /// Asked to restart in update mode, the board keeps running.
+    ignores_restart: AtomicBool,
+    /// Plugged in just as the board is asked to restart.
+    arrives_on_restart: Mutex<Vec<Detected>>,
+    /// What the board's bootloader says it is.
+    boot_board: Mutex<Option<String>>,
+    /// A write goes through, but the board keeps the key it had.
+    key_not_applied: AtomicBool,
+    /// After a write the board does not come back.
+    stays_away: AtomicBool,
+    /// Plugged in while the board is written.
+    arrives_after_write: Mutex<Vec<Detected>>,
     /// The dev_id the board has (a provision changes it).
     board_dev_id: Mutex<Option<u64>>,
     flavor: Mutex<Option<Flavor>>,
@@ -652,13 +683,24 @@ struct FakeUsb {
     version: Mutex<(u8, u8, u8)>,
 }
 
+/// How often the fake's waits look again.
+const FAKE_POLL: Duration = Duration::from_millis(5);
+
 impl FakeUsb {
     fn new() -> Arc<Self> {
         Arc::new(FakeUsb {
-            found: Mutex::new(vec![]),
+            at: Mutex::new(At::Unplugged),
+            others: Mutex::new(vec![]),
             calls: Mutex::new(vec![]),
+            written: Mutex::new(vec![]),
             usb_refuses: AtomicBool::new(false),
-            fail_write: AtomicBool::new(false),
+            write_error: Mutex::new(None),
+            ignores_restart: AtomicBool::new(false),
+            arrives_on_restart: Mutex::new(vec![]),
+            boot_board: Mutex::new(Some("nicenano".into())),
+            key_not_applied: AtomicBool::new(false),
+            stays_away: AtomicBool::new(false),
+            arrives_after_write: Mutex::new(vec![]),
             board_dev_id: Mutex::new(None),
             flavor: Mutex::new(Some(Flavor::Release)),
             version: Mutex::new((0, 1, 0)),
@@ -673,33 +715,68 @@ impl FakeUsb {
             last_reset: ResetInfo::default(),
         }
     }
-    /// A running receiver with `dev_id` and `flavor` is plugged in.
+    /// The board as a poll sees it now.
+    fn board(&self) -> Option<Detected> {
+        match *self.at.lock().unwrap() {
+            At::Unplugged => None,
+            At::Running => Some(Detected::Running { serial: Some("S".into()), info: Ok(self.info()) }),
+            At::Bootloader => Some(Detected::Bootloader {
+                kind: local::BootloaderKind::Uf2,
+                location: "/fake".into(),
+                board: self.boot_board.lock().unwrap().clone(),
+                model: None,
+            }),
+        }
+    }
+    /// The board is plugged in, running, with `dev_id` and `flavor`.
     fn plug_running(&self, dev_id: Option<u64>, flavor: Option<Flavor>) {
         *self.board_dev_id.lock().unwrap() = dev_id;
         *self.flavor.lock().unwrap() = flavor;
-        *self.found.lock().unwrap() = vec![Detected::Running { serial: Some("S".into()), info: Ok(self.info()) }];
+        *self.at.lock().unwrap() = At::Running;
     }
     fn plug_bootloader(&self) {
-        *self.found.lock().unwrap() = vec![boot()];
+        *self.at.lock().unwrap() = At::Bootloader;
+    }
+    /// Something else is plugged in too.
+    fn plug_other(&self, d: Detected) {
+        self.others.lock().unwrap().push(d);
     }
     fn unplug(&self) {
-        self.found.lock().unwrap().clear();
+        *self.at.lock().unwrap() = At::Unplugged;
+        self.others.lock().unwrap().clear();
+    }
+    fn fail_writes(&self, e: WriteError) {
+        *self.write_error.lock().unwrap() = Some(e);
     }
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
+    }
+    fn written(&self) -> Vec<String> {
+        self.written.lock().unwrap().clone()
     }
     fn log(&self, c: &str) {
         self.calls.lock().unwrap().push(c.into());
     }
 }
 
-fn boot() -> Detected {
-    Detected::Bootloader { kind: local::BootloaderKind::Uf2, location: "/fake".into(), board: Some("nicenano".into()), model: None }
+/// Another running receiver (not the fake board).
+fn other_running(serial: &str, dev_id: Option<u64>, version: (u8, u8, u8)) -> Detected {
+    Detected::Running {
+        serial: Some(serial.into()),
+        info: Ok(FwInfo { dev_id, version, flavor: Some(Flavor::Release), board: "nicenano".into(), last_reset: ResetInfo::default() }),
+    }
+}
+
+/// Another board in its bootloader (not the fake board).
+fn other_bootloader(location: &str, board: Option<&str>) -> Detected {
+    Detected::Bootloader { kind: local::BootloaderKind::Uf2, location: location.into(), board: board.map(str::to_owned), model: None }
 }
 
 impl LocalUsb for FakeUsb {
     fn detect(&self) -> Vec<Detected> {
-        self.found.lock().unwrap().clone()
+        let mut v = self.others.lock().unwrap().clone();
+        v.extend(self.board());
+        v
     }
     fn bundled(&self, _: &str) -> Option<BundledInfo> {
         Some(BundledInfo { version: Some((0, 2, 0)), flavor: Some(Flavor::Release) })
@@ -712,33 +789,50 @@ impl LocalUsb for FakeUsb {
         self.log("usb-bootloader");
         if self.usb_refuses.load(Ordering::SeqCst) { Err(UsbBootloaderError::Refused) } else { Ok(()) }
     }
-    fn wait_bootloader(&self, _: Option<&str>, _: Duration) -> Result<Detected, String> {
+    fn wait_bootloader(&self, start: &Detected, board: &str, before: &[Detected], timeout: Duration) -> Result<Detected, NoBootloader> {
         self.log("wait-bootloader");
-        Ok(boot())
+        // The request went over USB or over the mock Bluetooth link, which
+        // the fake doesn't see: the board restarts when the wait starts.
+        {
+            let mut at = self.at.lock().unwrap();
+            if *at == At::Running && !self.ignores_restart.load(Ordering::SeqCst) {
+                *at = At::Bootloader;
+            }
+        }
+        self.others.lock().unwrap().append(&mut self.arrives_on_restart.lock().unwrap());
+        local::wait_new_bootloader(|| self.detect(), start, Some(board), before, timeout, FAKE_POLL)
     }
-    fn write(&self, _: &Detected, _: &str, mode: &WriteMode, progress: &mut dyn FnMut(f32)) -> Result<(), String> {
+    fn write(&self, target: &Detected, _: &str, mode: &WriteMode, progress: &mut dyn FnMut(f32)) -> Result<(), WriteError> {
         self.log(match mode {
             WriteMode::Update => "write-update",
             WriteMode::Provision(_) => "write-provision",
             WriteMode::KeyOnly(_) => "write-key-only",
         });
         progress(0.5);
-        if self.fail_write.load(Ordering::SeqCst) {
-            return Err("drive vanished".into());
+        if let Some(e) = self.write_error.lock().unwrap().clone() {
+            return Err(e);
         }
-        if let Some(k) = mode.key() {
-            *self.board_dev_id.lock().unwrap() = Some(k.dev_id);
+        let Detected::Bootloader { location, .. } = target else { return Err(WriteError::NotStarted("not a bootloader".into())) };
+        self.written.lock().unwrap().push(location.clone());
+        if self.board().as_ref().is_some_and(|b| local::same_device(b, target)) {
+            if let Some(k) = mode.key()
+                && !self.key_not_applied.load(Ordering::SeqCst)
+            {
+                *self.board_dev_id.lock().unwrap() = Some(k.dev_id);
+            }
+            if !matches!(mode, WriteMode::KeyOnly(_)) {
+                *self.flavor.lock().unwrap() = Some(Flavor::Release);
+                *self.version.lock().unwrap() = (0, 2, 0);
+            }
+            *self.at.lock().unwrap() = if self.stays_away.load(Ordering::SeqCst) { At::Unplugged } else { At::Running };
         }
-        if !matches!(mode, WriteMode::KeyOnly(_)) {
-            *self.flavor.lock().unwrap() = Some(Flavor::Release);
-            *self.version.lock().unwrap() = (0, 2, 0);
-        }
+        self.others.lock().unwrap().append(&mut self.arrives_after_write.lock().unwrap());
         progress(1.);
         Ok(())
     }
-    fn wait_running(&self, _: Duration) -> Result<FwInfo, String> {
+    fn wait_running(&self, expect: &Expect, timeout: Duration) -> Result<Restarted, RestartError> {
         self.log("wait-running");
-        Ok(self.info())
+        local::wait_restarted(|| self.detect(), expect, timeout, FAKE_POLL)
     }
 }
 
@@ -828,13 +922,13 @@ fn failed_setup_rolls_back_the_key() {
     let store = MemStore::with(vec![bench1()]);
     let usb = FakeUsb::new();
     usb.plug_bootloader();
-    usb.fail_write.store(true, Ordering::SeqCst);
+    usb.fail_writes(WriteError::NotStarted("the update drive /fake is gone".into()));
     let r = local_rig(store.clone(), usb.clone());
     wait(&r.h, "new dongle", |s| s.local_device.is_some());
     r.h.send(UiCommand::SetUpLocal { name: "Line 4".into(), layout: Layout::EnUs });
     let e = job_done(&r).unwrap_err();
-    assert!(e.contains("drive vanished"), "{e}");
-    assert_eq!(store.names(), ["bench-1"], "new key removed");
+    assert_eq!(e, "Writing failed: the update drive /fake is gone");
+    assert_eq!(store.names(), ["bench-1"], "nothing was sent: new key removed");
 }
 
 #[test]
@@ -842,16 +936,17 @@ fn failed_replace_key_restores_the_old_key() {
     let store = MemStore::with(vec![bench1()]);
     let usb = FakeUsb::new();
     usb.plug_running(Some(ID), Some(Flavor::Dev));
-    usb.fail_write.store(true, Ordering::SeqCst);
+    usb.fail_writes(WriteError::NotStarted("the update drive /fake is gone".into()));
     let r = local_rig(store.clone(), usb.clone());
     wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
     r.h.send(UiCommand::SetUpLocal { name: "bench-1".into(), layout: Layout::EnGb });
     job_done(&r).unwrap_err();
-    let old = store.get("bench-1").expect("old key back");
+    let old = store.get("bench-1").expect("old key back under its name");
     assert_eq!((old.dev_id, old.psk), (ID, PSK));
+    assert_eq!(store.names(), ["bench-1"], "nothing was sent: new key removed");
 
     // Now it works: the old key is replaced by a new one, same name.
-    usb.fail_write.store(false, Ordering::SeqCst);
+    *usb.write_error.lock().unwrap() = None;
     usb.plug_running(Some(ID), Some(Flavor::Dev));
     r.h.send(UiCommand::DismissLocalJob);
     wait(&r.h, "known again", |s| s.local_job.is_none() && s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
@@ -964,6 +1059,320 @@ fn update_without_a_way_in_asks_for_the_reset_pads() {
     let e = job_done(&r).unwrap_err();
     assert_eq!(e, local::MANUAL_BOOTLOADER);
     assert!(usb.calls().is_empty());
+}
+
+// ------------------------------------------- more than one board plugged in ---
+
+/// A job on the fake board as the panel would request it.
+fn job_request(usb: &FakeUsb, kind: LocalJobKind, old: Option<ReceiverInfo>, name: &str) -> local::JobRequest {
+    local::JobRequest {
+        kind,
+        start: usb.board().expect("the board is plugged in"),
+        board: "nicenano".into(),
+        old,
+        name: name.into(),
+        layout: Layout::EnGb,
+        link_tweak: None,
+        bootloader_timeout: Duration::from_millis(300),
+        restart_timeout: Duration::from_millis(300),
+    }
+}
+
+/// Run a job without a controller (what is plugged in can then differ from
+/// what a panel poll saw).
+fn run_job(usb: &Arc<FakeUsb>, store: &Arc<MemStore>, req: local::JobRequest) -> Result<String, String> {
+    let ctx = local::JobCtx {
+        usb: usb.clone(),
+        store: store.clone(),
+        radio: Arc::new(MockRadio(MockReceiver::new(ID, PSK))),
+        progress: Arc::new(|_| {}),
+    };
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(local::run_job(ctx, req))
+}
+
+/// The store holds exactly bench-1 with its original key.
+fn assert_only_bench1(store: &MemStore) {
+    assert_eq!(store.names(), ["bench-1"]);
+    let k = store.get("bench-1").unwrap();
+    assert_eq!((k.dev_id, k.psk), (ID, PSK));
+}
+
+#[test]
+fn setup_is_refused_while_another_board_is_in_update_mode() {
+    // The bystander is already in update mode when the receiver would be
+    // asked to restart: its drive could be taken for the receiver's.
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_other(other_bootloader("/other", Some("nicenano")));
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    let r = local_rig(store.clone(), usb.clone());
+    let s = wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    let d = s.local_device.unwrap();
+    assert_eq!(d.conflict, Some(local::Conflict::OtherBootloader { location: "/other".into() }));
+    assert!(!d.can_write(), "the panel's buttons are off");
+
+    for cmd in [UiCommand::SetUpLocal { name: "bench-1".into(), layout: Layout::EnGb }, UiCommand::UpdateLocal] {
+        r.h.send(cmd);
+        let s = wait(&r.h, "refused", |s| s.last_error.is_some());
+        assert_eq!(s.last_error.as_deref(), Some("Another board in update mode is plugged in. Unplug it first, so only this one can be written."));
+        assert!(s.local_job.is_none(), "no job started");
+        r.h.send(UiCommand::ClearError);
+        wait(&r.h, "dismissed", |s| s.last_error.is_none());
+    }
+    assert!(usb.calls().is_empty(), "the receiver was not even asked to restart: {:?}", usb.calls());
+    assert!(usb.written().is_empty());
+    assert_only_bench1(&store);
+}
+
+#[test]
+fn job_refuses_a_bootloader_plugged_in_after_the_panel_looked() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    let req = job_request(&usb, LocalJobKind::SetUp, Some(bench1()), "bench-1");
+    // An unidentified drive counts too: it could be anything.
+    for other in [other_bootloader("/other", Some("nicenano")), other_bootloader("/other", None)] {
+        usb.others.lock().unwrap().clear();
+        usb.plug_other(other);
+        let e = run_job(&usb, &store, req.clone()).unwrap_err();
+        assert!(e.starts_with("Another board in update mode is plugged in."), "{e}");
+        assert!(usb.calls().is_empty(), "{:?}", usb.calls());
+        assert!(usb.written().is_empty());
+        assert_only_bench1(&store);
+    }
+}
+
+#[test]
+fn job_writes_the_bootloader_that_appears_not_one_of_another_board() {
+    // A bootloader of a different board can't be taken for this receiver's:
+    // it may stay plugged in, and it is not the one written.
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_other(other_bootloader("/dev/ttyACM9", Some("pca10059")));
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    let req = job_request(&usb, LocalJobKind::SetUp, Some(bench1()), "bench-1");
+    run_job(&usb, &store, req).unwrap();
+    assert_eq!(usb.written(), ["/fake"]);
+    assert_eq!(store.names(), ["bench-1"]);
+    assert_eq!(*usb.board_dev_id.lock().unwrap(), Some(store.get("bench-1").unwrap().dev_id));
+}
+
+#[test]
+fn job_refuses_a_bootloader_that_is_not_recognisably_the_receiver() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    *usb.boot_board.lock().unwrap() = None;
+    let req = job_request(&usb, LocalJobKind::SetUp, Some(bench1()), "bench-1");
+    let e = run_job(&usb, &store, req).unwrap_err();
+    assert!(e.contains("isn't recognised as this receiver"), "{e}");
+    assert!(usb.written().is_empty());
+    assert_only_bench1(&store);
+
+    // And one that never shows up.
+    *usb.boot_board.lock().unwrap() = Some("nicenano".into());
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    usb.ignores_restart.store(true, Ordering::SeqCst);
+    let req = job_request(&usb, LocalJobKind::SetUp, Some(bench1()), "bench-1");
+    let e = run_job(&usb, &store, req).unwrap_err();
+    assert_eq!(e, format!("The receiver didn't reach update mode. {}", local::MANUAL_BOOTLOADER));
+    assert!(usb.written().is_empty());
+    assert_only_bench1(&store);
+}
+
+#[test]
+fn job_does_not_write_another_board_that_enters_update_mode_instead() {
+    // The receiver does not restart (the request was lost), and just then a
+    // second board of the same kind shows up in update mode.
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    usb.ignores_restart.store(true, Ordering::SeqCst);
+    usb.arrives_on_restart.lock().unwrap().push(other_bootloader("/other", Some("nicenano")));
+    let req = job_request(&usb, LocalJobKind::SetUp, Some(bench1()), "bench-1");
+    let e = run_job(&usb, &store, req).unwrap_err();
+    assert!(e.starts_with("The receiver didn't reach update mode."), "{e}");
+    assert_eq!(usb.calls(), ["usb-bootloader", "wait-bootloader"]);
+    assert!(usb.written().is_empty(), "the other board must not get this receiver's key");
+    assert_only_bench1(&store);
+}
+
+#[test]
+fn job_refuses_a_receiver_that_is_gone() {
+    // Asking over Bluetooth is only safe while the receiver is on this
+    // computer's USB.
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let req = job_request(&usb, LocalJobKind::Update, Some(bench1()), "");
+    usb.unplug();
+    assert_eq!(run_job(&usb, &store, req).unwrap_err(), "That receiver is gone. Plug it in again.");
+    assert!(usb.calls().is_empty());
+}
+
+#[test]
+fn setup_verifies_the_selected_receiver_not_a_bystander() {
+    // Another receiver is running the whole time, and is found first.
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_other(other_running("B", Some(OTHER), (9, 9, 9)));
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    let r = local_rig(store.clone(), usb.clone());
+    let s = wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    let d = s.local_device.unwrap();
+    assert_eq!((d.others, &d.conflict), (1, &None), "a running receiver with its own serial is no obstacle");
+    r.h.send(UiCommand::SetUpLocal { name: "bench-1".into(), layout: Layout::EnGb });
+    assert_eq!(job_done(&r).as_deref(), Ok("Done. Unplug it and plug it into the computer you want to control."));
+    assert_eq!(usb.written(), ["/fake"], "only the selected receiver was written");
+    let new = store.get("bench-1").expect("the new key is kept");
+    assert_ne!(new.dev_id, ID);
+    assert_eq!(*usb.board_dev_id.lock().unwrap(), Some(new.dev_id));
+    assert_eq!(store.names(), ["bench-1"], "the replaced key is gone once the new one is verified");
+}
+
+#[test]
+fn update_reports_the_selected_receiver_not_a_bystander() {
+    let usb = FakeUsb::new();
+    usb.plug_other(other_running("B", Some(OTHER), (9, 9, 9)));
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::UpdateLocal);
+    assert_eq!(job_done(&r).as_deref(), Ok("Updated to 0.2.0 (release)."), "not the bystander's 9.9.9");
+    assert_eq!(usb.written(), ["/fake"]);
+}
+
+#[test]
+fn update_is_no_success_when_only_a_bystander_runs_afterwards() {
+    let usb = FakeUsb::new();
+    usb.plug_other(other_running("B", Some(OTHER), (9, 9, 9)));
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    usb.stays_away.store(true, Ordering::SeqCst);
+    let store = MemStore::with(vec![bench1()]);
+    let r = local_rig(store.clone(), usb.clone());
+    wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::UpdateLocal);
+    let e = job_done(&r).unwrap_err();
+    assert_eq!(
+        e,
+        "The receiver was written, but it didn't come back in time, so the result couldn't be checked. Unplug it and plug it in again."
+    );
+    assert_only_bench1(&store);
+}
+
+#[test]
+fn unchecked_restart_keeps_the_new_key_and_the_old_one() {
+    // The write went through, but the receiver was not seen again: it may
+    // hold either key.
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_other(other_running("B", Some(OTHER), (9, 9, 9)));
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    usb.stays_away.store(true, Ordering::SeqCst);
+    let r = local_rig(store.clone(), usb.clone());
+    wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::SetUpLocal { name: "bench-1".into(), layout: Layout::EnGb });
+    let e = job_done(&r).unwrap_err();
+    assert!(e.starts_with("The receiver was written, but it didn't come back in time"), "{e}");
+    assert!(
+        e.ends_with("Both keys stay saved, in case the receiver has either: the new one as “bench-1”, the old one as “bench-1 (previous key)”."),
+        "{e}"
+    );
+    let new = store.get("bench-1").expect("new key kept");
+    assert_eq!(Some(new.dev_id), *usb.board_dev_id.lock().unwrap(), "it is the key the board got");
+    let old = store.get("bench-1 (previous key)").expect("old key kept");
+    assert_eq!((old.dev_id, old.psk), (ID, PSK));
+    assert_eq!(store.names().len(), 2);
+}
+
+#[test]
+fn interrupted_write_keeps_the_new_key_and_the_old_one() {
+    // A write that failed after data was sent (a DFU bootloader refusing
+    // the last step, a drive pulled half-way) leaves the board unknown.
+    let refused = "Nordic DFU: Execute failed: extended error 0x0b: verification failed (0x0c)";
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    usb.fail_writes(WriteError::Interrupted(refused.into()));
+    let req = job_request(&usb, LocalJobKind::SetUp, Some(bench1()), "bench-1");
+    let e = run_job(&usb, &store, req).unwrap_err();
+    assert_eq!(
+        e,
+        format!(
+            "Writing failed: {refused}. Part of it may have reached the receiver. Both keys stay saved, in case the receiver \
+             has either: the new one as “bench-1”, the old one as “bench-1 (previous key)”."
+        )
+    );
+    assert_ne!(store.get("bench-1").unwrap().dev_id, ID);
+    assert_eq!(store.get("bench-1 (previous key)").map(|k| (k.dev_id, k.psk)), Some((ID, PSK)));
+
+    // A new dongle: there is no old key, and the new one stays.
+    let store = MemStore::with(vec![bench1()]);
+    usb.plug_bootloader();
+    let req = job_request(&usb, LocalJobKind::SetUp, None, "Line 4");
+    let e = run_job(&usb, &store, req).unwrap_err();
+    assert!(e.ends_with("The new key stays saved as “Line 4”, in case the receiver has it."), "{e}");
+    assert_eq!(store.names(), ["bench-1", "Line 4"]);
+}
+
+#[test]
+fn receiver_back_without_the_new_key_drops_it() {
+    // The receiver itself (same serial) reports its old key: the new one is
+    // certainly not on it.
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_other(other_running("B", Some(OTHER), (9, 9, 9)));
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    usb.key_not_applied.store(true, Ordering::SeqCst);
+    let req = job_request(&usb, LocalJobKind::SetUp, Some(bench1()), "bench-1");
+    assert_eq!(run_job(&usb, &store, req).unwrap_err(), "The receiver restarted without the new key. Try again.");
+    assert_only_bench1(&store);
+}
+
+#[test]
+fn another_receiver_showing_up_after_setup_does_not_cost_the_key() {
+    // A new dongle (no serial to go by) is written and stays away; someone
+    // plugs in a different receiver meanwhile. It is not proof of anything.
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_bootloader();
+    usb.stays_away.store(true, Ordering::SeqCst);
+    usb.arrives_after_write.lock().unwrap().push(other_running("X", Some(OTHER), (0, 2, 0)));
+    let req = job_request(&usb, LocalJobKind::SetUp, None, "Line 4");
+    let e = run_job(&usb, &store, req).unwrap_err();
+    assert_eq!(
+        e,
+        "A receiver started after the write, but it doesn't have the key that was written. If it is this receiver, set it up again. \
+         The new key stays saved as “Line 4”, in case the receiver has it."
+    );
+    assert_eq!(Some(store.get("Line 4").expect("new key kept").dev_id), *usb.board_dev_id.lock().unwrap());
+
+    // With a receiver that was already running before the write, the new
+    // dongle is still the one that is verified.
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    usb.plug_other(other_running("B", Some(OTHER), (9, 9, 9)));
+    usb.plug_bootloader();
+    let req = job_request(&usb, LocalJobKind::SetUp, None, "Line 4");
+    run_job(&usb, &store, req).unwrap();
+    assert_eq!(Some(store.get("Line 4").unwrap().dev_id), *usb.board_dev_id.lock().unwrap());
+}
+
+#[test]
+fn a_parked_name_that_is_taken_gets_a_number() {
+    // Left over from an earlier setup whose outcome stayed unknown.
+    let mut left = bench1();
+    left.dev_id = OTHER;
+    left.name = "bench-1 (previous key)".into();
+    let store = MemStore::with(vec![bench1(), left]);
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    usb.stays_away.store(true, Ordering::SeqCst);
+    let req = job_request(&usb, LocalJobKind::SetUp, Some(bench1()), "bench-1");
+    run_job(&usb, &store, req).unwrap_err();
+    assert_eq!(store.get("bench-1 (previous key 2)").map(|k| k.dev_id), Some(ID));
+    assert_eq!(store.get("bench-1 (previous key)").map(|k| k.dev_id), Some(OTHER));
+    assert_eq!(store.names().len(), 3);
 }
 
 #[test]

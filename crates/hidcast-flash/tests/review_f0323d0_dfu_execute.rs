@@ -1,14 +1,35 @@
 //! Review f0323d0, finding F5: an explicit negative response to the final
-//! Execute must fail the flash. The mock here is a copy of the in-crate one
-//! (private to `dfu::tests`), with a switch to reject one Execute.
+//! Execute must fail the flash, and so must any other reply that is not a
+//! success. Only a reply that never comes is taken for the bootloader
+//! resetting, and then the result says the activation is unconfirmed. The
+//! mock here is a copy of the in-crate one (private to `dfu::tests`), with
+//! a switch for how it answers one Execute.
 
 use std::io::{ErrorKind, Read, Write};
 
-use hidcast_flash::dfu::{DfuConnection, DfuProgress, slip};
+use hidcast_flash::dfu::{DfuConnection, DfuProgress, OpCode, slip};
+use hidcast_flash::{Activation, Error};
 
-/// A tiny fake Open DFU bootloader. `reject_execute` = the 1-based Execute
-/// (init packet = 1, then one per data object) to answer with
-/// "extended error: verification failed" instead of success.
+/// How the mock answers the Execute picked by `MockBootloader::new`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// "Extended error: verification failed": the bootloader is still there
+    /// and says no.
+    Reject,
+    /// Nothing, and reads time out: the bootloader reset first.
+    Silent,
+    /// Nothing, and the port closes (reads return 0 bytes).
+    Closed,
+    /// Nothing, and reads fail (the port went away).
+    ReadError,
+    /// A frame that is not a response.
+    Garbage,
+    /// A success, but for another opcode.
+    WrongOpcode,
+}
+
+/// A tiny fake Open DFU bootloader. `special` = the 1-based Execute (init
+/// packet = 1, then one per data object) to answer differently, and how.
 struct MockBootloader {
     dec: slip::Decoder,
     out: Vec<u8>,
@@ -18,11 +39,13 @@ struct MockBootloader {
     data: Vec<u8>,
     cur_type: u8,
     executes: usize,
-    reject_execute: Option<usize>,
+    special: Option<(usize, Answer)>,
+    /// What reads return once nothing is queued.
+    idle: Option<Answer>,
 }
 
 impl MockBootloader {
-    fn new(reject_execute: Option<usize>) -> Self {
+    fn new(special: Option<(usize, Answer)>) -> Self {
         Self {
             dec: slip::Decoder::new(),
             out: vec![],
@@ -32,7 +55,8 @@ impl MockBootloader {
             data: vec![],
             cur_type: 0,
             executes: 0,
-            reject_execute,
+            special,
+            idle: None,
         }
     }
     fn reply(&mut self, op: u8, payload: &[u8]) {
@@ -74,11 +98,17 @@ impl MockBootloader {
             }
             0x04 => {
                 self.executes += 1;
-                if self.reject_execute == Some(self.executes) {
-                    // Response, Execute, NRF_DFU_RES_CODE_EXT_ERROR,
-                    // NRF_DFU_EXT_ERROR_VERIFICATION_FAILED: the bootloader
-                    // is still there and says no.
-                    slip::encode(&[0x60, 0x04, 0x0B, 0x0C], &mut self.out);
+                if let Some((n, answer)) = self.special
+                    && n == self.executes
+                {
+                    match answer {
+                        // Response, Execute, NRF_DFU_RES_CODE_EXT_ERROR,
+                        // NRF_DFU_EXT_ERROR_VERIFICATION_FAILED.
+                        Answer::Reject => slip::encode(&[0x60, 0x04, 0x0B, 0x0C], &mut self.out),
+                        Answer::Garbage => slip::encode(&[0x42, 0x04, 0x01], &mut self.out),
+                        Answer::WrongOpcode => slip::encode(&[0x60, 0x03, 0x01], &mut self.out),
+                        Answer::Silent | Answer::Closed | Answer::ReadError => self.idle = Some(answer),
+                    }
                     return;
                 }
                 if self.cur_type != 1 {
@@ -109,7 +139,11 @@ impl Write for MockBootloader {
 impl Read for MockBootloader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.out.is_empty() {
-            return Err(ErrorKind::TimedOut.into());
+            return match self.idle {
+                Some(Answer::Closed) => Ok(0),
+                Some(Answer::ReadError) => Err(ErrorKind::BrokenPipe.into()),
+                _ => Err(ErrorKind::TimedOut.into()),
+            };
         }
         let n = buf.len().min(self.out.len());
         buf[..n].copy_from_slice(&self.out[..n]);
@@ -125,8 +159,8 @@ fn image() -> Vec<u8> {
 
 const LAST_EXECUTE: usize = 4;
 
-fn run(reject: Option<usize>) -> (hidcast_flash::Result<()>, Vec<DfuProgress>, usize) {
-    let mut mock = MockBootloader::new(reject);
+fn run(special: Option<(usize, Answer)>) -> (hidcast_flash::Result<Activation>, Vec<DfuProgress>, usize) {
+    let mut mock = MockBootloader::new(special);
     let mut steps = vec![];
     let r = {
         let mut c = DfuConnection::new(&mut mock).unwrap();
@@ -139,7 +173,7 @@ fn run(reject: Option<usize>) -> (hidcast_flash::Result<()>, Vec<DfuProgress>, u
 #[test]
 fn control_transfer_without_rejection_succeeds() {
     let (r, steps, executes) = run(None);
-    r.unwrap();
+    assert_eq!(r.unwrap(), Activation::Confirmed);
     assert_eq!(executes, LAST_EXECUTE);
     assert!(matches!(steps.last(), Some(DfuProgress::Done)));
 }
@@ -147,7 +181,7 @@ fn control_transfer_without_rejection_succeeds() {
 /// Control: the same rejection on an earlier Execute is reported today.
 #[test]
 fn control_rejected_earlier_execute_is_an_error() {
-    let (r, _, _) = run(Some(LAST_EXECUTE - 1));
+    let (r, _, _) = run(Some((LAST_EXECUTE - 1, Answer::Reject)));
     let e = r.unwrap_err().to_string();
     assert!(e.contains("Execute failed") && e.contains("verification failed"), "{e}");
 }
@@ -155,7 +189,7 @@ fn control_rejected_earlier_execute_is_an_error() {
 /// F5: the bootloader explicitly refuses to activate the image.
 #[test]
 fn rejected_final_execute_is_an_error() {
-    let (r, steps, executes) = run(Some(LAST_EXECUTE));
+    let (r, steps, executes) = run(Some((LAST_EXECUTE, Answer::Reject)));
     assert_eq!(executes, LAST_EXECUTE, "the mock must have seen the final Execute");
     assert!(
         r.is_err(),
@@ -163,4 +197,46 @@ fn rejected_final_execute_is_an_error() {
          'extended error: verification failed'; progress events: {steps:?}"
     );
     assert!(!steps.iter().any(|p| matches!(p, DfuProgress::Done)), "Done reported for a rejected image");
+    // The caller can tell a refusal from a broken link, and gets the codes.
+    let e = r.unwrap_err();
+    assert!(matches!(e, Error::DfuRejected { op: OpCode::Execute, code: 0x0B, ext: Some(0x0C) }), "{e:?}");
+    assert!(e.to_string().contains("Execute failed") && e.to_string().contains("verification failed"), "{e}");
+}
+
+/// The bootloader resets before its reply to the final Execute is out: the
+/// transfer is not failed, but it is not reported as confirmed either.
+#[test]
+fn lost_final_reply_is_tolerated_as_unconfirmed() {
+    for lost in [Answer::Silent, Answer::Closed, Answer::ReadError] {
+        let (r, steps, executes) = run(Some((LAST_EXECUTE, lost)));
+        assert_eq!(executes, LAST_EXECUTE, "{lost:?}");
+        assert_eq!(r.unwrap(), Activation::Unconfirmed, "{lost:?}");
+        assert!(!steps.iter().any(|p| matches!(p, DfuProgress::Done)), "{lost:?}: Done reported without a confirmation");
+        assert!(matches!(steps.last(), Some(DfuProgress::Data { done: 10_000, total: 10_000 })), "{lost:?}: {steps:?}");
+    }
+}
+
+/// The same loss anywhere before the end is an error: only the final
+/// Execute makes the bootloader reset.
+#[test]
+fn lost_reply_before_the_end_is_an_error() {
+    for lost in [Answer::Silent, Answer::Closed, Answer::ReadError] {
+        let (r, _, _) = run(Some((LAST_EXECUTE - 1, lost)));
+        assert!(r.is_err(), "{lost:?}");
+    }
+}
+
+/// A reply to the final Execute that arrives but is not a success response
+/// for it is an error: the bootloader is still talking, so it did not reset
+/// into the new image.
+#[test]
+fn malformed_final_reply_is_an_error() {
+    for (bad, text) in [(Answer::Garbage, "malformed response"), (Answer::WrongOpcode, "response for opcode")] {
+        let (r, steps, executes) = run(Some((LAST_EXECUTE, bad)));
+        assert_eq!(executes, LAST_EXECUTE, "{bad:?}");
+        let e = r.expect_err("a garbled final reply must fail the flash");
+        assert!(matches!(e, Error::Dfu(_)), "{bad:?}: {e:?}");
+        assert!(e.to_string().contains(text), "{bad:?}: {e}");
+        assert!(!steps.iter().any(|p| matches!(p, DfuProgress::Done)), "{bad:?}");
+    }
 }

@@ -21,5 +21,5 @@ pub mod mgmt;
 pub mod uf2;
 
 pub use error::{Error, Result};
-pub use flash::{Flasher, Mode, Progress};
+pub use flash::{Activation, Flasher, Mode, Progress};
 pub use image::FlashImage;

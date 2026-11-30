@@ -11,6 +11,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
+use crate::flash::Activation;
 
 const PROTOCOL_VERSION: u8 = 1;
 
@@ -39,7 +40,10 @@ pub enum ObjectType {
     Data = 0x02,
 }
 
-fn result_text(code: u8, ext: Option<u8>) -> String {
+/// The extended error code (0x0B): one more byte says what went wrong.
+const RES_EXT_ERROR: u8 = 0x0B;
+
+pub(crate) fn result_text(code: u8, ext: Option<u8>) -> String {
     let base = match code {
         0x00 => "invalid opcode",
         0x02 => "opcode not supported",
@@ -78,7 +82,17 @@ fn result_text(code: u8, ext: Option<u8>) -> String {
 pub enum DfuProgress {
     InitPacket,
     Data { done: usize, total: usize },
+    /// The bootloader accepted the whole image and is activating it. Not
+    /// sent when its answer to the last step was lost
+    /// ([`Activation::Unconfirmed`]).
     Done,
+}
+
+/// The reply never came, in a way that fits the bootloader having reset:
+/// nothing arrived in time, or the port went away. A reply that did arrive
+/// (an error code, garbage, the wrong opcode) is never this.
+fn reply_lost(e: &Error) -> bool {
+    matches!(e, Error::Timeout { .. } | Error::DfuLink(_))
 }
 
 /// A DFU session over any byte stream (a serial port in practice).
@@ -123,8 +137,8 @@ impl<T: Read + Write> DfuConnection<T> {
         raw.extend_from_slice(payload);
         let mut frame = Vec::with_capacity(raw.len() * 2 + 1);
         slip::encode(&raw, &mut frame);
-        self.io.write_all(&frame).map_err(|e| Error::Dfu(format!("serial write: {e}")))?;
-        self.io.flush().map_err(|e| Error::Dfu(format!("serial flush: {e}")))
+        self.io.write_all(&frame).map_err(|e| Error::DfuLink(format!("serial write: {e}")))?;
+        self.io.flush().map_err(|e| Error::DfuLink(format!("serial flush: {e}")))
     }
 
     fn read_frame(&mut self) -> Result<Vec<u8>> {
@@ -142,13 +156,13 @@ impl<T: Read + Write> DfuConnection<T> {
             self.rx.clear();
             self.rx_pos = 0;
             match self.io.read(&mut tmp) {
-                Ok(0) => return Err(Error::Dfu("serial port closed".into())),
+                Ok(0) => return Err(Error::DfuLink("serial port closed".into())),
                 Ok(n) => self.rx.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::TimedOut => {
                     return Err(Error::Timeout { what: "DFU bootloader response", secs: 1 });
                 }
-                Err(e) => return Err(Error::Dfu(format!("serial read: {e}"))),
+                Err(e) => return Err(Error::DfuLink(format!("serial read: {e}"))),
             }
         }
     }
@@ -164,7 +178,8 @@ impl<T: Read + Write> DfuConnection<T> {
             return Err(Error::Dfu(format!("response for opcode 0x{:02x}, expected {op:?}", r[1])));
         }
         if r[2] != 0x01 {
-            return Err(Error::Dfu(format!("{op:?} failed: {}", result_text(r[2], r.get(3).copied()))));
+            let ext = if r[2] == RES_EXT_ERROR { r.get(3).copied() } else { None };
+            return Err(Error::DfuRejected { op, code: r[2], ext });
         }
         Ok(r[3..].to_vec())
     }
@@ -202,7 +217,13 @@ impl<T: Read + Write> DfuConnection<T> {
 
     /// Transfer the init packet and the image, then let the bootloader
     /// activate it (it resets into the application).
-    pub fn flash(&mut self, image: &[u8], progress: &mut dyn FnMut(DfuProgress)) -> Result<()> {
+    ///
+    /// The bootloader may reset before its answer to the last step is out,
+    /// so a lost answer there is not an error: the result then says the
+    /// activation is [`Activation::Unconfirmed`], and the caller finds out
+    /// by waiting for the application to start. An answer that does arrive
+    /// and is not a success fails the flash like at any other step.
+    pub fn flash(&mut self, image: &[u8], progress: &mut dyn FnMut(DfuProgress)) -> Result<Activation> {
         if image.is_empty() || !image.len().is_multiple_of(4) {
             return Err(Error::Dfu("image must be non-empty and a multiple of 4 bytes".into()));
         }
@@ -223,23 +244,32 @@ impl<T: Read + Write> DfuConnection<T> {
         }
         let mut hasher = crc32fast::Hasher::new();
         let mut done = 0usize;
+        let mut activation = Activation::Confirmed;
         for obj in image.chunks(max as usize) {
             self.create(ObjectType::Data, obj.len() as u32)?;
             self.stream(obj)?;
             hasher.update(obj);
             done += obj.len();
             self.check_crc(done, hasher.clone().finalize())?;
-            // The last Execute triggers activation + reset; the reply may not arrive.
+            // The last Execute triggers activation and a reset, so its
+            // reply may never arrive. Only that is let through: a refusal
+            // or a garbled reply means the bootloader is still there and
+            // the image is not running.
             let last = done == image.len();
             match self.request(OpCode::Execute, &[]) {
                 Ok(_) => {}
-                Err(e) if last => log::debug!("final execute: {e} (device probably reset)"),
+                Err(e) if last && reply_lost(&e) => {
+                    log::debug!("final execute: {e} (device probably reset)");
+                    activation = Activation::Unconfirmed;
+                }
                 Err(e) => return Err(e),
             }
             progress(DfuProgress::Data { done, total: image.len() });
         }
-        progress(DfuProgress::Done);
-        Ok(())
+        if activation == Activation::Confirmed {
+            progress(DfuProgress::Done);
+        }
+        Ok(activation)
     }
 }
 
@@ -370,7 +400,7 @@ mod tests {
         let mut steps = vec![];
         {
             let mut c = DfuConnection::new(&mut mock).unwrap();
-            c.flash(&image, &mut |p| steps.push(p)).unwrap();
+            assert_eq!(c.flash(&image, &mut |p| steps.push(p)).unwrap(), Activation::Confirmed);
         }
         assert_eq!(mock.data, image);
         assert_eq!(mock.init.as_deref(), Some(&init_packet::InitCommand::for_application(&image).encode()[..]));
@@ -385,6 +415,9 @@ mod tests {
         assert!(c.flash(&[1, 2, 3], &mut |_| {}).is_err());
         // Unsupported opcode -> readable error, no panic.
         let e = c.request(OpCode::Ping, &[1]).unwrap_err();
-        assert!(e.to_string().contains("not supported"), "{e}");
+        assert!(matches!(e, Error::DfuRejected { op: OpCode::Ping, code: 0x02, ext: None }), "{e:?}");
+        assert_eq!(e.to_string(), "Nordic DFU: Ping failed: opcode not supported (0x02)");
+        let e = Error::DfuRejected { op: OpCode::Execute, code: 0x0B, ext: Some(0x0C) };
+        assert_eq!(e.to_string(), "Nordic DFU: Execute failed: extended error 0x0b: verification failed (0x0c)");
     }
 }
