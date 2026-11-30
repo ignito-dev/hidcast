@@ -8,7 +8,9 @@
 #
 # Options (environment):
 #   SKIP_FIRMWARE=1   use the release firmware already in firmware/dist/release
-#                     (CI builds it once on Linux) instead of building it here
+#                     (CI builds it once on Linux) instead of building it here.
+#                     Either way the app build fails unless that directory
+#                     holds current release firmware for every board.
 #   OUT_NAME=…        base name of the .zip/.dmg (default HIDCast)
 #   TARGET=…          Rust target triple, e.g. x86_64-apple-darwin for an
 #                     Intel build on Apple silicon (default: this Mac's)
@@ -31,8 +33,8 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
 if [[ "${SKIP_FIRMWARE:-}" != 1 ]]; then
-  FLAVOR=release ./firmware/build.sh nicenano >/dev/null
-  FLAVOR=release ./firmware/build.sh pca10059 >/dev/null
+  # Every board there is a profile for (the directories in firmware/boards).
+  FLAVOR=release ./firmware/build.sh all >/dev/null
 fi
 target_args=()
 bin="target/release/hidcast"
@@ -40,7 +42,11 @@ if [[ -n "${TARGET:-}" ]]; then
   target_args=(--target "$TARGET")
   bin="target/$TARGET/release/hidcast"
 fi
+# HIDCAST_REQUIRE_RELEASE_FIRMWARE: the build fails unless it bundles release
+# firmware of the current version for every board (crates/hidcast-app/build.rs),
+# so a missing, stale or dev image can't end up in the .app.
 HIDCAST_FIRMWARE_DIR="${HIDCAST_FIRMWARE_DIR:-$root/firmware/dist/release}" \
+  HIDCAST_REQUIRE_RELEASE_FIRMWARE=1 \
   cargo build --release --locked -p hidcast-app --features embed-firmware "${target_args[@]+"${target_args[@]}"}"
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"

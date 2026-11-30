@@ -69,9 +69,14 @@ the udev rule (see the [guide](docs/GUIDE.md#permissions)).
 
 ```sh
 rustup target add thumbv7em-none-eabihf && rustup component add llvm-tools
-./firmware/build.sh nicenano
-cargo run -p hidcast-app --release
+FLAVOR=release ./firmware/build.sh all      # release firmware for every supported board
+HIDCAST_FIRMWARE_DIR=firmware/dist/release cargo run -p hidcast-app --release
 ```
+
+The app bundles the firmware it finds when it is built, and writes that to the dongles it sets
+up, so the firmware comes first. `FLAVOR=release` matters: without it the firmware is a
+development build, which lets the computer it is plugged into restart it into its bootloader and
+read its key there. Development builds are for a dongle on your own desk.
 
 See the [guide](docs/GUIDE.md) for platform notes, permissions, the command-line tool and
 troubleshooting.

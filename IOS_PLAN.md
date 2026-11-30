@@ -5,21 +5,28 @@ holding a receiver's PSK. The dongle and protocol don't change. Android isn't pl
 shared Rust core is shaped so a Kotlin app can reuse it.
 
 **Decisions:** shared Rust core through UniFFI, BLE in Swift (CoreBluetooth, not btleplug), and
-pairing by a one-time QR code that carries **only the key** (dev_id, PSK, name). Settings and
-macros are set up on the phone.
+pairing by a QR code plus a typed code that carry **only the key** (dev_id, PSK, name). The QR
+and its code are a sealed copy of the receiver's current key: they work until the receiver gets
+a new key, not just once (§2). Settings and macros are set up on the phone.
+
+**Built so far:** `hidcast-core` and `hidcast-ffi` (the driver, the pairing codec, advert
+matching), the Swift package `ios/HIDCastCore` around the generated bindings, and
+`scripts/build-ios-core.sh`, and the M1 test app in `ios/` (add a receiver by ID and key,
+connect, run link tests; see `ios/README.md`). The app's real screens (§3), QR scanning and the
+desktop's pairing screen are still to come (§4).
 
 ## 1. Architecture
 
 **A sync, sans-IO Rust core. Swift owns CoreBluetooth and the timers. No tokio on mobile.**
 
-### Crate changes
+### Crates
 
-| Crate | Change |
+| Crate | Role for mobile |
 |---|---|
-| `hidcast-capture` | `hidcast-link/src/layout.rs` moved here as `capture::layout`; `hidcast-link` re-exports it, so desktop code doesn't change. No feature flag needed: on iOS the OS backends are already compiled out and the stub `Unsupported` backend is used. Mobile reuses `HidKey`, `layout`, `hotkey` and the router. |
+| `hidcast-capture` | Holds the typing layouts (`capture::layout`; `hidcast-link` re-exports them for the desktop). No feature flag needed: on iOS the OS backends are compiled out and the stub `Unsupported` backend is used. Mobile reuses `HidKey`, `layout`, `hotkey` and the router. |
 | `hidcast-macros` | `tokio`, `tokio-util`, `directories` and the `hidcast-link` runner sit behind a default `desktop` feature. Mobile uses `Step`, parse, softkeys, validate and describe. |
-| **`hidcast-core`** (new, std) | `Driver` (the sans-IO session driver and job runner), the pairing codec, advert matching and GATT UUIDs. Depends on proto, capture and macros without `desktop`. Moving `target.rs` / `typing.rs` out of `hidcast-app` and the trackpad mapper wait until M2, when the phone UI needs them. |
-| **`hidcast-ffi`** (new) | Thin UniFFI 0.33 proc-macro wrappers (staticlib for iOS, cdylib for `uniffi-bindgen --library`), so UniFFI stays out of `core`. An Android app could later build the same crate with Kotlin bindings. |
+| **`hidcast-core`** (std) | `Driver` (the sans-IO session driver and job runner), the pairing codec, advert matching and GATT UUIDs. Depends on proto, capture and macros without `desktop`. `target.rs` / `typing.rs` are still in `hidcast-app`; they and the trackpad mapper move here in M2, when the phone UI needs them. |
+| **`hidcast-ffi`** | Thin UniFFI 0.33 proc-macro wrappers (staticlib for iOS, cdylib for `uniffi-bindgen --library`), so UniFFI stays out of `core`. An Android app could later build the same crate with Kotlin bindings. |
 
 ### `Driver` (one per receiver, kept across reconnects)
 
@@ -30,25 +37,63 @@ next_frame(now) -> Option<frame>               // call while canSendWriteWithout
 poll_event() -> Option<Event>                  // Active, CloseConnection,
                                                // Disconnected{reason, reconnect_in_ms, rescan},
                                                // Leds, Status, LinkQuality, TargetOs, JobProgress, JobDone
+is_active · is_busy
 key_down/key_up(HidKey) · set_swap_ctrl_gui · mouse_move · mouse_button · scroll
-release_all · identify · shutdown
-send_chord(keys) · type_text(text, layout, delay) · run_macro(macro, layout, gap) -> JobId · cancel(JobId)
+release_all · identify · shutdown · start
+send_chord(keys) · type_text(text, layout, delay) · run_macro(macro, layout, gap) -> JobId
+cancel(JobId) · cancel_all
 ```
 
-The driver owns the reconnect policy (backoff, "3 rejects before giving up",
-"rescan after a failed handshake"), so Swift only does what the events say.
-The FFI adds batch calls (`frames_due`, `events`) to cut FFI crossings.
+The driver owns the reconnect policy (backoff, "3 rejects before giving up", when to scan
+again), so Swift only does what the events say. The FFI adds batch calls (`frames_due`,
+`events`) to cut FFI crossings. The module docs of `crates/hidcast-core/src/driver.rs` are the
+reference; in short:
 
-- **How it works:** it wraps proto's `HostEndpoint`, keeps the desired state (keyboard, mouse,
-  consumer, system) and turns it into frames.
-- **Sending:** it always sends the latest state and sends a heartbeat after 50 ms with no traffic.
-  Jobs (chords, typing, macros) expand into timed reports plus `Sync`, and each one waits for its
-  `SyncAck`, as the desktop does.
-- **Other rules it handles:** the 2 s handshake deadline and the "3 Rejects before final" rule.
+- **How it works:** it wraps proto's `HostEndpoint`, tracks what the user holds (keyboard, mouse
+  buttons, consumer, system) and turns input into frames when `next_frame` is called and the
+  frame budget allows.
+- **Sending:** every key and button press and release is kept, in the order it was made across
+  keyboard, media keys and mouse buttons. A touch UI reports a tap as down and up in one
+  callback, before any frame can go out; it still reaches the target as a press and a release.
+  Only a full queue (64 transitions) falls back to the final state of each interface, which
+  loses taps but never leaves a key held. Mouse motion and scrolling add up until there is room.
+  With nothing else to send, a heartbeat goes out after 50 ms. Input made while not connected is
+  not replayed: a new session asserts only what is held at that moment.
+- **Jobs** (chords, typing, macros) expand into timed reports plus `Sync`, and each step waits
+  up to 1 s for its `SyncAck`, as on the desktop. While a job runs it owns the keyboard, consumer
+  and system reports. What the user holds meanwhile is tracked and sent when the last job
+  finishes, fails or is cancelled; a key pressed and released entirely during a job is never
+  sent. The mouse stays live.
+- **Other rules it handles:** the handshake deadline (3 s from `on_connected`; the receiver's
+  own limit is 2 s) and the "3 Rejects before final" rule.
 - **Write pacing:** iOS gives no completion for write-without-response, so the driver caps output
-  at about 2 frames per connection interval (configurable), gated by
-  `canSendWriteWithoutResponse`. This stops a backlog building in CoreBluetooth's queue.
-- **Free function:** `match_adv(mfg_data, [(dev_id, psk)]) -> Option<dev_id>` wraps `adv::matches`.
+  with a token bucket: 2 frames back to back, refilled by one every 8 ms (about 2 frames per iOS
+  connection interval; both configurable), gated by `canSendWriteWithoutResponse`. This stops a
+  backlog building in CoreBluetooth's queue.
+- **Free function:** `advert_matches(manufacturer_data, psk) -> bool` wraps `adv::matches` for
+  one key. `manufacturer_data` is `kCBAdvDataManufacturerData` as CoreBluetooth gives it,
+  company ID included; Swift calls it for each stored receiver.
+
+**Shutdown and start.** `shutdown()` stays in effect until `start()`: after it the driver
+answers any `on_connected` with `CloseConnection`, sends nothing and schedules no reconnect, so
+a CoreBluetooth callback that arrives late cannot reopen the session. Swift calls `start()` when
+the user (or the return to the foreground) asks for the session again, and then scans or
+connects as on first launch, unless `is_active()` is still true; a new driver needs no
+`start()`. With nothing connected, the `CloseConnection` that `shutdown()` emits means: stop the
+scan, `cancelPeripheralConnection` on a pending connect, and cancel the reconnect timer;
+`Disconnected{Closed}` is reported once per shutdown.
+
+**Failed connects.** A failed connect (`on_connect_failed`) comes back with `rescan = true`: the
+receiver takes a new random address at every start and every 15 minutes while it advertises
+unconnected, so a `CBPeripheral` that does not connect is dropped and the next attempt scans.
+Only a link lost after an active session retries the cached peripheral once without a scan.
+CoreBluetooth never times out a pending connect, so Swift runs its own timer (about 6 s for a
+cached peripheral, as the desktop does), calls `cancelPeripheralConnection` and then
+`on_connect_failed`.
+
+The M1 test app is simpler than this allows: it makes a new driver for every connection (so it
+never needs `start()`), never keeps a peripheral, and scans before every attempt, with its own
+limits of 10 s for the search and 8 s for the setup.
 
 ### Threading
 
@@ -60,7 +105,8 @@ The FFI adds batch calls (`frames_due`, `events`) to cut FFI crossings.
 ### Build
 
 - `scripts/build-ios-core.sh` (runs on a Mac):
-  1. `cargo build --release` for `aarch64-apple-ios` and `aarch64-apple-ios-sim`.
+  1. `cargo build` of `hidcast-ffi` for `aarch64-apple-ios` and `aarch64-apple-ios-sim`
+     (release, or `PROFILE=dev`).
   2. `uniffi-bindgen generate --library` to produce the Swift bindings.
   3. `xcodebuild -create-xcframework`, then put the result in the local Swift package
      `ios/HIDCastCore/` (binaryTarget plus generated Swift).
@@ -71,22 +117,34 @@ The FFI adds batch calls (`frames_due`, `events`) to cut FFI crossings.
   `ios/Config/Local.xcconfig` (`DEVELOPMENT_TEAM = …`, not committed). `xcodebuild test` runs
   the unit tests and one UI walkthrough in the simulator, which has no Bluetooth: the link
   itself needs a real device.
-- Linux CI runs `cargo check --target aarch64-apple-ios -p hidcast-ffi`. Every dependency is pure
-  Rust, so no SDK is needed.
+- CI's `ios-core` job (macOS) runs the script and compiles the Swift package for the iOS
+  simulator; it does not build the app. On Linux, `cargo check --target aarch64-apple-ios -p
+  hidcast-ffi` type-checks the core by hand: every dependency is pure Rust, so no SDK is needed.
 
 ## 2. Pairing (QR) and security
 
-**Payload:** `HIDCAST1:` followed by Crockford base32 (uppercase, so the QR uses alphanumeric mode) of:
+**What pairing is.** An invite (QR plus code) is a sealed copy of the receiver's current key,
+the long-lived one in its key page. `create_invite` draws a random code and salt and encrypts
+the key under them; `open_invite` is a pure function of the QR text and the code. Nothing is
+redeemed, counted or expired, on the phone, the desktop or the receiver. A saved QR together
+with its code recovers that key again at any time, until the receiver is given a new key
+(desktop **Replace key…**). The UI has to say so wherever it shows an invite.
+
+**Payload.** The format is defined in `crates/hidcast-core/src/pairing.rs` (module docs, `seal`
+and `open_with`) and pinned byte for byte by `STANDARD_VECTOR` and the `standard_cost_vector`
+test there. This is a summary of it, not a second definition. `HIDCAST1:` is followed by
+Crockford base32 (uppercase, so the QR uses alphanumeric mode) of:
 
 ```
-ver(1)=1 ‖ salt(16) ‖ ChaCha20-Poly1305_k(nonce=0, aad="hidcast pair v1",
-                         postcard{dev_id u64, psk [u8;32], name ≤32B}) ‖ tag(16)
-k = Argon2id(code, salt, m=64 MiB, t=3, p=1)
+envelope = ver(1)=1 ‖ salt(16) ‖ ChaCha20-Poly1305_k(nonce=0, aad="hidcast pair v1", body) ‖ tag(16)
+body     = dev_id (8 bytes, little endian) ‖ psk(32) ‖ name_len(1) ‖ name (UTF-8, ≤ 32 bytes)
+k        = Argon2id(code, salt, m=64 MiB, t=3, p=1)
 ```
 
-That's about 110 bytes, roughly a version 8 QR. A zero nonce is safe because each salt gives a new
-key. Scanning happens only inside the app: there's no URL scheme, so the system Camera and other
-scanners never handle it.
+The body is fixed-layout bytes, not postcard. The envelope is 74 bytes plus the name, so at most
+106, roughly a version 8 QR. A zero nonce is safe because each salt gives a new key. Scanning
+happens only inside the app: there's no URL scheme, so the system Camera and other scanners
+never handle it.
 
 **The code is 8 Crockford base32 characters (40 bits), shown as `XXXX-XXXX` and case-insensitive.**
 
@@ -94,19 +152,21 @@ scanners never handle it.
   about 10⁴ guesses/s on a GPU rig takes about 2 minutes.
 - **Why 8 characters is enough:** 2⁴⁰ at the same rate takes about 3.5 years for half the space.
   Typing it takes about 5 seconds.
-- **Why two steps:** a code shown next to the QR protects nothing. The desktop dialog shows the
-  **QR first; "Next" hides it and shows the code**. A single screenshot, screen share or CCTV frame
-  never holds both.
+- **Why two steps:** a code shown next to the QR protects nothing. The desktop dialog is to show
+  the **QR first; "Next" hides it and shows the code**. A single screenshot, screen share or CCTV
+  frame never holds both.
 
-**Desktop:**
+**Desktop (planned, not built).** `hidcast-app` has no pairing screen, no `share` command and no
+QR dependency yet; only the codec exists, in `hidcast-core::pairing`, so the desktop and the
+phone will share one implementation and one test vector. The plan:
 
 - Settings → Receiver gets **"Pair a phone…"**, which works without the dongle plugged in. It
   warns "Anyone with this QR and code can control <target> until you replace the key" and closes
-  itself after 5 minutes.
-- New CLI command `hidcast receivers share <name>` prints a half-block terminal QR, waits for
+  itself after 5 minutes. Closing the dialog only takes the invite off the screen: a copy that
+  was photographed or saved stays valid.
+- A CLI command `hidcast receivers share <name>` prints a half-block terminal QR, waits for
   Enter, clears the screen, then prints the code.
-- QR rendering uses the `qrcode` crate. Encoding lives in `hidcast-core::pairing`, so the desktop
-  and the phone share one implementation and one set of test vectors.
+- QR rendering with the `qrcode` crate.
 
 **Phone:**
 
@@ -121,8 +181,9 @@ scanners never handle it.
 **Revocation:**
 
 - "Forget receiver" on the phone deletes its Keychain item.
-- For a lost phone, use desktop **Replace key…** (needs USB), then share the new key with the other
-  controllers. This affects every controller holding the key, and the UI says so.
+- For a lost phone, or an invite that may have been copied, use desktop **Replace key…** (needs
+  USB), then share the new key with the other controllers. This affects every controller holding
+  the key, and the UI says so. It is the only revocation there is.
 - Per-controller keys are out of scope for v1.
 
 ## 3. Screens
@@ -164,7 +225,8 @@ Held mouse buttons, sticky modifiers and running jobs show as chips, each with a
 **Lifecycle:**
 
 - App becomes inactive: `release_all`, cancel jobs, leave hardware mode.
-- App goes to the background: send `ReleaseAll`, flush, disconnect.
+- App goes to the background: `shutdown()`, which cancels jobs, sends `ReleaseAll` and then asks
+  for the connection to be closed. Back in the foreground: `start()`, then scan and connect.
 - If iOS suspends the app before that, the dongle's 150 ms failsafe releases everything.
 - No background BLE and no state restoration.
 
@@ -188,7 +250,9 @@ verified from the desktop app but not yet from the phone.
 
 **Still to test on the phone** (paused, to continue later): Caps Lock and the lock LEDs following
 it, on a build with the 2.2.1+ core; the pointer test's frames per second; and the kill-the-app
-release. iOS doesn't expose the connection interval, so that has to be read on the receiver.
+release. The core has since changed how it sends input (ordered transitions, jobs own the
+keyboard, shutdown until `start()`; §1), and that has not run on a phone at all: repeat the
+M1 checks on a build with the current core. iOS doesn't expose the connection interval, so that has to be read on the receiver.
 
 **Known bug:** the receiver reports a Mac target as "iPadOS/iOS" (see the guide's known issues).
 
@@ -198,8 +262,9 @@ release. iOS doesn't expose the connection interval, so that has to be read on t
   request follows Apple's Accessory Design Guidelines (min ≥ 15 ms, min + 15 ≤ max, supervision
   timeout 2–6 s). At 30 ms, 50 ms heartbeats against the 150 ms failsafe leave about 2 lost
   intervals of margin; measure this in M1.
-- **MTU:** a frame is at most 68 B (≤ 73 ATT). iOS usually negotiates 185, but check
-  `maximumWriteValueLength(.withoutResponse)` on connect and fail loudly if it's too small.
+- **MTU:** a frame is at most 70 bytes (`MAX_FRAME_LEN`), which needs an ATT MTU of 73. iOS
+  usually negotiates 185, but check `maximumWriteValueLength(.withoutResponse)` against
+  `min_write_length()` on connect and fail loudly if it's too small.
 - **Write backlog:** confirm the frames-per-interval cap keeps mouse latency below about 50 ms.
 - **Pointer lock:** granted only in full-screen scenes, not Slide Over, and possibly limited in
   Stage Manager. The UI must explain when it's refused.
@@ -212,6 +277,11 @@ release. iOS doesn't expose the connection interval, so that has to be read on t
   takeover; the UI only explains it.
 - **Pasteboard:** reading the clipboard shows iOS's paste prompt, so read it only when the user taps.
 - **Company ID:** `COMPANY_ID = 0xFFFF` must be replaced before a public release.
+- **Invites are not single-use.** Nothing limits how often or for how long a QR and its code
+  open (§2), and nothing can: the invite carries the receiver's own key and the receiver takes no
+  part in pairing. An invite that works once, or expires, needs a different design, such as a key
+  per controller that the receiver can be told to drop. None of that is designed or built. Until
+  then, a leaked invite is handled like a leaked key: replace the key.
 
 ## 6. Other ideas (optional, not v1)
 
