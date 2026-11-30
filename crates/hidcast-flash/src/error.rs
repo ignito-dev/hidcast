@@ -64,6 +64,17 @@ pub enum Error {
     #[error("Nordic DFU: {0}")]
     Dfu(String),
 
+    /// The DFU bootloader answered a request with an error code: it is
+    /// still there, and it said no. `ext` is the detail that comes with the
+    /// "extended error" code.
+    #[error("Nordic DFU: {op:?} failed: {}", crate::dfu::result_text(*.code, *.ext))]
+    DfuRejected { op: crate::dfu::OpCode, code: u8, ext: Option<u8> },
+
+    /// The serial link to the DFU bootloader broke (port closed, read or
+    /// write error), as it does when the bootloader resets.
+    #[error("Nordic DFU: {0}")]
+    DfuLink(String),
+
     #[error("timed out after {secs}s waiting for {what}")]
     Timeout { what: &'static str, secs: u64 },
 }

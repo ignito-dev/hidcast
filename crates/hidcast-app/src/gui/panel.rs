@@ -247,7 +247,10 @@ impl HidcastView {
                 col = col.child(div().text_color(p.muted).child(d.summary.clone()));
             }
         }
-        if d.others > 0 {
+        if let Some(c) = &d.conflict {
+            // Why the buttons above are off, and what to do about it.
+            col = col.child(note(IconName::TriangleAlert, theme::red(), c.message(), p));
+        } else if d.others > 0 {
             col = col.child(div().text_size(px(size::SMALL)).text_color(p.muted).child(format!(
                 "{} more plugged in. Unplug the others to manage them one at a time.",
                 d.others

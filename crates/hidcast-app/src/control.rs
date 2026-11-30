@@ -616,9 +616,6 @@ impl ReceiverSource for StoreReceivers {
         });
         self.with(|s| s.set_typing(&dev_id_hex(dev_id), t).map(|_| ()))
     }
-    fn board(&self, dev_id: u64) -> Option<String> {
-        self.with(|s| s.find_by_dev_id(dev_id)).ok().flatten().map(|m| m.board)
-    }
     fn key_store(&self) -> controller::KeyStoreView {
         use crate::store::{KeyStoreKind, Settings};
         let dir = match self.config_dir() {

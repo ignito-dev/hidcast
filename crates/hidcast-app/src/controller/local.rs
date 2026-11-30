@@ -7,7 +7,7 @@
 //! [`super::Radio`]. Blocking [`LocalUsb`] calls run on tokio's blocking pool.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hidcast_link::{Connector, Layout, Link, LinkConfig, LinkEvent};
 use hidcast_proto::crypto::Psk;
@@ -95,6 +95,16 @@ pub fn key_only(running: Option<&FwInfo>, bundled: Option<&BundledInfo>, bootloa
         && b.flavor == r.flavor
 }
 
+/// Why a write failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteError {
+    /// Nothing was sent: the board is as it was.
+    NotStarted(String),
+    /// It failed after data went to the bootloader: the board may hold any
+    /// part of the image, the key included.
+    Interrupted(String),
+}
+
 /// This computer's USB, for receivers plugged into it.
 pub trait LocalUsb: Send + Sync + 'static {
     /// One cheap poll. Called about every 1.5 s, never on the UI thread.
@@ -105,13 +115,17 @@ pub trait LocalUsb: Send + Sync + 'static {
     fn identify(&self, serial: Option<&str>) -> Result<(), String>;
     /// USB `ENTER_BOOTLOADER` (dev firmware only).
     fn enter_bootloader_usb(&self, serial: Option<&str>) -> Result<(), UsbBootloaderError>;
-    /// Wait for a bootloader (for `board`, if given) to appear.
-    fn wait_bootloader(&self, board: Option<&str>, timeout: Duration) -> Result<Detected, String>;
+    /// Wait for the bootloader of `start`, a running `board` receiver that
+    /// was just asked to restart. `before`: everything that was plugged in
+    /// when it was asked, by which its bootloader is told from any other
+    /// (see [`new_bootloader`]).
+    fn wait_bootloader(&self, start: &Detected, board: &str, before: &[Detected], timeout: Duration) -> Result<Detected, NoBootloader>;
     /// Write the bundled firmware for `board` to the bootloader `target`.
     /// `progress` gets 0.0..=1.0.
-    fn write(&self, target: &Detected, board: &str, mode: &WriteMode, progress: &mut dyn FnMut(f32)) -> Result<(), String>;
-    /// Wait for a HIDCast receiver to start, and read it.
-    fn wait_running(&self, timeout: Duration) -> Result<FwInfo, String>;
+    fn write(&self, target: &Detected, board: &str, mode: &WriteMode, progress: &mut dyn FnMut(f32)) -> Result<(), WriteError>;
+    /// Wait for the receiver that was written to start, and read it. Other
+    /// receivers plugged in are not it (see [`look`]).
+    fn wait_running(&self, expect: &Expect, timeout: Duration) -> Result<Restarted, RestartError>;
 }
 
 /// No USB access (tests).
@@ -132,19 +146,297 @@ impl LocalUsb for NoLocalUsb {
     fn enter_bootloader_usb(&self, _: Option<&str>) -> Result<(), UsbBootloaderError> {
         Err(UsbBootloaderError::Failed(NO_USB.into()))
     }
-    fn wait_bootloader(&self, _: Option<&str>, _: Duration) -> Result<Detected, String> {
-        Err(NO_USB.into())
+    fn wait_bootloader(&self, _: &Detected, _: &str, _: &[Detected], _: Duration) -> Result<Detected, NoBootloader> {
+        Err(NoBootloader::NotYet)
     }
-    fn write(&self, _: &Detected, _: &str, _: &WriteMode, _: &mut dyn FnMut(f32)) -> Result<(), String> {
-        Err(NO_USB.into())
+    fn write(&self, _: &Detected, _: &str, _: &WriteMode, _: &mut dyn FnMut(f32)) -> Result<(), WriteError> {
+        Err(WriteError::NotStarted(NO_USB.into()))
     }
-    fn wait_running(&self, _: Duration) -> Result<FwInfo, String> {
-        Err(NO_USB.into())
+    fn wait_running(&self, _: &Expect, _: Duration) -> Result<Restarted, RestartError> {
+        Err(RestartError::NotSeen)
     }
 }
 
 #[cfg(test)]
 const NO_USB: &str = "no USB access in this mode";
+
+// ---------------------------------------------------- which one is which ---
+//
+// More than one board can be plugged into this computer. A setup or update
+// follows one of them through two USB re-enumerations (into its bootloader,
+// then back into HIDCast), and nothing here may take another board for it:
+// that would put a key on the wrong board, or report on the wrong one.
+
+/// The same device in two polls: a bootloader by where it is, a running
+/// receiver by its USB serial (the chip's ID).
+pub fn same_device(a: &Detected, b: &Detected) -> bool {
+    match (a, b) {
+        (Detected::Bootloader { kind: k1, location: l1, .. }, Detected::Bootloader { kind: k2, location: l2, .. }) => k1 == k2 && l1 == l2,
+        (Detected::Running { serial: s1, .. }, Detected::Running { serial: s2, .. }) => s1 == s2,
+        _ => false,
+    }
+}
+
+/// Why a setup or update of one device can't start with what else is
+/// plugged in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Conflict {
+    /// Another bootloader that could be this board's: the same board, or
+    /// one that can't be identified. `location`: where it is.
+    OtherBootloader { location: String },
+    /// Another running receiver with the same USB serial, or neither has
+    /// one.
+    SameSerial,
+}
+
+impl Conflict {
+    pub fn message(&self) -> String {
+        match self {
+            Conflict::OtherBootloader { .. } => "Another board in update mode is plugged in. Unplug it first, so only this one can be written.".into(),
+            Conflict::SameSerial => "Another HIDCast receiver is plugged in, and the two can't be told apart. Unplug the other one first.".into(),
+        }
+    }
+}
+
+/// Whether a setup or update of `start` could hit something else in `found`
+/// (pure, tested). `board`: `start`'s board, `None` when unknown.
+///
+/// Other devices may stay plugged in as long as they can be told from
+/// `start` at every step: running receivers by their serial, bootloaders of
+/// another board by their board. Refused are:
+/// - another bootloader of the same board, or an unidentified one. A UF2
+///   drive doesn't say which USB device it is, so the bootloader `start`
+///   restarts into could not be told from it for certain;
+/// - another running receiver with `start`'s serial (or both without one).
+pub fn conflict(found: &[Detected], start: &Detected, board: Option<&str>) -> Option<Conflict> {
+    if matches!(start, Detected::Running { .. }) && found.iter().filter(|d| same_device(d, start)).count() > 1 {
+        return Some(Conflict::SameSerial);
+    }
+    found.iter().find_map(|d| match d {
+        Detected::Bootloader { location, board: b, .. }
+            if !same_device(d, start) && (b.is_none() || board.is_none() || b.as_deref() == board) =>
+        {
+            Some(Conflict::OtherBootloader { location: location.clone() })
+        }
+        _ => None,
+    })
+}
+
+/// Why no bootloader was accepted after a restart request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoBootloader {
+    /// The receiver still runs, or nothing new is in update mode.
+    NotYet,
+    /// Something new in update mode, but not recognisably this board.
+    /// `location`: where it is.
+    Other { location: String },
+    /// More than one new bootloader of this board.
+    Several,
+    /// Another receiver went away at the same time: the new bootloader may
+    /// be that one's.
+    Unsure,
+}
+
+/// One poll's answer to "has `start` reached its bootloader?" (pure,
+/// tested). `before`: everything that was plugged in when it was asked to
+/// restart.
+///
+/// A bootloader doesn't say which receiver it was (a UF2 drive is just a
+/// drive), so it is taken for `start`'s only when nothing else can explain
+/// it:
+/// - `start` no longer runs;
+/// - the bootloader was not there before;
+/// - it says it is a `board` (any known board when `None`): a drive that
+///   doesn't identify itself could be anything;
+/// - it is the only such one, and every other receiver that ran before
+///   still does (one that was reset by hand just then would look the same).
+pub fn new_bootloader(found: &[Detected], start: &Detected, board: Option<&str>, before: &[Detected]) -> Result<Detected, NoBootloader> {
+    if found.iter().any(|d| same_device(d, start)) {
+        return Err(NoBootloader::NotYet);
+    }
+    let new = found.iter().filter(|d| matches!(d, Detected::Bootloader { .. }) && !before.iter().any(|p| same_device(p, d)));
+    let (ours, other): (Vec<&Detected>, Vec<&Detected>) = new.partition(
+        |d| matches!(d, Detected::Bootloader { board: Some(b), .. } if board.is_none_or(|want| want == b.as_str())),
+    );
+    let d = match (ours.as_slice(), other.first()) {
+        ([d], _) => *d,
+        ([], Some(Detected::Bootloader { location, .. })) => return Err(NoBootloader::Other { location: location.clone() }),
+        ([], _) => return Err(NoBootloader::NotYet),
+        _ => return Err(NoBootloader::Several),
+    };
+    let left = |b: &Detected| matches!(b, Detected::Running { .. }) && !same_device(b, start) && !found.iter().any(|f| same_device(f, b));
+    if before.iter().any(left) {
+        return Err(NoBootloader::Unsure);
+    }
+    Ok(d.clone())
+}
+
+/// Poll until [`new_bootloader`] finds the bootloader, or `timeout`.
+/// Blocking: for [`LocalUsb::wait_bootloader`] implementations.
+pub fn wait_new_bootloader(
+    mut poll: impl FnMut() -> Vec<Detected>,
+    start: &Detected,
+    board: Option<&str>,
+    before: &[Detected],
+    timeout: Duration,
+    every: Duration,
+) -> Result<Detected, NoBootloader> {
+    let t0 = Instant::now();
+    loop {
+        match new_bootloader(&poll(), start, board, before) {
+            Ok(d) => return Ok(d),
+            Err(e) if t0.elapsed() >= timeout => return Err(e),
+            Err(_) => std::thread::sleep(every),
+        }
+    }
+}
+
+/// How to recognise, after a write, the receiver that was written.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Expect {
+    /// Its USB serial, when the job started from it running. The serial is
+    /// the chip's ID, so it is the same after any write. `None`: it started
+    /// in its bootloader, which has no serial to go by.
+    pub serial: Option<String>,
+    /// The ID it must report: the key just written, or the key it keeps.
+    pub dev_id: Option<u64>,
+    /// The serials of the other receivers that were running before the
+    /// write: none of them is the one written.
+    pub bystanders: Vec<Option<String>>,
+}
+
+impl Expect {
+    /// For a job on `start`, with `found` plugged in before the write.
+    pub fn new(found: &[Detected], start: &Detected, dev_id: Option<u64>) -> Self {
+        let serial = match start {
+            Detected::Running { serial, .. } => serial.clone(),
+            Detected::Bootloader { .. } => None,
+        };
+        let bystanders = found
+            .iter()
+            .filter(|d| !same_device(d, start))
+            .filter_map(|d| match d {
+                Detected::Running { serial, .. } => Some(serial.clone()),
+                Detected::Bootloader { .. } => None,
+            })
+            .collect();
+        Expect { serial, dev_id, bystanders }
+    }
+}
+
+/// The receiver that came back after a write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restarted {
+    pub serial: Option<String>,
+    pub info: FwInfo,
+    /// It is the receiver that was written: it has its serial, or reports
+    /// the expected ID. Otherwise it is only the one receiver that appeared
+    /// since the write, which is most likely it.
+    pub certain: bool,
+}
+
+/// One poll's answer to "is the written receiver back?".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Look {
+    Found(Restarted),
+    /// Nothing that could be it (other receivers may be plugged in).
+    NotYet,
+    /// It is there, but `GET_INFO` failed.
+    Unreadable(String),
+    /// More than one candidate, and no telling which was written.
+    Several,
+}
+
+/// Find the written receiver among what runs now (pure, tested):
+/// 1. the one with its serial, whatever it reports;
+/// 2. else the one that reports the expected ID, unless it is a bystander;
+/// 3. else, for a board that started in its bootloader (no serial known),
+///    the only receiver that was not running before the write.
+///
+/// A receiver that was already running before the write is never it.
+pub fn look(found: &[Detected], expect: &Expect) -> Look {
+    let running: Vec<(&Option<String>, &Result<FwInfo, String>)> = found
+        .iter()
+        .filter_map(|d| match d {
+            Detected::Running { serial, info } => Some((serial, info)),
+            Detected::Bootloader { .. } => None,
+        })
+        .collect();
+    let one = |serial: &Option<String>, info: &Result<FwInfo, String>, certain: bool| match info {
+        Ok(i) => Look::Found(Restarted { serial: serial.clone(), info: i.clone(), certain }),
+        Err(e) => Look::Unreadable(e.clone()),
+    };
+    if expect.serial.is_some()
+        && let Some((serial, info)) = running.iter().find(|(serial, _)| **serial == expect.serial)
+    {
+        return one(serial, info, true);
+    }
+    if let Some(id) = expect.dev_id {
+        let named_bystander = |serial: &Option<String>| serial.is_some() && expect.bystanders.contains(serial);
+        let by_id: Vec<_> =
+            running.iter().filter(|(serial, info)| !named_bystander(serial) && info.as_ref().is_ok_and(|i| i.dev_id == Some(id))).collect();
+        match by_id.as_slice() {
+            [] => {}
+            [(serial, info)] => return one(serial, info, true),
+            _ => return Look::Several,
+        }
+    }
+    if expect.serial.is_some() {
+        return Look::NotYet;
+    }
+    let new: Vec<_> = running.iter().filter(|(serial, _)| !expect.bystanders.contains(serial)).collect();
+    match new.as_slice() {
+        [] => Look::NotYet,
+        [(serial, info)] => one(serial, info, false),
+        _ => Look::Several,
+    }
+}
+
+/// Why the written receiver was not found running again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestartError {
+    /// No receiver that could be it showed up in time.
+    NotSeen,
+    /// It showed up, but could not be read.
+    Unreadable(String),
+    /// More than one receiver showed up that could be it.
+    Several,
+}
+
+/// How long a receiver that has shown up gets to answer `GET_INFO`: its
+/// vendor interface can take a moment after it enumerates.
+const READ_GRACE: Duration = Duration::from_secs(3);
+
+/// Poll until [`look`] finds the written receiver, or `timeout`. Blocking:
+/// for [`LocalUsb::wait_running`] implementations.
+pub fn wait_restarted(
+    mut poll: impl FnMut() -> Vec<Detected>,
+    expect: &Expect,
+    timeout: Duration,
+    every: Duration,
+) -> Result<Restarted, RestartError> {
+    let mut deadline = Instant::now() + timeout;
+    let mut graced = false;
+    loop {
+        let last = match look(&poll(), expect) {
+            Look::Found(r) => return Ok(r),
+            l => l,
+        };
+        let now = Instant::now();
+        if matches!(last, Look::Unreadable(_)) && !graced {
+            graced = true;
+            deadline = deadline.max(now + READ_GRACE.min(timeout));
+        }
+        if now >= deadline {
+            return Err(match last {
+                Look::Unreadable(e) => RestartError::Unreadable(e),
+                Look::Several => RestartError::Several,
+                Look::NotYet | Look::Found(_) => RestartError::NotSeen,
+            });
+        }
+        std::thread::sleep(every);
+    }
+}
 
 // ------------------------------------------------------------------ view ---
 
@@ -224,6 +516,8 @@ pub struct LocalDevice {
     pub default_name: String,
     /// More HIDCast dongles plugged in than this one.
     pub others: usize,
+    /// One of the others makes writing this one unsafe ([`conflict`]).
+    pub conflict: Option<Conflict>,
 }
 
 impl LocalDevice {
@@ -233,9 +527,10 @@ impl LocalDevice {
     pub fn is_running(&self) -> bool {
         matches!(self.kind, LocalKind::Known | LocalKind::UnknownKey | LocalKind::NoKey | LocalKind::Unreadable(_))
     }
-    /// Setup / update need bundled firmware for a known board.
+    /// Setup / update need bundled firmware for a known board, and nothing
+    /// else plugged in that it could be confused with.
     pub fn can_write(&self) -> bool {
-        self.bundled.is_some() && !matches!(self.kind, LocalKind::UnsupportedBoard | LocalKind::Unreadable(_))
+        self.bundled.is_some() && self.conflict.is_none() && !matches!(self.kind, LocalKind::UnsupportedBoard | LocalKind::Unreadable(_))
     }
     pub fn bundled_text(&self) -> String {
         match &self.bundled {
@@ -319,6 +614,7 @@ pub fn resolve(
                     reset_problem: false,
                     default_name,
                     others: 0,
+                    conflict: None,
                 },
                 None => LocalDevice {
                     kind: LocalKind::UnsupportedBoard,
@@ -337,6 +633,7 @@ pub fn resolve(
                     reset_problem: false,
                     default_name,
                     others: 0,
+                    conflict: None,
                 },
             }
         }
@@ -357,6 +654,7 @@ pub fn resolve(
             reset_problem: false,
             default_name,
             others: 0,
+            conflict: None,
         },
         Detected::Running { serial, info: Ok(i) } => {
             let known = i.dev_id.and_then(|id| receivers.iter().find(|r| r.dev_id == id));
@@ -391,10 +689,12 @@ pub fn resolve(
                 reset_problem: r.panic || r.resetreas & (ResetInfo::DOG | ResetInfo::LOCKUP) != 0,
                 default_name,
                 others: 0,
+                conflict: None,
             }
         }
     };
     dev.others = found.len() - 1;
+    dev.conflict = dev.board.as_deref().and_then(|b| conflict(found, d, Some(b)));
     Some(dev)
 }
 
@@ -459,7 +759,6 @@ pub struct JobRequest {
     pub board: String,
     /// The key in our store for this receiver (it is replaced on SetUp).
     pub old: Option<ReceiverInfo>,
-    pub old_board: String,
     /// SetUp: name and layout for the new key.
     pub name: String,
     pub layout: Layout,
@@ -518,8 +817,8 @@ pub async fn enter_bootloader_over_link(
 
 /// Put a running receiver into its bootloader, by the path [`update_path`]
 /// picks, and wait for the bootloader. Returns it unchanged if it already is
-/// one.
-async fn ensure_bootloader(ctx: &JobCtx, req: &JobRequest) -> Result<Detected, String> {
+/// one. `found`: what was plugged in just before.
+async fn ensure_bootloader(ctx: &JobCtx, req: &JobRequest, found: &[Detected]) -> Result<Detected, String> {
     let (serial, info) = match &req.start {
         Detected::Bootloader { .. } => return Ok(req.start.clone()),
         Detected::Running { serial, info } => (serial.clone(), info.clone()),
@@ -549,10 +848,21 @@ async fn ensure_bootloader(ctx: &JobCtx, req: &JobRequest) -> Result<Detected, S
     }
     ctx.step("Waiting for update mode…");
     let usb = ctx.usb.clone();
-    let (board, t) = (req.board.clone(), req.bootloader_timeout);
-    blocking(move || usb.wait_bootloader(Some(&board), t))
-        .await?
-        .map_err(|e| format!("The receiver didn't reach update mode ({e}). {MANUAL_BOOTLOADER}"))
+    let (start, board, before, t) = (req.start.clone(), req.board.clone(), found.to_vec(), req.bootloader_timeout);
+    blocking(move || usb.wait_bootloader(&start, &board, &before, t)).await?.map_err(|e| match e {
+        NoBootloader::NotYet => format!("The receiver didn't reach update mode. {MANUAL_BOOTLOADER}"),
+        NoBootloader::Other { .. } => {
+            "A board reached update mode, but it isn't recognised as this receiver, so nothing was written. Unplug it and plug it in again.".into()
+        }
+        NoBootloader::Several => {
+            "More than one board reached update mode at once, so nothing was written. Unplug all but this receiver and try again.".into()
+        }
+        NoBootloader::Unsure => {
+            "Another receiver went away at the same moment, so it isn't certain which board is in update mode, and nothing was written. \
+             Unplug the others and try again."
+                .into()
+        }
+    })
 }
 
 async fn ble_enter_bootloader(ctx: &JobCtx, dev_id: u64, psk: Psk, tweak: Option<super::LinkTweak>) -> Result<(), String> {
@@ -575,29 +885,125 @@ async fn ble_enter_bootloader(ctx: &JobCtx, dev_id: u64, psk: Psk, tweak: Option
     }
 }
 
-/// Undoes the key-store change of a failed setup: removes the new key and
-/// puts the old one back. Dropping it armed (the job was cancelled before
-/// the write started) rolls back too.
-struct Rollback {
+/// The key-store side of a setup. The new key is stored before the write,
+/// so a written board is never left with a key nobody has, and the key it
+/// replaces stays in the store until the receiver is seen running with the
+/// new one. While it isn't known which key the receiver holds, both are
+/// kept: a key is only ever removed when the receiver certainly doesn't
+/// have it.
+///
+/// Names are unique in the store, so a replaced key that has the new key's
+/// name is parked under another name meanwhile.
+///
+/// Dropping it before the write started (the job was cancelled) undoes the
+/// change.
+struct PendingKey {
     store: Arc<dyn ReceiverSource>,
     new_id: u64,
-    old: Option<(ReceiverInfo, String)>,
-    armed: bool,
+    new_name: String,
+    /// The new key is in the store.
+    added: bool,
+    old: Option<Replaced>,
+    undo_on_drop: bool,
 }
 
-impl Rollback {
-    fn run(&mut self) {
-        if !std::mem::take(&mut self.armed) {
-            return;
+/// The key a setup replaces.
+struct Replaced {
+    dev_id: u64,
+    name: String,
+    /// The name it has in the store while the new key carries its own.
+    parked_as: Option<String>,
+}
+
+/// A free name for a key whose own name goes to its replacement:
+/// "bench-1 (previous key)", "bench-1 (previous key 2)", …
+fn parked_name(name: &str, taken: &[String]) -> String {
+    (1u32..)
+        .map(|n| if n == 1 { format!("{name} (previous key)") } else { format!("{name} (previous key {n})") })
+        .find(|c| !taken.contains(c))
+        .unwrap_or_else(|| format!("{name} (previous key)"))
+}
+
+impl PendingKey {
+    /// Store `rx`, the new key for a `board` receiver, next to the key it
+    /// replaces (`old`).
+    fn stage(store: Arc<dyn ReceiverSource>, rx: &ReceiverInfo, board: &str, old: Option<&ReceiverInfo>) -> Result<Self, String> {
+        let mut pk = PendingKey {
+            store,
+            new_id: rx.dev_id,
+            new_name: rx.name.clone(),
+            added: false,
+            old: old.map(|o| Replaced { dev_id: o.dev_id, name: o.name.clone(), parked_as: None }),
+            undo_on_drop: true,
+        };
+        if let Some(o) = pk.old.as_mut().filter(|o| o.name == rx.name) {
+            let parked = pk
+                .store
+                .list()
+                .map(|l| parked_name(&o.name, &l.into_iter().map(|r| r.name).collect::<Vec<_>>()))
+                .and_then(|parked| pk.store.rename(o.dev_id, &parked).map(|()| parked))
+                .map_err(|e| format!("Could not replace the old key: {e}"))?;
+            o.parked_as = Some(parked);
         }
-        if let Err(e) = self.store.forget(self.new_id) {
-            log::warn!("rollback: could not remove the unused key {:016x}: {e}", self.new_id);
+        // On an error, dropping `pk` puts the old key's name back.
+        pk.store.add(rx, board).map_err(|e| format!("Could not save the key: {e}"))?;
+        pk.added = true;
+        save_prefs(&*pk.store, rx).map_err(|e| format!("Could not save the key: {e}"))?;
+        Ok(pk)
+    }
+
+    /// The write is about to start: from here the board may have the new
+    /// key, so a cancelled job no longer undoes the change.
+    fn hold(&mut self) {
+        self.undo_on_drop = false;
+    }
+
+    /// The receiver certainly doesn't have the new key: remove it, and give
+    /// the old key its name back.
+    fn discard(&mut self) {
+        self.undo_on_drop = false;
+        if std::mem::take(&mut self.added)
+            && let Err(e) = self.store.forget(self.new_id)
+        {
+            log::warn!("could not remove the unused key {:016x}: {e}", self.new_id);
         }
-        if let Some((o, board)) = &self.old {
-            let r = self.store.add(o, board).and_then(|()| save_prefs(&*self.store, o));
-            if let Err(e) = r {
-                log::warn!("rollback: could not restore {:?}: {e}", o.name);
-            }
+        if let Some(o) = &mut self.old
+            && o.parked_as.take().is_some()
+            && let Err(e) = self.store.rename(o.dev_id, &o.name)
+        {
+            log::warn!("could not restore the name of {:?}: {e}", o.name);
+        }
+    }
+
+    /// The receiver runs with the new key: the old one is of no use now.
+    fn commit(&mut self) {
+        self.undo_on_drop = false;
+        if let Some(o) = self.old.take()
+            && let Err(e) = self.store.forget(o.dev_id)
+        {
+            log::warn!("could not remove the replaced key {:016x}: {e}", o.dev_id);
+        }
+    }
+
+    /// It isn't known which key the receiver holds: keep both. Returns that
+    /// as a sentence for the user.
+    fn keep(&mut self) -> String {
+        self.undo_on_drop = false;
+        match &self.old {
+            Some(o) => format!(
+                "Both keys stay saved, in case the receiver has either: the new one as “{}”, the old one as “{}”.",
+                self.new_name,
+                o.parked_as.as_ref().unwrap_or(&o.name)
+            ),
+            None => format!("The new key stays saved as “{}”, in case the receiver has it.", self.new_name),
+        }
+    }
+}
+
+impl Drop for PendingKey {
+    fn drop(&mut self) {
+        if self.undo_on_drop {
+            self.discard();
         }
     }
 }
@@ -617,12 +1023,6 @@ fn save_prefs(store: &dyn ReceiverSource, rx: &ReceiverInfo) -> Result<(), Strin
     Ok(())
 }
 
-impl Drop for Rollback {
-    fn drop(&mut self) {
-        self.run();
-    }
-}
-
 fn new_key() -> Result<KeyPage, String> {
     let mut psk = [0u8; 32];
     getrandom::fill(&mut psk).map_err(|e| format!("random number generator failed: {e}"))?;
@@ -630,12 +1030,67 @@ fn new_key() -> Result<KeyPage, String> {
     Ok(KeyPage { dev_id, psk })
 }
 
+/// What came back after a write, against the key it must now report.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// The written receiver runs, with the right key.
+    Verified(FwInfo),
+    /// The written receiver runs, but with another key or none.
+    NotApplied,
+    /// It can't be said. Why, as sentences for the user.
+    Unknown(String),
+}
+
+/// Judge the outcome of a write (pure, tested). `key`: the ID of the key
+/// that was written, if one was.
+fn verdict(key: Option<u64>, back: Result<Restarted, RestartError>) -> Verdict {
+    match back {
+        Ok(r) if key.is_none_or(|id| r.info.dev_id == Some(id)) => Verdict::Verified(r.info),
+        Ok(r) if r.certain => Verdict::NotApplied,
+        // Only "a receiver that wasn't there before": too little to throw
+        // a key away on.
+        Ok(_) => Verdict::Unknown(
+            "A receiver started after the write, but it doesn't have the key that was written. If it is this receiver, set it up again.".into(),
+        ),
+        Err(RestartError::NotSeen) => Verdict::Unknown(
+            "The receiver was written, but it didn't come back in time, so the result couldn't be checked. Unplug it and plug it in again.".into(),
+        ),
+        Err(RestartError::Unreadable(e)) => Verdict::Unknown(format!(
+            "The receiver was written and restarted, but it can't be read ({e}), so the result couldn't be checked. Unplug it and plug it in again."
+        )),
+        Err(RestartError::Several) => Verdict::Unknown(
+            "The receiver was written, but more than one receiver started at once, so the result couldn't be checked. Unplug the others, then plug this one in again."
+                .into(),
+        ),
+    }
+}
+
 /// Run a setup or update to the end. Ok = the message for the panel.
 pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
-    let target = ensure_bootloader(&ctx, &req).await?;
+    let name = req.name.trim();
+    if req.kind == LocalJobKind::SetUp && name.is_empty() {
+        return Err("Give the receiver a name.".into());
+    }
+    // What is plugged in right now: the panel's poll can be over a second
+    // old, and everything below tells this receiver from the rest by it.
+    let usb = ctx.usb.clone();
+    let found = blocking(move || usb.detect()).await?;
+    // Also what makes the Bluetooth request safe: it must reach a receiver
+    // on this computer's USB, never one plugged into a target.
+    if !found.iter().any(|d| same_device(d, &req.start)) {
+        return Err("That receiver is gone. Plug it in again.".into());
+    }
+    if let Some(c) = conflict(&found, &req.start, Some(&req.board)) {
+        return Err(c.message());
+    }
+    let target = ensure_bootloader(&ctx, &req, &found).await?;
     let is_dfu = matches!(target, Detected::Bootloader { kind: BootloaderKind::NordicDfu, .. });
+    let running = match &req.start {
+        Detected::Running { info: Ok(i), .. } => Some(i),
+        _ => None,
+    };
 
-    let mut rollback = None;
+    let mut pending = None;
     let mode = match req.kind {
         LocalJobKind::Update if is_dfu => {
             // The DFU bootloader erases the key page: re-send the known key.
@@ -645,21 +1100,6 @@ pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
         LocalJobKind::Update => WriteMode::Update,
         LocalJobKind::SetUp => {
             let k = new_key()?;
-            let name = req.name.trim();
-            if name.is_empty() {
-                return Err("Give the receiver a name.".into());
-            }
-            // Store the key BEFORE writing, so a written board is never
-            // orphaned; roll back if the write fails.
-            let mut rb = Rollback {
-                store: ctx.store.clone(),
-                new_id: k.dev_id,
-                old: req.old.clone().map(|o| (o, req.old_board.clone())),
-                armed: true,
-            };
-            if let Some(o) = &req.old {
-                ctx.store.forget(o.dev_id).map_err(|e| format!("Could not replace the old key: {e}"))?;
-            }
             // A new key for a known receiver keeps its target settings.
             let old = req.old.as_ref();
             let rx = ReceiverInfo {
@@ -671,16 +1111,7 @@ pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
                 swap: old.map(|o| o.swap).unwrap_or_default(),
                 typing: old.map(|o| o.typing).unwrap_or_default(),
             };
-            let saved = ctx.store.add(&rx, &req.board).and_then(|()| save_prefs(&*ctx.store, &rx));
-            if let Err(e) = saved {
-                rb.run();
-                return Err(format!("Could not save the key: {e}"));
-            }
-            rollback = Some(rb);
-            let running = match &req.start {
-                Detected::Running { info: Ok(i), .. } => Some(i),
-                _ => None,
-            };
+            pending = Some(PendingKey::stage(ctx.store.clone(), &rx, &req.board, old)?);
             let kind = match &target {
                 Detected::Bootloader { kind, .. } => *kind,
                 Detected::Running { .. } => BootloaderKind::Uf2,
@@ -692,45 +1123,55 @@ pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
             }
         }
     };
+    // The key it reports afterwards: the one written, else the one it has.
+    let key = mode.key().map(|k| k.dev_id);
+    let expect = Expect::new(&found, &req.start, key.or(running.and_then(|i| i.dev_id)));
 
     ctx.step(if matches!(mode, WriteMode::KeyOnly(_)) { "Writing the new key…" } else { "Writing firmware…" });
     (ctx.progress)(JobStep::Fraction(0.));
-    // From here a cancelled job keeps the key: the board may have it.
-    if let Some(rb) = rollback.as_mut() {
-        rb.armed = false;
+    if let Some(p) = pending.as_mut() {
+        p.hold();
     }
     let usb = ctx.usb.clone();
     let progress = ctx.progress.clone();
     let p2 = progress.clone();
     let (t2, board, m2) = (target.clone(), req.board.clone(), mode.clone());
-    let written = blocking(move || usb.write(&t2, &board, &m2, &mut |f| p2(JobStep::Fraction(f)))).await.and_then(|r| r);
-    if let Err(e) = written {
-        if let Some(rb) = rollback.as_mut() {
-            rb.armed = true;
-            rb.run();
+    let written = blocking(move || usb.write(&t2, &board, &m2, &mut |f| p2(JobStep::Fraction(f))))
+        .await
+        .unwrap_or_else(|e| Err(WriteError::Interrupted(e)));
+    match written {
+        Ok(()) => {}
+        Err(WriteError::NotStarted(e)) => {
+            if let Some(p) = pending.as_mut() {
+                p.discard();
+            }
+            return Err(format!("Writing failed: {e}"));
         }
-        return Err(format!("Writing failed: {e}"));
+        Err(WriteError::Interrupted(e)) => {
+            return Err(match pending.as_mut() {
+                Some(p) => format!("Writing failed: {e}. Part of it may have reached the receiver. {}", p.keep()),
+                None => format!("Writing failed: {e}"),
+            });
+        }
     }
 
     progress(JobStep::Step("Waiting for the receiver to restart…".into()));
     let usb = ctx.usb.clone();
     let t = req.restart_timeout;
-    let info = match blocking(move || usb.wait_running(t)).await? {
-        Ok(i) => i,
-        Err(e) => return Err(format!("The firmware was written, but the receiver didn't start: {e}")),
-    };
-    match mode.key() {
-        Some(k) if info.dev_id != Some(k.dev_id) => {
-            if let Some(rb) = rollback.as_mut() {
-                rb.armed = true;
-                rb.run();
-            }
+    let back = blocking(move || usb.wait_running(&expect, t)).await.unwrap_or_else(|e| Err(RestartError::Unreadable(e)));
+    match (verdict(key, back), pending.as_mut()) {
+        (Verdict::Verified(_), Some(p)) => {
+            p.commit();
+            Ok("Done. Unplug it and plug it into the computer you want to control.".into())
+        }
+        (Verdict::Verified(i), None) => Ok(format!("Updated to {}.", fw_text(Some(i.version), i.flavor))),
+        (Verdict::NotApplied, Some(p)) => {
+            p.discard();
             Err("The receiver restarted without the new key. Try again.".into())
         }
-        _ => Ok(match req.kind {
-            LocalJobKind::SetUp => "Done. Unplug it and plug it into the computer you want to control.".into(),
-            LocalJobKind::Update => format!("Updated to {}.", fw_text(Some(info.version), info.flavor)),
-        }),
+        (Verdict::NotApplied, None) => Err("The receiver restarted without its key. Set it up again.".into()),
+        (Verdict::Unknown(why), Some(p)) => Err(format!("{why} {}", p.keep())),
+        (Verdict::Unknown(why), None) => Err(why),
     }
 }
 
@@ -841,5 +1282,232 @@ mod tests {
         let v = resolve(&[d], &[rx(5, "a")], None, &bundled, KeyPlatform::Other).unwrap();
         assert!(v.reset_problem);
         assert!(v.reset_text().unwrap().starts_with("Watchdog"));
+    }
+
+    // ------------------------------------------------ which one is which ---
+
+    /// A running receiver with this serial, reporting this ID.
+    fn run(serial: Option<&str>, id: Option<u64>) -> Detected {
+        Detected::Running {
+            serial: serial.map(str::to_owned),
+            info: Ok(FwInfo { dev_id: id, version: (0, 2, 0), flavor: Some(Flavor::Release), board: "nicenano".into(), last_reset: ResetInfo::default() }),
+        }
+    }
+    fn unreadable(serial: &str) -> Detected {
+        Detected::Running { serial: Some(serial.into()), info: Err("stalled".into()) }
+    }
+    fn uf2(location: &str, board: Option<&str>) -> Detected {
+        Detected::Bootloader { kind: BootloaderKind::Uf2, location: location.into(), board: board.map(str::to_owned), model: None }
+    }
+    fn dfu(location: &str) -> Detected {
+        Detected::Bootloader { kind: BootloaderKind::NordicDfu, location: location.into(), board: Some("pca10059".into()), model: None }
+    }
+
+    #[test]
+    fn conflicts() {
+        let nn = Some("nicenano");
+        let me = run(Some("S"), Some(5));
+        let other_boot = |location: &str| Some(Conflict::OtherBootloader { location: location.into() });
+
+        // Alone, or next to things that can be told apart from it.
+        assert_eq!(conflict(std::slice::from_ref(&me), &me, nn), None);
+        assert_eq!(conflict(&[run(Some("B"), Some(6)), me.clone()], &me, nn), None, "another serial");
+        assert_eq!(conflict(&[run(None, Some(6)), me.clone()], &me, nn), None, "the other has no serial, this one does");
+        assert_eq!(conflict(&[dfu("COM7"), me.clone()], &me, nn), None, "a bootloader of another board");
+
+        // A bootloader this receiver's could be taken for.
+        assert_eq!(conflict(&[me.clone(), uf2("/a", nn)], &me, nn), other_boot("/a"), "same board");
+        assert_eq!(conflict(&[me.clone(), uf2("/a", None)], &me, nn), other_boot("/a"), "unidentified");
+        assert_eq!(conflict(&[me.clone(), dfu("COM7")], &me, None), other_boot("COM7"), "own board unknown: any bootloader");
+
+        // Two running receivers that can't be told apart.
+        assert_eq!(conflict(&[run(Some("S"), Some(6)), me.clone()], &me, nn), Some(Conflict::SameSerial));
+        let anon = run(None, Some(5));
+        assert_eq!(conflict(&[run(None, Some(6)), anon.clone()], &anon, nn), Some(Conflict::SameSerial), "neither has a serial");
+        assert_eq!(conflict(&[run(Some("B"), Some(6)), anon.clone()], &anon, nn), None);
+
+        // Starting from a bootloader: the write goes to where it is.
+        let boot = uf2("/a", nn);
+        assert_eq!(conflict(std::slice::from_ref(&boot), &boot, nn), None);
+        assert_eq!(conflict(&[run(Some("B"), Some(6)), boot.clone()], &boot, nn), None, "running receivers are no obstacle");
+        assert_eq!(conflict(&[boot.clone(), uf2("/b", nn)], &boot, nn), other_boot("/b"));
+        assert_eq!(conflict(&[uf2("/b", None), boot.clone()], &boot, nn), other_boot("/b"));
+        assert_eq!(conflict(&[dfu("COM7"), boot.clone()], &boot, nn), None);
+
+        // The panel model carries it, and turns writing off.
+        let d = resolve(&[me.clone(), uf2("/a", nn)], &[rx(5, "a")], None, &bundled, KeyPlatform::Other).unwrap();
+        assert_eq!(d.conflict, other_boot("/a"));
+        assert!(!d.can_write());
+        let d = resolve(&[me.clone(), run(Some("B"), Some(6))], &[rx(5, "a")], Some(5), &bundled, KeyPlatform::Other).unwrap();
+        assert_eq!((d.conflict.clone(), d.others), (None, 1));
+        assert!(d.can_write());
+    }
+
+    #[test]
+    fn the_receivers_bootloader_is_the_one_that_appears() {
+        let nn = Some("nicenano");
+        let me = run(Some("S"), Some(5));
+        let other = |location: &str| Err(NoBootloader::Other { location: location.into() });
+        let alone = std::slice::from_ref(&me);
+        assert_eq!(new_bootloader(&[], &me, nn, alone), Err(NoBootloader::NotYet));
+        assert_eq!(new_bootloader(&[uf2("/a", nn)], &me, nn, alone), Ok(uf2("/a", nn)));
+        // While the receiver still runs, a bootloader is someone else's.
+        assert_eq!(new_bootloader(&[me.clone(), uf2("/a", nn)], &me, nn, alone), Err(NoBootloader::NotYet));
+
+        // One that was there before the request is never it.
+        let before = [me.clone(), uf2("/a", nn)];
+        assert_eq!(new_bootloader(&[uf2("/a", nn)], &me, nn, &before), Err(NoBootloader::NotYet));
+        assert_eq!(new_bootloader(&[uf2("/a", nn), uf2("/b", nn)], &me, nn, &before), Ok(uf2("/b", nn)));
+        // Also when it only now says what it is.
+        assert_eq!(new_bootloader(&[uf2("/a", nn)], &me, nn, &[me.clone(), uf2("/a", None)]), Err(NoBootloader::NotYet));
+
+        // It must say it is this board.
+        assert_eq!(new_bootloader(&[uf2("/a", None)], &me, nn, alone), other("/a"), "unidentified drive");
+        assert_eq!(new_bootloader(&[dfu("COM7")], &me, nn, alone), other("COM7"), "another board");
+        assert_eq!(new_bootloader(&[uf2("/a", None), uf2("/b", nn)], &me, nn, alone), Ok(uf2("/b", nn)));
+        assert_eq!(new_bootloader(&[uf2("/a", nn), uf2("/b", nn)], &me, nn, alone), Err(NoBootloader::Several));
+
+        // Board unknown: any board that identifies itself.
+        assert_eq!(new_bootloader(&[dfu("COM7")], &me, None, alone), Ok(dfu("COM7")));
+        assert_eq!(new_bootloader(&[uf2("/a", None)], &me, None, alone), other("/a"));
+
+        // Another receiver keeps running next to it: fine. It went away
+        // too: the bootloader may be either one's.
+        let bystander = run(Some("B"), Some(6));
+        let before = [bystander.clone(), me.clone()];
+        assert_eq!(new_bootloader(&[bystander.clone(), uf2("/a", nn)], &me, nn, &before), Ok(uf2("/a", nn)));
+        assert_eq!(new_bootloader(&[uf2("/a", nn)], &me, nn, &before), Err(NoBootloader::Unsure));
+        // The bystander was reset by hand and the receiver never restarted.
+        assert_eq!(new_bootloader(&[me.clone(), uf2("/a", nn)], &me, nn, &before), Err(NoBootloader::NotYet));
+
+        let mut polls = 0;
+        let poll = || {
+            polls += 1;
+            if polls < 3 { vec![me.clone(), uf2("/a", nn)] } else { vec![uf2("/b", nn), uf2("/a", nn)] }
+        };
+        let ms = Duration::from_millis;
+        let before = [me.clone(), uf2("/a", nn)];
+        assert_eq!(wait_new_bootloader(poll, &me, nn, &before, ms(2000), ms(1)), Ok(uf2("/b", nn)));
+        assert_eq!(wait_new_bootloader(|| vec![uf2("/a", nn)], &me, nn, &before, ms(20), ms(1)), Err(NoBootloader::NotYet));
+    }
+
+    #[test]
+    fn finds_the_written_receiver_among_others() {
+        let found = |r: &Detected, certain: bool| match r {
+            Detected::Running { serial, info: Ok(i) } => Look::Found(Restarted { serial: serial.clone(), info: i.clone(), certain }),
+            _ => unreachable!(),
+        };
+        let bystander = run(Some("B"), Some(6));
+
+        // Started running (serial S), next to a bystander that is listed
+        // first and is the only one there right after the write.
+        let me = run(Some("S"), Some(5));
+        let e = Expect::new(&[bystander.clone(), me.clone()], &me, Some(7));
+        assert_eq!(e, Expect { serial: Some("S".into()), dev_id: Some(7), bystanders: vec![Some("B".into())] });
+        assert_eq!(look(std::slice::from_ref(&bystander), &e), Look::NotYet, "the bystander is never it");
+        let back = run(Some("S"), Some(7));
+        assert_eq!(look(&[bystander.clone(), back.clone()], &e), found(&back, true));
+        // It is back with its old key: still it, for certain.
+        assert_eq!(look(&[bystander.clone(), me.clone()], &e), found(&me, true));
+        assert_eq!(look(&[bystander.clone(), unreadable("S")], &e), Look::Unreadable("stalled".into()));
+        // A stranger plugged in meanwhile is not it either.
+        assert_eq!(look(&[bystander.clone(), run(Some("X"), Some(8))], &e), Look::NotYet);
+        // Its serial is unreadable this time, but nothing else has that ID.
+        let anon = run(None, Some(7));
+        assert_eq!(look(&[bystander.clone(), anon.clone()], &e), found(&anon, true));
+        // A bystander is not it even if it reports the same ID (a copied key).
+        let kept = Expect { dev_id: Some(6), ..e.clone() };
+        assert_eq!(look(std::slice::from_ref(&bystander), &kept), Look::NotYet);
+        assert_eq!(look(&[run(Some("X"), Some(7)), run(Some("Y"), Some(7))], &e), Look::Several);
+
+        // Started in its bootloader: no serial to go by.
+        let boot = uf2("/a", Some("nicenano"));
+        let e = Expect::new(&[bystander.clone(), boot.clone()], &boot, Some(7));
+        assert_eq!(e, Expect { serial: None, dev_id: Some(7), bystanders: vec![Some("B".into())] });
+        assert_eq!(look(std::slice::from_ref(&bystander), &e), Look::NotYet);
+        let back = run(Some("N"), Some(7));
+        assert_eq!(look(&[bystander.clone(), back.clone()], &e), found(&back, true), "it reports the key just written");
+        // The only newcomer, with another key: probably it, not certainly.
+        let odd = run(Some("N"), None);
+        assert_eq!(look(&[bystander.clone(), odd.clone()], &e), found(&odd, false));
+        assert_eq!(look(&[bystander.clone(), unreadable("N")], &e), Look::Unreadable("stalled".into()));
+        assert_eq!(look(&[run(Some("N"), None), run(Some("M"), None)], &e), Look::Several);
+        // Two newcomers, one with the new key: that one.
+        assert_eq!(look(&[run(Some("M"), None), back.clone()], &e), found(&back, true));
+
+        // A firmware-only update from the bootloader: nothing known but who
+        // was there before.
+        let e = Expect::new(&[bystander.clone(), run(None, Some(9)), boot.clone()], &boot, None);
+        assert_eq!(look(&[bystander.clone(), run(None, Some(9))], &e), Look::NotYet);
+        assert_eq!(look(&[bystander.clone(), run(None, Some(9)), odd.clone()], &e), found(&odd, false));
+        // A receiver without a serial can't be told from the bystander without one.
+        assert_eq!(look(&[bystander.clone(), run(None, Some(9)), run(None, Some(3))], &e), Look::NotYet);
+    }
+
+    #[test]
+    fn waits_for_the_written_receiver() {
+        let ms = Duration::from_millis;
+        let bystander = run(Some("B"), Some(6));
+        let e = Expect { serial: Some("S".into()), dev_id: Some(7), bystanders: vec![Some("B".into())] };
+        let mut polls = 0;
+        let poll = || {
+            polls += 1;
+            match polls {
+                1 | 2 => vec![bystander.clone()],
+                3 => vec![bystander.clone(), unreadable("S")],
+                _ => vec![bystander.clone(), run(Some("S"), Some(7))],
+            }
+        };
+        let r = wait_restarted(poll, &e, ms(2000), ms(1)).unwrap();
+        assert_eq!((r.serial.as_deref(), r.info.dev_id, r.certain), (Some("S"), Some(7), true));
+
+        assert_eq!(wait_restarted(|| vec![bystander.clone()], &e, ms(20), ms(1)), Err(RestartError::NotSeen));
+        assert_eq!(wait_restarted(|| vec![unreadable("S")], &e, ms(20), ms(1)), Err(RestartError::Unreadable("stalled".into())));
+        let anon = Expect { serial: None, dev_id: None, bystanders: vec![] };
+        assert_eq!(wait_restarted(|| vec![run(Some("M"), None), run(Some("N"), None)], &anon, ms(20), ms(1)), Err(RestartError::Several));
+
+        // Showing up just before the deadline still leaves time to answer.
+        let t0 = Instant::now();
+        let poll = || match t0.elapsed() {
+            t if t < ms(200) => vec![],
+            t if t < ms(350) => vec![unreadable("S")],
+            _ => vec![run(Some("S"), Some(7))],
+        };
+        assert!(wait_restarted(poll, &e, ms(300), ms(1)).is_ok());
+    }
+
+    #[test]
+    fn verdicts() {
+        let back = |id: Option<u64>, certain: bool| match run(Some("S"), id) {
+            Detected::Running { serial, info: Ok(info) } => Ok(Restarted { serial, info, certain }),
+            _ => unreachable!(),
+        };
+        let unknown = |v: Verdict, part: &str| match v {
+            Verdict::Unknown(why) => assert!(why.contains(part), "{why}"),
+            v => panic!("{v:?}"),
+        };
+        // A key was written.
+        assert!(matches!(verdict(Some(7), back(Some(7), true)), Verdict::Verified(i) if i.dev_id == Some(7)));
+        assert_eq!(verdict(Some(7), back(Some(5), true)), Verdict::NotApplied);
+        assert_eq!(verdict(Some(7), back(None, true)), Verdict::NotApplied);
+        unknown(verdict(Some(7), back(Some(5), false)), "doesn't have the key that was written");
+        unknown(verdict(Some(7), Err(RestartError::NotSeen)), "didn't come back in time");
+        unknown(verdict(Some(7), Err(RestartError::Unreadable("stalled".into()))), "can't be read (stalled)");
+        unknown(verdict(Some(7), Err(RestartError::Several)), "more than one receiver started");
+        // Firmware only: whatever key it has stays.
+        assert!(matches!(verdict(None, back(Some(5), true)), Verdict::Verified(_)));
+        assert!(matches!(verdict(None, back(None, false)), Verdict::Verified(_)));
+        unknown(verdict(None, Err(RestartError::NotSeen)), "didn't come back in time");
+    }
+
+    #[test]
+    fn parked_names() {
+        let taken = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parked_name("bench-1", &taken(&["bench-1"])), "bench-1 (previous key)");
+        assert_eq!(parked_name("bench-1", &taken(&["bench-1", "bench-1 (previous key)"])), "bench-1 (previous key 2)");
+        assert_eq!(
+            parked_name("bench-1", &taken(&["bench-1 (previous key)", "bench-1 (previous key 2)"])),
+            "bench-1 (previous key 3)"
+        );
     }
 }

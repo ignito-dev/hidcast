@@ -146,10 +146,6 @@ pub trait ReceiverSource: Send + Sync + 'static {
     fn set_typing(&self, _dev_id: u64, _opts: TypeOptions) -> Result<(), String> {
         Err(READ_ONLY.into())
     }
-    /// Board recorded for a receiver ("nicenano"), if known.
-    fn board(&self, _dev_id: u64) -> Option<String> {
-        None
-    }
     fn key_store(&self) -> KeyStoreView {
         KeyStoreView::default()
     }
@@ -1943,9 +1939,14 @@ impl Core {
             self.warn(format!("This build of HIDCast has no firmware for the {board} board."));
             return;
         }
+        // Something else plugged in that this one could be confused with:
+        // don't even ask it to restart.
+        if let Some(c) = local::conflict(&self.detected, &start, Some(&board)) {
+            self.warn(c.message());
+            return;
+        }
         let dev_id = dev.dev_id();
         let old = dev_id.and_then(|id| self.receivers.iter().find(|r| r.dev_id == id).cloned());
-        let old_board = dev_id.and_then(|id| self.receivers_src.board(id)).unwrap_or_else(|| board.clone());
         // One Bluetooth connection per receiver: drop ours to it first.
         if dev_id.is_some() && dev_id == self.selected {
             self.disconnect_current();
@@ -1975,7 +1976,6 @@ impl Core {
             start,
             board,
             old,
-            old_board,
             name,
             layout,
             link_tweak: self.cfg.link_tweak.clone(),
