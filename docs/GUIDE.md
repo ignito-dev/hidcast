@@ -27,7 +27,7 @@ Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC
 | Board | Bootloader | Status |
 |---|---|---|
 | nice!nano / "SuperMini nRF52840" clones (tested: [Annadue nRF52840 board](https://www.amazon.co.uk/dp/B0DGWWZGPD)) | Adafruit UF2 (shows up as a `NICENANO` drive) | ✅ macOS and iOS; ❌ a Windows laptop can't find the tested board: its radio is off frequency (see below) |
-| [GeeekPi / makerdiary nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) | makerdiary UF2 0.7.1 (shows up as a `UF2BOOT` drive; hold the button while plugging in, or double-tap it) | written, untested (`mdkdongle`) |
+| [GeeekPi / makerdiary nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) | makerdiary UF2 0.7.1 (shows up as a `UF2BOOT` drive; hold the button while plugging in) | ✅ sets up and advertises; a Windows laptop finds it (`mdkdongle`) |
 | Nordic nRF52840 Dongle (PCA10059) | Nordic Open USB bootloader | written, untested |
 
 ## Quick start (from source)
@@ -143,6 +143,10 @@ It reports the 32 MHz crystal's error and the radio offset it causes (Bluetooth 
 ±150 kHz), the 32.768 kHz timing clock's error against what the firmware declares, and the two
 compared on the board itself. The computer's own clock is the reference, so allow about ±20 ppm.
 Firmware can't correct the 32 MHz crystal on the nRF52840: use a different board.
+
+The 32.768 kHz crystal is checked at every boot instead: if it runs more than ±100 ppm from the
+32 MHz crystal, the firmware uses the calibrated RC oscillator. `hidcast info` shows the choice and
+the measured error.
 
 ## Permissions
 

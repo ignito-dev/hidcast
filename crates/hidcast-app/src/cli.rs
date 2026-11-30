@@ -13,7 +13,7 @@ use hidcast_flash::mgmt::Receiver;
 use hidcast_flash::{Flasher, Mode, Progress};
 use hidcast_proto::board::{self, BoardProfile, Bootloader};
 use hidcast_proto::keypage::KeyPage;
-use hidcast_proto::usb::Flavor;
+use hidcast_proto::usb::{Flavor, LfClock};
 
 use crate::controller::local::{self, BootloaderKind, BundledInfo, FwInfo, default_receiver_name};
 use crate::dongle::{Target, pick_target, wait_for_bootloader};
@@ -854,9 +854,19 @@ fn info(s: &SelectArgs, store: &KeyStore) -> Result<()> {
         ),
         None => println!("flavor:   unknown (firmware too old to report it)"),
     }
-    match i.lf_clock {
-        Some(c) => println!("clock:    {}", c.name()),
-        None => println!("clock:    unknown (firmware too old to report it; it uses the internal RC oscillator)"),
+    match (i.lf_clock, i.lf_crystal_ppm) {
+        (Some(LfClock::Crystal), Some(ppm)) => println!(
+            "clock:    {} (checked at boot: {ppm:+} ppm against the 32 MHz crystal)",
+            LfClock::Crystal.name()
+        ),
+        (Some(LfClock::Rc), Some(ppm)) => println!(
+            "clock:    {} (the 32.768 kHz crystal ran {ppm:+} ppm off the 32 MHz crystal at boot, beyond ±{} ppm)",
+            LfClock::Rc.name(),
+            hidcast_proto::usb::LF_CRYSTAL_MAX_PPM
+        ),
+        (Some(LfClock::Rc), None) => println!("clock:    {} (no 32.768 kHz crystal found)", LfClock::Rc.name()),
+        (Some(c), None) => println!("clock:    {}", c.name()),
+        (None, _) => println!("clock:    unknown (firmware too old to report it; it uses the internal RC oscillator)"),
     }
     println!(
         "reset:    {} (RESETREAS 0x{:08x}{})",

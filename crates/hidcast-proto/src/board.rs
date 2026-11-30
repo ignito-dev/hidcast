@@ -93,7 +93,8 @@ pub const PCA10059: BoardProfile = BoardProfile {
 ///   bootloader a dongle shipped with.
 /// - RGB LED, common anode, active low: green P0.22, red P0.23, blue P0.24.
 ///   The button is wired to RESET (P0.18): double-tap it for the bootloader.
-/// - A 32.768 kHz crystal (Y2) is fitted, so the firmware uses it (`lfxo`).
+/// - A 32.768 kHz crystal (Y2) is fitted. On the board tested it runs about
+///   120 ppm fast, so the firmware's boot check picks the RC oscillator.
 pub const MDK_DONGLE: BoardProfile = BoardProfile {
     name: "mdkdongle",
     match_board_ids: &["nRF52840-MDK-USB-DONGLE", "nRF52840-Dongle-v1"],

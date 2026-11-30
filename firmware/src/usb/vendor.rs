@@ -61,6 +61,7 @@ pub fn device_info() -> DeviceInfo {
         flavor: Some(FLAVOR),
         target_os: Some(super::os::target_os()),
         lf_clock: Some(crate::clock::chosen()),
+        lf_crystal_ppm: crate::clock::crystal_ppm(),
     }
 }
 
