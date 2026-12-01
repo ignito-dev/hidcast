@@ -12,7 +12,9 @@ a new key, not just once (§2). Settings and macros are set up on the phone.
 **Built so far:** `hidcast-core` and `hidcast-ffi` (the driver, the pairing codec, advert
 matching), the Swift package `ios/HIDCastCore` around the generated bindings, and
 `scripts/build-ios-core.sh`, and the M1 test app in `ios/` (add a receiver by ID and key,
-connect, run link tests; see `ios/README.md`). The app's real screens (§3), QR scanning and the
+connect, run link tests; see `ios/README.md`). For M2, the trackpad gesture mapper
+(`hidcast_core::trackpad`, exported as `HidcastTrackpad`) is built and tested against the
+driver; the screens that use it are not. The app's real screens (§3), QR scanning and the
 desktop's pairing screen are still to come (§4).
 
 ## 1. Architecture
