@@ -505,8 +505,8 @@ What is not finished. Open questions that need a measurement or a decision are i
 - A Linux host.
 - Firmware 2.4.0's delivery tracking (§4) on real targets: BIOS setup screens, targets that
   sleep and wake, USB 1.1 hubs and KVM switches.
-- Target-OS detection misreads a Mac as "iPadOS/iOS" (seen on macOS 27 with both tested
-  dongles, §6a); the signatures need retuning.
+- Target-OS detection on a Mac with firmware 2.6.0 (§6a): the fix follows from the classifier
+  and its tests, and has not been run against a Mac. No iPhone or iPad has been a target.
 - Controlling from a Windows host through the MDK dongle, and the iPhone test app's remaining
   checks (IOS_PLAN.md).
 
@@ -525,7 +525,8 @@ What is not finished. Open questions that need a measurement or a decision are i
 - The phone app, and the desktop's side of pairing (§6b).
 - More typing layouts than `en-US`, `en-GB` and `en-GB-mac`.
 - Target-OS detection uses three signals; more are recorded in the fingerprint and wait for
-  collected data (§6a).
+  collected data (§6a). Telling an iPhone or iPad from a Mac is one use for them: it needs a
+  fingerprint from each (`hidcast os-fingerprint`, dev firmware).
 - Linux packages beyond the tarball.
 
 **Hardening**
@@ -545,7 +546,12 @@ packet). Strongest signal first:
 - a HID `SET_PROTOCOL(Boot)` means BIOS/UEFI;
 - a request for the MS OS 2.0 descriptor set (or the MS OS 1.0 string) means Windows;
 - otherwise the lengths the target asks for when it reads string descriptors, a heuristic ported
-  from QMK, tell Windows, Linux, macOS and iOS apart.
+  from QMK, tell Windows, Linux and macOS apart.
+
+An iPhone or iPad is reported as a Mac. QMK tells the two apart by a 255-byte string read that
+a Mac sends and iOS doesn't, and macOS 27 doesn't send it either: up to firmware 2.5.0 a Mac was
+reported as iOS. Since 2.6.0 that pattern means macOS and nothing is detected as iOS. Both get
+the same keys, so the difference is the name shown and macros limited to `ios`.
 
 The guess has to hold for 250 ms before it is reported: over the sealed session as
 `DeviceMsg::TargetOs`, and in `GET_INFO`.
