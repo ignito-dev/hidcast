@@ -1897,9 +1897,16 @@ fn send_keys_row_follows_history_but_not_every_click() {
     for _ in 0..3 {
         r.h.send(UiCommand::SendSoftKey(parse_chord("F5").unwrap()));
     }
-    let s = wait(&r.h, "recorded", |s| s.prefs.usage_entries == 2);
-    assert_eq!(s.send_row.iter().map(|k| k.label.clone()).collect::<Vec<_>>(), row, "no reflow while clicking");
-    assert_eq!(app.usage.lock().unwrap().entries.iter().find(|e| e.chord == "F5").unwrap().count, 3);
+    wait(&r.h, "recorded", |s| s.prefs.usage_entries == 2);
+    // The first click makes the entry; the other two may still be on their
+    // way, so wait for the count rather than read it once.
+    let f5_count = || app.usage.lock().unwrap().entries.iter().find(|e| e.chord == "F5").map_or(0, |e| e.count);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f5_count() < 3 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(f5_count(), 3);
+    assert_eq!(r.h.state().send_row.iter().map(|k| k.label.clone()).collect::<Vec<_>>(), row, "no reflow while clicking");
     // Command-layer chords count too (in the target's terms).
     r.be.double_tap_ralt();
     wait(&r.h, "captured", |s| s.phase == Phase::Captured);
