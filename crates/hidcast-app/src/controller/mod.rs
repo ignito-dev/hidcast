@@ -536,12 +536,6 @@ fn dbm_text(rssi: i8) -> String {
     if rssi < 0 { format!("\u{2212}{}", rssi.unsigned_abs()) } else { rssi.to_string() }
 }
 
-impl Default for KeyPlatform {
-    fn default() -> Self {
-        KeyPlatform::current()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiCommand {
     /// Start a grab (same as the hotkey).

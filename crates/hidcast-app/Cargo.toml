@@ -24,6 +24,7 @@ hidcast-flash = { path = "../hidcast-flash" }
 hidcast-capture = { path = "../hidcast-capture" }
 hidcast-link = { path = "../hidcast-link" }
 hidcast-macros = { path = "../hidcast-macros" }
+hidcast-core = { path = "../hidcast-core" }
 crossbeam-channel = "0.5.15"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "signal", "macros", "sync"] }
 anyhow = "1.0.105"

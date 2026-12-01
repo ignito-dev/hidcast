@@ -6,20 +6,7 @@ use hidcast_capture::HotkeyConfig;
 
 use super::{Phase, UiState};
 
-/// Which platform's key names to show.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyPlatform {
-    /// ⌥ Option, ⌘ Command, ⇧, ⌃.
-    Mac,
-    /// Alt, Win, Shift, Ctrl.
-    Other,
-}
-
-impl KeyPlatform {
-    pub fn current() -> Self {
-        if cfg!(target_os = "macos") { KeyPlatform::Mac } else { KeyPlatform::Other }
-    }
-}
+pub use hidcast_core::target::KeyPlatform;
 
 /// One key name in a hotkey string, in the platform's words.
 pub fn key_label(token: &str, p: KeyPlatform) -> String {

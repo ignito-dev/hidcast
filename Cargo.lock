@@ -3908,6 +3908,7 @@ dependencies = [
  "getrandom 0.4.3",
  "gpui-kit",
  "hidcast-capture",
+ "hidcast-core",
  "hidcast-flash",
  "hidcast-link",
  "hidcast-macros",
