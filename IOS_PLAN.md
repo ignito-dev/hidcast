@@ -12,7 +12,9 @@ a new key, not just once (§2). Settings and macros are set up on the phone.
 **Built so far:** `hidcast-core` and `hidcast-ffi` (the driver, the pairing codec, advert
 matching), the Swift package `ios/HIDCastCore` around the generated bindings, and
 `scripts/build-ios-core.sh`, and the M1 test app in `ios/` (add a receiver by ID and key,
-connect, run link tests; see `ios/README.md`). The app's real screens (§3), QR scanning and the
+connect, run link tests; see `ios/README.md`). For M2, the trackpad gesture mapper
+(`hidcast_core::trackpad`, exported as `HidcastTrackpad`) is built and tested against the
+driver; the screens that use it are not. The app's real screens (§3), QR scanning and the
 desktop's pairing screen are still to come (§4).
 
 ## 1. Architecture
@@ -25,7 +27,7 @@ desktop's pairing screen are still to come (§4).
 |---|---|
 | `hidcast-capture` | Holds the typing layouts (`capture::layout`; `hidcast-link` re-exports them for the desktop). No feature flag needed: on iOS the OS backends are compiled out and the stub `Unsupported` backend is used. Mobile reuses `HidKey`, `layout`, `hotkey` and the router. |
 | `hidcast-macros` | `tokio`, `tokio-util`, `directories` and the `hidcast-link` runner sit behind a default `desktop` feature. Mobile uses `Step`, parse, softkeys, validate and describe. |
-| **`hidcast-core`** (std) | `Driver` (the sans-IO session driver and job runner), the pairing codec, advert matching, GATT UUIDs, `target` (effective OS, Cmd↔Ctrl swap policy, OS-aware command chords) and `typing` (planning "type text"); the desktop app uses the last two from here too. Depends on proto, capture and macros without `desktop`. |
+| **`hidcast-core`** (std) | `Driver` (the sans-IO session driver and job runner), the pairing codec, advert matching, GATT UUIDs, `target` (effective OS, Cmd↔Ctrl swap policy, OS-aware command chords), `typing` (planning "type text") and `trackpad` (touch gestures → mouse input); the desktop app uses `target` and `typing` from here too. Depends on proto, capture and macros without `desktop`. |
 | **`hidcast-ffi`** | Thin UniFFI 0.33 proc-macro wrappers (staticlib for iOS, cdylib for `uniffi-bindgen --library`), so UniFFI stays out of `core`. An Android app could later build the same crate with Kotlin bindings. |
 
 ### `Driver` (one per receiver, kept across reconnects)

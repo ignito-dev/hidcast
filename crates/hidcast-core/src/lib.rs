@@ -11,6 +11,8 @@
 //!   command layer's OS-aware chords.
 //! - [`typing`]: planning "type text" (line endings, unsupported characters,
 //!   size limits, chunks, time estimates).
+//! - [`trackpad`]: touches on a phone screen → pointer motion, clicks,
+//!   drags and scrolling.
 //! - [`advert_matches`]: is this Bluetooth advertisement our receiver?
 //!
 //! No async runtime and no I/O: the same code runs under Swift, Kotlin and
@@ -19,6 +21,7 @@
 pub mod driver;
 pub mod pairing;
 pub mod target;
+pub mod trackpad;
 pub mod typing;
 
 pub use driver::{Driver, DriverConfig, DriverError, EndReason, Event, JobId, JobOutcome};

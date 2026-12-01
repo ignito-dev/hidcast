@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use hidcast_core::driver::{self, Driver, DriverConfig};
 use hidcast_core::pairing;
+use hidcast_core::trackpad::{self, Trackpad, TrackpadConfig};
 
 uniffi::setup_scaffolding!();
 
@@ -79,6 +80,19 @@ impl From<hidcast_core::TargetOs> for TargetOs {
             T::Linux => Self::Linux,
             T::Ios => Self::Ios,
             T::Bios => Self::Bios,
+        }
+    }
+}
+
+impl From<TargetOs> for hidcast_core::TargetOs {
+    fn from(o: TargetOs) -> Self {
+        match o {
+            TargetOs::Unknown => Self::Unknown,
+            TargetOs::Windows => Self::Windows,
+            TargetOs::MacOs => Self::MacOs,
+            TargetOs::Linux => Self::Linux,
+            TargetOs::Ios => Self::Ios,
+            TargetOs::Bios => Self::Bios,
         }
     }
 }
@@ -388,6 +402,155 @@ impl HidcastDriver {
     }
 }
 
+// --------------------------------------------------------------- trackpad ---
+
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchPhase {
+    Began,
+    Moved,
+    Ended,
+    /// `UITouch.Phase.cancelled`: never a tap.
+    Cancelled,
+}
+
+impl From<TouchPhase> for trackpad::TouchPhase {
+    fn from(p: TouchPhase) -> Self {
+        match p {
+            TouchPhase::Began => Self::Began,
+            TouchPhase::Moved => Self::Moved,
+            TouchPhase::Ended => Self::Ended,
+            TouchPhase::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// See `hidcast_core::trackpad::TrackpadConfig`. Start from
+/// `trackpad_defaults(os)` and change what the user set.
+#[derive(uniffi::Record, Clone, Copy, Debug, PartialEq)]
+pub struct TrackpadSettings {
+    /// Pointer counts per point of finger travel.
+    pub pointer_speed: f32,
+    /// Points of two-finger travel per wheel detent.
+    pub scroll_step: f32,
+    /// Fingers down scroll up (the content follows the fingers).
+    pub natural_scroll: bool,
+    /// Double-tap and hold drags; single taps then click after `double_tap_ms`.
+    pub tap_drag: bool,
+    /// Lifting during a drag keeps the button held until the next tap.
+    pub drag_lock: bool,
+    pub tap_ms: u64,
+    /// Points a tap may move.
+    pub tap_slop: f32,
+    pub double_tap_ms: u64,
+}
+
+impl From<TrackpadConfig> for TrackpadSettings {
+    fn from(c: TrackpadConfig) -> Self {
+        Self {
+            pointer_speed: c.pointer_speed,
+            scroll_step: c.scroll_step,
+            natural_scroll: c.natural_scroll,
+            tap_drag: c.tap_drag,
+            drag_lock: c.drag_lock,
+            tap_ms: c.tap_ms,
+            tap_slop: c.tap_slop,
+            double_tap_ms: c.double_tap_ms,
+        }
+    }
+}
+
+impl From<TrackpadSettings> for TrackpadConfig {
+    fn from(c: TrackpadSettings) -> Self {
+        Self {
+            pointer_speed: c.pointer_speed,
+            scroll_step: c.scroll_step,
+            natural_scroll: c.natural_scroll,
+            tap_drag: c.tap_drag,
+            drag_lock: c.drag_lock,
+            tap_ms: c.tap_ms,
+            tap_slop: c.tap_slop,
+            double_tap_ms: c.double_tap_ms,
+        }
+    }
+}
+
+/// The default trackpad settings for a target (a Mac gets the plain wheel
+/// direction, because macOS reverses it itself).
+#[uniffi::export]
+pub fn trackpad_defaults(os: TargetOs) -> TrackpadSettings {
+    TrackpadConfig::for_target(os.into()).into()
+}
+
+/// A trackpad view's gestures, fed straight into one driver. Touches can
+/// come from the main thread: the driver only queues input, and frames
+/// still go out from the Bluetooth queue's timer.
+#[derive(uniffi::Object)]
+pub struct HidcastTrackpad {
+    driver: Arc<HidcastDriver>,
+    pad: Mutex<Trackpad>,
+}
+
+impl HidcastTrackpad {
+    /// Run `f` on the trackpad, then hand what it produced to the driver.
+    /// Always trackpad lock, then driver lock.
+    fn with<R>(&self, f: impl FnOnce(&mut Trackpad) -> R) -> R {
+        let mut pad = self.pad.lock().unwrap_or_else(|e| e.into_inner());
+        let r = f(&mut pad);
+        pad.apply(&mut self.driver.d());
+        r
+    }
+}
+
+#[uniffi::export]
+impl HidcastTrackpad {
+    #[uniffi::constructor]
+    pub fn new(driver: Arc<HidcastDriver>, settings: TrackpadSettings) -> Arc<Self> {
+        Arc::new(Self { driver, pad: Mutex::new(Trackpad::new(settings.into())) })
+    }
+
+    pub fn settings(&self) -> TrackpadSettings {
+        self.with(|p| p.config()).into()
+    }
+
+    /// Turning drag lock off lets go of a locked button.
+    pub fn set_settings(&self, settings: TrackpadSettings) {
+        self.with(|p| p.set_config(settings.into()))
+    }
+
+    /// One `UITouch` changed: an id that stays the same for the touch's
+    /// life (e.g. its `ObjectIdentifier` hash), its location in the view in
+    /// points, and the same millisecond clock as the driver's.
+    pub fn touch(&self, id: u64, phase: TouchPhase, x: f32, y: f32, now_ms: u64) {
+        self.with(|p| p.touch(id, phase.into(), x, y, now_ms))
+    }
+
+    /// From the 10 ms timer: fires a tap's click once the double-tap wait is over.
+    pub fn tick(&self, now_ms: u64) {
+        self.with(|p| p.tick(now_ms))
+    }
+
+    /// Let go of held buttons and drop a waiting tap (the chip's ✕).
+    pub fn release(&self) {
+        self.with(|p| p.release())
+    }
+
+    /// `release`, and forget the fingers (the view went away, or the app
+    /// is leaving the foreground).
+    pub fn reset(&self) {
+        self.with(|p| p.reset())
+    }
+
+    /// Mouse buttons the trackpad holds (1 left, 2 right, 4 middle), for chips.
+    pub fn held_buttons(&self) -> u8 {
+        self.with(|p| p.held_buttons())
+    }
+
+    /// Drag lock is holding the left button with no finger down.
+    pub fn drag_locked(&self) -> bool {
+        self.with(|p| p.drag_locked())
+    }
+}
+
 // ---------------------------------------------------------------- pairing ---
 
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
@@ -525,6 +688,29 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn trackpad_settings_round_trip_and_follow_the_target() {
+        let mac = trackpad_defaults(TargetOs::MacOs);
+        assert!(!mac.natural_scroll);
+        assert!(trackpad_defaults(TargetOs::Windows).natural_scroll);
+        assert_eq!(TrackpadSettings::from(TrackpadConfig::from(mac)), mac);
+        let d = HidcastDriver::new(1, vec![0; 32]).unwrap();
+        let pad = HidcastTrackpad::new(d, TrackpadSettings { drag_lock: true, ..mac });
+        assert!(pad.settings().drag_lock);
+        // Tap, then touch and drag: the button is held, and drag lock keeps
+        // it after the finger lifts, until settings turn the lock off.
+        pad.touch(1, TouchPhase::Began, 0.0, 0.0, 0);
+        pad.touch(1, TouchPhase::Ended, 0.0, 0.0, 50);
+        pad.touch(2, TouchPhase::Began, 0.0, 0.0, 100);
+        assert_eq!(pad.held_buttons(), 1);
+        pad.touch(2, TouchPhase::Moved, 40.0, 0.0, 120);
+        pad.touch(2, TouchPhase::Ended, 40.0, 0.0, 300);
+        assert!(pad.drag_locked());
+        pad.set_settings(mac);
+        assert!(!pad.drag_locked());
+        assert_eq!(pad.held_buttons(), 0);
     }
 
     #[test]
