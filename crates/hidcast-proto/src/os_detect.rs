@@ -36,11 +36,28 @@
 //!      Quest 2 / Switch (0xFF but no 0x02 or 0x04) to Linux.
 //!    - macOS: at least five requests, the last 0xFF, at least one 0xFF and
 //!      at least two 0x02 (macOS reads the 2-byte header first).
-//!    - iOS/iPadOS: exactly four requests, two 0x02, no 0xFF.
+//!    - Also macOS: exactly four requests, two 0x02, no 0xFF. QMK calls
+//!      this one iOS/iPadOS; see "Apple hosts" below.
 //!
 //!    QMK only replaces its guess with a definite one (never with "unsure"),
 //!    so the guess depends on the order; [`OsFingerprint`] keeps it running
 //!    the same way.
+//!
+//! # Apple hosts
+//!
+//! A Mac and an iPhone or iPad read strings the same way: the 2-byte header,
+//! then the whole descriptor. QMK tells them apart by a request that is
+//! *missing*: in its captures a Mac follows up with one 255-byte read, and
+//! iOS doesn't. That is the one place this port departs from QMK. A Mac on
+//! macOS 27 matched the iOS pattern and stayed there, with two different
+//! dongles, so the missing read no longer means iOS.
+//!
+//! Until a capture shows a request that only one of the two sends, every
+//! Apple host is reported as [`TargetOs::MacOs`], the likelier target of
+//! the two, and nothing detects [`TargetOs::Ios`]. An iPhone or iPad target
+//! therefore reads as a Mac. The two share a key set
+//! ([`TargetOs::is_apple`]), so what that costs is the name shown and
+//! macros limited to `ios`.
 //!
 //! Everything else (first device-descriptor wLength 64 vs 8, config wLength,
 //! GET_STATUS, SET_IDLE, the Windows HID-report-descriptor wLength + 64
@@ -63,7 +80,8 @@ pub enum TargetOs {
     Windows,
     MacOs,
     Linux,
-    /// iOS / iPadOS.
+    /// iOS / iPadOS. Not detected: an iPhone or iPad target is reported as
+    /// [`TargetOs::MacOs`] (module docs, "Apple hosts").
     Ios,
     /// BIOS / UEFI firmware (the host selected HID boot protocol).
     Bios,
@@ -318,7 +336,8 @@ impl OsFingerprint {
         }
     }
 
-    /// QMK `process_wlength`, verbatim logic.
+    /// QMK `process_wlength`, the same logic except that its iOS pattern
+    /// gives macOS (module docs, "Apple hosts").
     fn string_wlength(&mut self, w_length: u16) {
         inc(&mut self.str_reqs);
         self.str_last_len = w_length;
@@ -338,7 +357,9 @@ impl OsFingerprint {
             } else if n >= 5 && w_length == 0xFF && cff >= 1 && c02 >= 2 {
                 guess = TargetOs::MacOs;
             } else if n == 4 && cff == 0 && c02 == 2 {
-                guess = TargetOs::Ios;
+                // QMK: "iOS and iPadOS don't have the last 0xFF packet."
+                // Neither does macOS 27, so this can't be told from a Mac.
+                guess = TargetOs::MacOs;
             } else if cff == 0 && c02 == 3 && c04 == 1 {
                 // QMK: "This is actually PS5."
                 guess = TargetOs::Linux;
@@ -406,9 +427,9 @@ mod tests {
     }
 
     /// Fixtures: string-descriptor wLength sequences shaped like QMK's
-    /// rules (QMK's comments: Linux sends three 0xFF; iOS lacks the final
-    /// 0xFF that macOS sends). Replace with captured fingerprints as they
-    /// come in.
+    /// rules and test vectors (QMK's comments: Linux sends three 0xFF; iOS
+    /// lacks the final 0xFF that older macOS sends). Replace with captured
+    /// fingerprints as they come in.
     fn strings(fp: &mut OsFingerprint, lens: &[u16]) -> TargetOs {
         let setups: std::vec::Vec<_> =
             lens.iter().enumerate().map(|(i, &l)| string(if i == 0 { 0 } else { (i % 3) as u8 + 1 }, l)).collect();
@@ -436,10 +457,46 @@ mod tests {
         assert_eq!(strings(&mut fp, &[0x02, 0x02, 0x02, 0x1C, 0xFF]), TargetOs::MacOs);
     }
 
+    /// QMK's own macOS vectors (`quantum/os_detection/tests`), two and
+    /// three strings, Sequoia's doubled 0xFF and an enumeration seen twice.
     #[test]
-    fn qmk_ios() {
+    fn qmk_macos_vectors() {
+        let vectors: [&[u16]; 5] = [
+            &[0x02, 0x24, 0x02, 0x28, 0xFF],
+            &[0x02, 0x42, 0x02, 0x1C, 0x02, 0x1A, 0xFF],
+            &[0x02, 0x32, 0x02, 0x24, 0x101, 0xFF],
+            &[0x02, 0x4E, 0x02, 0x1C, 0x02, 0x1A, 0xFF, 0xFF],
+            &[0x02, 0x4E, 0x02, 0x1C, 0x02, 0x1A, 0xFF, 0x02, 0x42, 0x02, 0x1C, 0x02, 0x1A, 0xFF],
+        ];
+        for v in vectors {
+            let mut fp = prologue(8);
+            assert_eq!(strings(&mut fp, v), TargetOs::MacOs, "{v:x?}");
+        }
+    }
+
+    /// A Mac that never sends the 255-byte read, as macOS 27 doesn't. Not a
+    /// capture: three strings read the Apple way, header then the whole
+    /// descriptor. QMK calls the first four of these iOS.
+    #[test]
+    fn mac_without_the_ff_read() {
         let mut fp = prologue(8);
-        assert_eq!(strings(&mut fp, &[0x02, 0x1C, 0x02, 0x22]), TargetOs::Ios);
+        assert_eq!(strings(&mut fp, &[0x02, 0x10, 0x02, 0x10, 0x02, 0x22]), TargetOs::MacOs);
+        assert_eq!(run(&mut fp, &[SET_CONFIG]), TargetOs::MacOs);
+        // A late 255-byte read changes nothing.
+        assert_eq!(strings(&mut fp, &[0xFF]), TargetOs::MacOs);
+    }
+
+    /// QMK's iOS vectors: no request tells them from the Mac above, so
+    /// they are reported as a Mac, and nothing yields `Ios`.
+    #[test]
+    fn apple_pattern_is_never_ios() {
+        for v in [[0x02, 0x24, 0x02, 0x28], [0x02, 0x10, 0x02, 0x0E], [0x02, 0x0E, 0x02, 0x0E]] {
+            let mut fp = prologue(8);
+            for (i, &l) in v.iter().enumerate() {
+                assert_ne!(strings(&mut fp, &[l]), TargetOs::Ios, "{v:x?} after {}", i + 1);
+            }
+            assert_eq!(classify(&fp), TargetOs::MacOs, "{v:x?}");
+        }
     }
 
     #[test]

@@ -26,9 +26,10 @@ Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC
 
 ### Known issues
 
-- **A Mac target is detected as "iPadOS/iOS".** The receiver's USB fingerprinting misreads macOS
-  (seen on macOS 27 with both tested dongles). Control still works; until it's fixed, set
-  "Target computer" to macOS by hand if shortcuts come out wrong.
+- **An iPhone or iPad target is shown as a Mac.** A Mac and an iPad read the receiver's USB
+  descriptors the same way, so the receiver can't tell them apart and reports both as a Mac
+  (firmware 2.6.0 or later; older firmware reports a Mac as "iPadOS/iOS", so update it). The
+  keys and shortcuts are the same for both; a macro limited to `ios` isn't offered.
 - **The iPhone test app's remaining checks are outstanding** (Caps Lock from the phone, pointer
   frames per second, kill-the-app release); see [IOS_PLAN.md](../IOS_PLAN.md).
 
