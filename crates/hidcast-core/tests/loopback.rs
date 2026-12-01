@@ -762,3 +762,54 @@ fn identify_and_jobs_need_a_session() {
     s.run(10);
     assert!(s.rx.got.contains(&HostMsg::Identify));
 }
+
+/// The trackpad mapper feeding the driver, as the phone's trackpad view
+/// does: a double tap and a double-tap drag reach the receiver as clicks
+/// and a held button with motion, in order.
+#[test]
+fn trackpad_gestures_reach_the_target() {
+    use hidcast_core::trackpad::{TouchPhase::*, Trackpad, TrackpadConfig};
+    let mut s = Sim::new();
+    s.connect();
+    s.rx.got.clear();
+    let mut pad = Trackpad::new(TrackpadConfig::default());
+    let t0 = s.now;
+
+    // Tap, tap.
+    pad.touch(1, Began, 50.0, 50.0, t0);
+    pad.touch(1, Ended, 50.0, 50.0, t0 + 40);
+    pad.touch(2, Began, 50.0, 50.0, t0 + 120);
+    pad.touch(2, Ended, 50.0, 50.0, t0 + 160);
+    pad.apply(&mut s.d);
+    s.run(200);
+    let buttons = |got: &[HostMsg]| -> Vec<u8> {
+        got.iter().filter_map(|m| if let HostMsg::Mouse(r) = m { Some(r.buttons) } else { None }).collect()
+    };
+    assert_eq!(buttons(&s.rx.got), [button::LEFT, 0, button::LEFT, 0], "double click");
+    s.rx.got.clear();
+
+    // Tap, then touch again and drag 40 points right (10 of them slop).
+    let t = s.now;
+    pad.touch(3, Began, 50.0, 50.0, t);
+    pad.touch(3, Ended, 50.0, 50.0, t + 40);
+    pad.touch(4, Began, 50.0, 50.0, t + 120);
+    pad.apply(&mut s.d);
+    s.run(30);
+    for k in 1..=4 {
+        pad.touch(4, Moved, 50.0 + 10.0 * k as f32 + 1.0, 50.0, s.now);
+        pad.apply(&mut s.d);
+        s.run(20);
+    }
+    pad.touch(4, Ended, 91.0, 50.0, s.now);
+    pad.apply(&mut s.d);
+    s.run(100);
+    let got = keys_and_mouse(&s.rx.got);
+    let dx: i32 = got.iter().map(|m| if let HostMsg::Mouse(r) = m { r.dx as i32 } else { 0 }).sum();
+    assert_eq!(dx, 45, "30 points past the slop at 1.5 counts per point");
+    assert!(
+        got.iter().all(|m| matches!(m, HostMsg::Mouse(r) if r.dx == 0 || r.buttons == button::LEFT)),
+        "every motion report has the button held: {got:?}"
+    );
+    assert_eq!(got.first().map(|m| buttons(std::slice::from_ref(m))), Some(vec![button::LEFT]));
+    assert_eq!(buttons(&got).last(), Some(&0), "released at the end");
+}
