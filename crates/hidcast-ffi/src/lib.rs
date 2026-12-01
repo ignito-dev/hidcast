@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use hidcast_core::driver::{self, Driver, DriverConfig};
 use hidcast_core::pairing;
+use hidcast_core::{target, typing};
 use hidcast_core::trackpad::{self, Trackpad, TrackpadConfig};
 
 uniffi::setup_scaffolding!();
@@ -29,6 +30,17 @@ pub enum Key {
     Consumer { usage: u16 },
     /// System Control usage (0x81 power, 0x82 sleep, 0x83 wake).
     System { usage: u8 },
+}
+
+impl From<hidcast_core::HidKey> for Key {
+    fn from(k: hidcast_core::HidKey) -> Self {
+        use hidcast_core::HidKey as H;
+        match k {
+            H::Keyboard(usage) => Self::Keyboard { usage },
+            H::Consumer(usage) => Self::Consumer { usage },
+            H::System(usage) => Self::System { usage },
+        }
+    }
 }
 
 impl From<Key> for hidcast_core::HidKey {
@@ -402,6 +414,172 @@ impl HidcastDriver {
     }
 }
 
+// ----------------------------------------------------- target and remote ---
+
+/// The per-receiver "Swap ⌘ and Ctrl" setting.
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapSetting {
+    /// On when the controller has a Mac keyboard and the target runs
+    /// Windows or Linux.
+    Auto,
+    On,
+    Off,
+}
+
+impl From<SwapSetting> for target::SwapSetting {
+    fn from(s: SwapSetting) -> Self {
+        match s {
+            SwapSetting::Auto => Self::Auto,
+            SwapSetting::On => Self::On,
+            SwapSetting::Off => Self::Off,
+        }
+    }
+}
+
+/// The OS to act on: the user's override, else what the receiver detected,
+/// else Unknown.
+#[uniffi::export]
+pub fn effective_os(override_os: Option<TargetOs>, detected: Option<TargetOs>) -> TargetOs {
+    target::effective_os(override_os.map(Into::into), detected.map(Into::into)).into()
+}
+
+/// Whether `set_swap_ctrl_gui` should be on. `mac_keyboard`: the input has
+/// ⌘ keys, as an iPad's hardware keyboard does; the touch keyboard has none,
+/// so pass false for it.
+#[uniffi::export]
+pub fn swap_ctrl_gui(setting: SwapSetting, mac_keyboard: bool, target_os: TargetOs) -> bool {
+    let host = if mac_keyboard { target::KeyPlatform::Mac } else { target::KeyPlatform::Other };
+    target::swap_active(setting.into(), host, target_os.into())
+}
+
+/// "Windows", "macOS", "Linux", "iPadOS/iOS", "BIOS/UEFI", "Unknown".
+#[uniffi::export]
+pub fn os_name(os: TargetOs) -> String {
+    target::os_name(os.into()).into()
+}
+
+/// A built-in soft key: a chord the phone can't type, such as Ctrl+Alt+Del.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct SoftKey {
+    /// Button text.
+    pub label: String,
+    /// Section, one of `soft_key_groups`.
+    pub group: String,
+    /// Send with `send_chord`.
+    pub keys: Vec<Key>,
+    /// The keys as the target's keyboard shows them ("Win+L", "⌃⌘Q"), or
+    /// empty when the label says it already.
+    pub hint: String,
+    /// Shown without opening "More keys".
+    pub primary: bool,
+}
+
+/// The soft keys for a target, in group order, primary keys first in each.
+#[uniffi::export]
+pub fn soft_keys(os: TargetOs) -> Vec<SoftKey> {
+    hidcast_macros::soft_keys(os.into())
+        .into_iter()
+        .map(|k| SoftKey {
+            keys: k.keys().into_iter().map(Into::into).collect(),
+            label: k.label.into(),
+            group: k.group.into(),
+            hint: k.hint.into(),
+            primary: k.primary,
+        })
+        .collect()
+}
+
+/// Section names for `soft_keys`, in display order.
+#[uniffi::export]
+pub fn soft_key_groups(os: TargetOs) -> Vec<String> {
+    hidcast_macros::soft_key_groups(os.into()).iter().map(|g| (*g).into()).collect()
+}
+
+// ------------------------------------------------------------ type text ---
+
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeSpeed {
+    Normal,
+    /// For old machines that drop keys.
+    Slow,
+    Fast,
+}
+
+impl From<TypeSpeed> for typing::Speed {
+    fn from(s: TypeSpeed) -> Self {
+        match s {
+            TypeSpeed::Normal => Self::Normal,
+            TypeSpeed::Slow => Self::Slow,
+            TypeSpeed::Fast => Self::Fast,
+        }
+    }
+}
+
+/// The pause after each key press and release at `speed`: the
+/// `key_delay_ms` for `type_text`.
+#[uniffi::export]
+pub fn type_key_delay_ms(speed: TypeSpeed) -> u64 {
+    typing::Speed::from(speed).key_delay().as_millis() as u64
+}
+
+#[derive(uniffi::Record, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypeOptions {
+    pub speed: TypeSpeed,
+    /// Leave out empty lines; otherwise every line ends with Enter.
+    pub skip_blank_lines: bool,
+    /// Pause after each line, at most 10 000.
+    pub line_wait_ms: u32,
+}
+
+impl From<TypeOptions> for typing::TypeOptions {
+    fn from(o: TypeOptions) -> Self {
+        Self { speed: o.speed.into(), skip_blank_lines: o.skip_blank_lines, line_wait_ms: o.line_wait_ms }
+    }
+}
+
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextSize {
+    Ok,
+    /// Long enough to show the time it takes before starting.
+    Long,
+    /// More than HIDCast types at a time: refuse.
+    TooLong,
+}
+
+/// What a "type clipboard" preview shows before anything is sent.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct TextCheck {
+    /// Keystrokes, after line handling.
+    pub chars: u64,
+    pub lines: u64,
+    /// Characters the target's layout can't type, each once, in order.
+    pub unsupported: Vec<String>,
+    /// Those characters for a sentence: "“é”, “£” and “∑”".
+    pub unsupported_text: String,
+    pub size: TextSize,
+    pub estimate_ms: u64,
+    /// The estimate in words: "about 40 s".
+    pub estimate_text: String,
+}
+
+#[uniffi::export]
+pub fn check_text(text: String, layout: KeyboardLayout, options: TypeOptions) -> TextCheck {
+    let c = typing::check(&text, layout.into(), &options.into());
+    TextCheck {
+        chars: c.chars as u64,
+        lines: c.lines as u64,
+        unsupported: c.unsupported_chars.iter().map(|ch| ch.to_string()).collect(),
+        unsupported_text: typing::char_list(&c.unsupported_chars),
+        size: match c.size {
+            typing::Size::Ok => TextSize::Ok,
+            typing::Size::Long => TextSize::Long,
+            typing::Size::TooLong => TextSize::TooLong,
+        },
+        estimate_ms: c.estimate.as_millis() as u64,
+        estimate_text: typing::duration_text(c.estimate),
+    }
+}
+
 // --------------------------------------------------------------- trackpad ---
 
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -711,6 +889,43 @@ mod tests {
         pad.set_settings(mac);
         assert!(!pad.drag_locked());
         assert_eq!(pad.held_buttons(), 0);
+    }
+
+    #[test]
+    fn target_rules_and_soft_keys() {
+        assert_eq!(effective_os(None, Some(TargetOs::Linux)), TargetOs::Linux);
+        assert_eq!(effective_os(Some(TargetOs::Windows), Some(TargetOs::Linux)), TargetOs::Windows);
+        assert_eq!(effective_os(None, None), TargetOs::Unknown);
+        assert!(swap_ctrl_gui(SwapSetting::Auto, true, TargetOs::Windows));
+        assert!(!swap_ctrl_gui(SwapSetting::Auto, false, TargetOs::Windows), "touch keyboard");
+        assert!(!swap_ctrl_gui(SwapSetting::Auto, true, TargetOs::MacOs));
+        assert!(swap_ctrl_gui(SwapSetting::On, false, TargetOs::MacOs));
+        assert_eq!(os_name(TargetOs::MacOs), "macOS");
+
+        for os in [TargetOs::Windows, TargetOs::MacOs, TargetOs::Linux, TargetOs::Bios, TargetOs::Unknown] {
+            let groups = soft_key_groups(os);
+            let keys = soft_keys(os);
+            assert!(!keys.is_empty());
+            assert!(keys.iter().all(|k| !k.keys.is_empty() && groups.contains(&k.group)), "{os:?}");
+        }
+        let win = soft_keys(TargetOs::Windows);
+        let cad = win.iter().find(|k| k.label.contains("Del")).expect("Ctrl+Alt+Del");
+        assert_eq!(
+            cad.keys,
+            [Key::Keyboard { usage: 0xE0 }, Key::Keyboard { usage: 0xE2 }, Key::Keyboard { usage: 0x4C }]
+        );
+    }
+
+    #[test]
+    fn text_check_for_the_preview() {
+        let o = TypeOptions { speed: TypeSpeed::Normal, skip_blank_lines: false, line_wait_ms: 0 };
+        let c = check_text("café £5\r\n".into(), KeyboardLayout::EnUs, o);
+        assert_eq!((c.chars, c.lines), (8, 1));
+        assert_eq!(c.unsupported, ["é", "£"]);
+        assert_eq!(c.unsupported_text, "“é” and “£”");
+        assert_eq!(c.size, TextSize::Ok);
+        assert_eq!(c.estimate_text, "under a second");
+        assert!(type_key_delay_ms(TypeSpeed::Slow) > type_key_delay_ms(TypeSpeed::Normal));
     }
 
     #[test]
