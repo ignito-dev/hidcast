@@ -1534,7 +1534,9 @@ impl Core {
             }
             Job::LocalDone(id, r) => {
                 if self.local_task.as_ref().is_some_and(|t| t.0 == id) {
-                    self.local_task = None;
+                    let task_dev_id = self.local_task.take().and_then(|t| t.1);
+                    let set_up = r.is_ok() && self.s.local_job.as_ref().is_some_and(|j| j.kind == LocalJobKind::SetUp);
+                    let before: HashSet<u64> = self.receivers.iter().map(|r| r.dev_id).collect();
                     match &r {
                         Ok(m) => self.notice(format!("[receiver] {m}")),
                         Err(e) => log::warn!("[receiver] {e}"),
@@ -1547,7 +1549,13 @@ impl Core {
                     self.reload_receivers();
                     self.detected.clear();
                     self.poll_local();
-                    if let Some(id) = self.selected {
+                    // A receiver just set up (or given a new key) is the one
+                    // to use next: its key is known from the start, a new
+                    // one's is the entry the setup added.
+                    let written = task_dev_id.or_else(|| only_new(&before, &self.receivers));
+                    if set_up && let Some(id) = written.filter(|id| self.receivers.iter().any(|r| r.dev_id == *id)) {
+                        self.connect(id);
+                    } else if let Some(id) = self.selected {
                         if self.receivers.iter().any(|r| r.dev_id == id) {
                             self.connect(id);
                         } else {
@@ -2279,6 +2287,15 @@ impl Core {
 fn only_in_range(receivers: &[ReceiverInfo], scan: &HashMap<u64, Option<i16>>) -> Option<u64> {
     let mut found = receivers.iter().map(|r| r.dev_id).filter(|id| scan.contains_key(id));
     match (found.next(), found.next()) {
+        (Some(id), None) => Some(id),
+        _ => None,
+    }
+}
+
+/// The one receiver in `now` that wasn't in `before`, if exactly one is new.
+fn only_new(before: &HashSet<u64>, now: &[ReceiverInfo]) -> Option<u64> {
+    let mut new = now.iter().map(|r| r.dev_id).filter(|id| !before.contains(id));
+    match (new.next(), new.next()) {
         (Some(id), None) => Some(id),
         _ => None,
     }
