@@ -1,11 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="196 196 632 632" width="632" height="632">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="241.5 231.5 772 772" width="772" height="772">
   <title>HIDCast</title>
-  <!-- Logomark without the app-icon tile. Keycap uses currentColor so it adapts to light/dark. -->
-  <rect x="196" y="468" width="360" height="360" rx="74" fill="currentColor" fill-opacity="0.45"/>
-  <rect x="224" y="476" width="304" height="292" rx="56" fill="currentColor"/>
-  <g stroke="#F0A202" stroke-width="46" stroke-linecap="round">
-    <line x1="590" y1="434" x2="604" y2="420" stroke-opacity="0.35"/>
-    <line x1="652" y1="372" x2="666" y2="358" stroke-opacity="0.65"/>
+  <!-- Logomark without the app-icon tile. The keycap uses currentColor so it
+       adapts to light/dark; its arrows are cut out of the face, so the base
+       (currentColor at 45%) shows through them. -->
+  <defs>
+    <mask id="keycap-arrows" maskUnits="userSpaceOnUse" x="241.5" y="567.5" width="422.5" height="426.5">
+      <rect x="241.5" y="567.5" width="422.5" height="426.5" fill="#FFFFFF"/>
+      <g fill="#000000">
+        <path d="M 443.4,635.1 Q 452,626.7 460.6,635.1 L 486.3,663.7 C 491.1,669 489.1,675.8 482,675.8 H 422 C 414.9,675.8 412.9,669 417.7,663.7 Z"/>
+        <path d="M 443.4,859.8 Q 452,868.2 460.6,859.8 L 486.3,831.2 C 491.1,825.9 489.1,819.6 482,819.6 H 422 C 414.9,819.6 412.9,825.9 417.7,831.2 Z"/>
+        <path d="M 339.5,738.7 Q 330.6,747.7 339.5,756.7 L 367.7,782 C 373.3,787 380.4,784.5 380.4,777.3 V 718.2 C 380.4,710.8 373.3,708.6 367.7,713.5 Z"/>
+        <path d="M 564.8,738.7 Q 573.7,747.7 564.8,756.7 L 536.6,782 C 531,787 523.8,784.5 523.8,777.3 V 718.2 C 523.8,710.8 531,708.6 536.6,713.5 Z"/>
+      </g>
+    </mask>
+  </defs>
+  <rect x="241.5" y="567.5" width="422.5" height="426.5" rx="101" fill="currentColor" fill-opacity="0.45"/>
+  <rect x="261.5" y="567.5" width="382" height="357" rx="84" fill="currentColor" mask="url(#keycap-arrows)"/>
+
+  <g fill="#FEA711">
+    <circle cx="646.7" cy="547.8" r="18.8" fill-opacity="0.4"/>
+    <circle cx="694.3" cy="505.1" r="19" fill-opacity="0.7"/>
+    <circle cx="741.9" cy="462.2" r="19"/>
   </g>
-  <rect x="660" y="196" width="168" height="168" rx="40" fill="#F0A202"/>
+
+  <rect x="752" y="241" width="261.5" height="197.5" rx="48" fill="#FEA511"/>
+  <g fill="#FCEBD5">
+    <path d="M 774.5,291 H 777.5 A 128,128 0 0 1 905.5,419 H 887.5 A 110,110 0 0 0 777.5,309 H 774.5 Z"/>
+    <path d="M 774.5,333 H 777.5 A 86,86 0 0 1 863.5,419 H 845.5 A 68,68 0 0 0 777.5,351 H 774.5 Z"/>
+    <path d="M 774.5,375 H 778.5 A 44,44 0 0 1 822.5,419 H 804.5 A 26,26 0 0 0 778.5,393 H 774.5 Z"/>
+  </g>
+  <rect x="827.8" y="453.5" width="121" height="21.5" rx="10.75" fill="#FEA511"/>
 </svg>
