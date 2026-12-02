@@ -1048,6 +1048,32 @@ fn set_up_new_dongle_stores_key_first() {
     wait(&r.h, "dismissed", |s| s.local_job.is_none());
 }
 
+/// Setting up a dongle while another receiver is selected switches to the
+/// new one: it is the one about to be plugged into the target.
+#[test]
+fn setup_selects_the_new_receiver() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    let r = local_rig(store.clone(), usb.clone());
+    wait(&r.h, "bench-1 selected", |s| s.target.as_deref() == Some("bench-1"));
+    usb.plug_bootloader();
+    wait(&r.h, "new dongle", |s| s.local_device.as_ref().is_some_and(|d| matches!(d.kind, LocalKind::New(_))));
+    r.h.send(UiCommand::SetUpLocal { name: "Line 4".into(), layout: Layout::EnGb });
+    assert!(job_done(&r).is_ok());
+    let new = store.get("Line 4").expect("key stored");
+    let s = wait(&r.h, "Line 4 selected", |s| s.target.as_deref() == Some("Line 4"));
+    assert_eq!(s.target_dev_id, Some(new.dev_id));
+    assert_eq!(s.receivers.iter().filter(|v| v.selected).map(|v| v.name.as_str()).collect::<Vec<_>>(), ["Line 4"]);
+}
+
+#[test]
+fn only_new_needs_exactly_one() {
+    let before: HashSet<u64> = [ID].into();
+    assert_eq!(only_new(&before, &[bench1(), stale(1)]), Some(stale(1).dev_id));
+    assert_eq!(only_new(&before, &[bench1()]), None, "nothing added");
+    assert_eq!(only_new(&before, &[bench1(), stale(1), stale(2)]), None, "two added: can't tell");
+}
+
 #[test]
 fn failed_setup_rolls_back_the_key() {
     let store = MemStore::with(vec![bench1()]);
@@ -1060,6 +1086,7 @@ fn failed_setup_rolls_back_the_key() {
     let e = job_done(&r).unwrap_err();
     assert_eq!(e, "Writing failed: the update drive /fake is gone");
     assert_eq!(store.names(), ["bench-1"], "nothing was sent: new key removed");
+    assert_eq!(r.h.state().target.as_deref(), Some("bench-1"), "still the receiver it had");
 }
 
 #[test]
