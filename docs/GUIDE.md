@@ -341,6 +341,9 @@ moves weekly).
 - `cargo run -p hidcast-app --features gui-shots -- --gui-shots DIR` renders every state, light and
   dark (plus the overlay and the dialogs), to PNGs offscreen with GPUI's headless renderer. No window
   appears. macOS and Linux only (GPUI has no headless renderer on Windows).
+  The README screenshots (`docs/images`) come from the macOS renders: run CI by hand (Actions →
+  CI → Run workflow) and its `screenshots` job uploads every state as the `gui-shots` artifact.
+  `released.png` is `released-windows-light.png`, `controlling.png` is `captured-light.png`.
 - A dongle plugged into this computer gets a panel in the window: set up a new one (name + target
   keyboard layout), or update / identify / rename / re-key / forget one. Take control is disabled
   while the selected receiver itself is plugged in here (it would loop). The firmware it writes is
