@@ -59,6 +59,22 @@ jobs:
         working-directory: ios/HIDCastCore
         run: xcodebuild build -scheme HIDCastCore -destination 'generic/platform=iOS Simulator' -quiet
 
+  # README screenshots (docs/images): only when CI is run by hand ("Run
+  # workflow"), on macOS so they show the Mac labels and system font. Every
+  # app state, light and dark, lands in the "gui-shots" artifact.
+  screenshots:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: blacksmith-6vcpu-macos-26
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run -p hidcast-app --locked --features gui-shots -- --gui-shots "$RUNNER_TEMP/gui-shots"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: gui-shots
+          path: ${{ runner.temp }}/gui-shots/*.png
+
   firmware:
     runs-on: blacksmith-4vcpu-ubuntu-2604
     strategy:
