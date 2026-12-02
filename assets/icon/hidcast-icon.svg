@@ -1,33 +1,56 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <title>HIDCast</title>
+  <!-- App icon (macOS, Windows, Linux, README). The artwork is drawn in its own
+       121.5..1132.5 square and scaled onto the macOS icon grid: an 824 px body
+       at 100,100. hidcast-ios.svg is the same artwork full-bleed. -->
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#2C3139"/>
-      <stop offset="1" stop-color="#191C21"/>
+    <linearGradient id="tile-fill" x1="627" y1="121.5" x2="627" y2="1131" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#181c24"/>
+      <stop offset="1" stop-color="#191d25"/>
     </linearGradient>
-    <linearGradient id="cap" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="1" stop-color="#E2E5EA"/>
+    <linearGradient id="key-base-fill" x1="452.5" y1="567" x2="452.5" y2="994" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#eef0f2"/>
+      <stop offset="0.24" stop-color="#b8bdc5"/>
+      <stop offset="1" stop-color="#b3b8bf"/>
     </linearGradient>
-    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#F7B526"/>
-      <stop offset="1" stop-color="#E89600"/>
+    <linearGradient id="key-face-fill" x1="261.5" y1="567" x2="643.5" y2="924.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f5f6f8"/>
+      <stop offset="1" stop-color="#f4f5f8"/>
+    </linearGradient>
+    <linearGradient id="screen-fill" x1="752" y1="241" x2="1013.5" y2="438.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fea511"/>
+      <stop offset="1" stop-color="#ffa610"/>
     </linearGradient>
   </defs>
-  <!-- macOS icon grid: 824 px body -->
-  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
-  <rect x="100.5" y="100.5" width="823" height="823" rx="184.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.07"/>
+  <g transform="translate(100 100) scale(0.815035) translate(-121.5 -121.5)">
+    <rect id="charcoal-tile" x="121.5" y="121.5" width="1011" height="1011" rx="230" fill="url(#tile-fill)"/>
+    <rect x="122.1" y="122.1" width="1009.8" height="1009.8" rx="229.4" fill="none" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="1.2"/>
 
-  <!-- keycap (this keyboard): base + raised top face -->
-  <rect x="196" y="468" width="360" height="360" rx="74" fill="#9CA3AD"/>
-  <rect x="224" y="476" width="304" height="292" rx="56" fill="url(#cap)"/>
+    <g id="directional-keycap">
+      <rect id="keycap-base" x="241.5" y="567.5" width="422.5" height="426.5" rx="101" fill="url(#key-base-fill)"/>
+      <rect id="keycap-face" x="261.5" y="567.5" width="382" height="357" rx="84" fill="url(#key-face-fill)"/>
+      <g id="direction-arrows" fill="#acb1b9">
+        <path id="arrow-up" d="M 443.4,635.1 Q 452,626.7 460.6,635.1 L 486.3,663.7 C 491.1,669 489.1,675.8 482,675.8 H 422 C 414.9,675.8 412.9,669 417.7,663.7 Z"/>
+        <path id="arrow-down" d="M 443.4,859.8 Q 452,868.2 460.6,859.8 L 486.3,831.2 C 491.1,825.9 489.1,819.6 482,819.6 H 422 C 414.9,819.6 412.9,825.9 417.7,831.2 Z"/>
+        <path id="arrow-left" d="M 339.5,738.7 Q 330.6,747.7 339.5,756.7 L 367.7,782 C 373.3,787 380.4,784.5 380.4,777.3 V 718.2 C 380.4,710.8 373.3,708.6 367.7,713.5 Z"/>
+        <path id="arrow-right" d="M 564.8,738.7 Q 573.7,747.7 564.8,756.7 L 536.6,782 C 531,787 523.8,784.5 523.8,777.3 V 718.2 C 523.8,710.8 531,708.6 536.6,713.5 Z"/>
+      </g>
+    </g>
 
-  <!-- transmission: segments brighten toward the target -->
-  <g stroke="#F0A202" stroke-width="46" stroke-linecap="round">
-    <line x1="590" y1="434" x2="604" y2="420" stroke-opacity="0.35"/>
-    <line x1="652" y1="372" x2="666" y2="358" stroke-opacity="0.65"/>
+    <g id="connection-dots">
+      <circle id="dot-near-key" cx="646.7" cy="547.8" r="18.8" fill="#9b6e21"/>
+      <circle id="dot-middle" cx="694.3" cy="505.1" r="19" fill="#ce8a19"/>
+      <circle id="dot-near-screen" cx="741.9" cy="462.2" r="19" fill="#fea711"/>
+    </g>
+
+    <g id="cast-screen">
+      <rect id="screen" x="752" y="241" width="261.5" height="197.5" rx="48" fill="url(#screen-fill)"/>
+      <g id="cast-arcs" fill="#fcebd5">
+        <path id="cast-outer-arc" d="M 774.5,291 H 777.5 A 128,128 0 0 1 905.5,419 H 887.5 A 110,110 0 0 0 777.5,309 H 774.5 Z"/>
+        <path id="cast-middle-arc" d="M 774.5,333 H 777.5 A 86,86 0 0 1 863.5,419 H 845.5 A 68,68 0 0 0 777.5,351 H 774.5 Z"/>
+        <path id="cast-inner-arc" d="M 774.5,375 H 778.5 A 44,44 0 0 1 822.5,419 H 804.5 A 26,26 0 0 0 778.5,393 H 774.5 Z"/>
+      </g>
+      <rect id="screen-stand" x="827.8" y="453.5" width="121" height="21.5" rx="10.75" fill="#fea511"/>
+    </g>
   </g>
-
-  <!-- target (the machine you control) -->
-  <rect x="660" y="196" width="168" height="168" rx="40" fill="url(#amber)"/>
 </svg>
