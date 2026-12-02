@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 640" width="1280" height="640">
+  <title>HIDCast</title>
+  <!-- GitHub social preview (Settings → General → Social preview). Rendered to
+       social-preview.png; the text needs DejaVu Sans or a close match. -->
+  <rect width="1280" height="640" fill="#0F1217"/>
+  <image x="96" y="160" width="320" height="320" xlink:href="png/hidcast-512.png"/>
+  <text x="456" y="318" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-weight="bold" font-size="112" fill="#F4F5F8">HIDCast</text>
+  <text x="460" y="384" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="32" fill="#B3B8BF">Your laptop's keyboard and mouse on another</text>
+  <text x="460" y="428" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="32" fill="#B3B8BF">computer, through a small USB dongle.</text>
+  <text x="460" y="488" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="28" fill="#FEA511">A KVM without the V.</text>
+</svg>
