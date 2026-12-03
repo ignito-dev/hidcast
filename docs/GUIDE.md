@@ -292,6 +292,14 @@ the measured error.
 - **Linux:** add yourself to the `input` group and install `packaging/linux/70-hidcast.rules`.
 - **Windows:** none. Input to elevated (admin) windows can't be captured unless HIDCast itself
   runs elevated.
+- **Windows touchpads:** Windows hands a precision touchpad's two-finger scroll straight to the
+  window under the pointer, past the hooks HIDCast captures with. So while you control the
+  target, HIDCast reads the touchpad itself (Raw Input) and sends two-finger scrolling on, and it
+  turns off Windows' own two-finger scrolling and pinch-zoom until you return control (Windows 11;
+  on Windows 10 the local window scrolls too). The change isn't saved to your settings, and if
+  HIDCast quits while in control, the next start turns them back on. Three- and four-finger
+  gestures still act on this computer. `cargo run -p hidcast-capture --example wheel_probe`
+  shows what the hooks and the touchpad report.
 
 ## Security, in short
 
