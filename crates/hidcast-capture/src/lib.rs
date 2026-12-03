@@ -3,6 +3,8 @@
 //! - [`keymap`]: OS key codes → USB HID usages.
 //! - [`layout`]: character → keystroke tables for typing text on the target.
 //! - [`hotkey`]: configurable toggle chord (`"Ctrl+Shift+F12"`).
+//! - [`touchpad`]: two-finger scrolling from raw touchpad contacts (used
+//!   by the Windows backend, whose hooks never see a touchpad scroll).
 //! - [`router`]: the OS-independent brain ([`Router`]), which implements
 //!   [`EventSink`]: decides pass/swallow per event, tracks grab state, runs
 //!   the command layer and emits [`Output`]s for the link layer.
@@ -32,6 +34,7 @@ pub mod hotkey;
 pub mod keymap;
 pub mod layout;
 pub mod router;
+pub mod touchpad;
 
 mod backend;
 

@@ -3,6 +3,11 @@
 //! deltas come from Raw Input (`RIDEV_INPUTSINK` on a message-only window)
 //! when available, otherwise from LL-hook point differences.
 //!
+//! A precision touchpad's two-finger scroll never reaches the hooks: while
+//! control is taken it comes from the touchpad's own Raw Input reports
+//! instead, and Windows' own touchpad scrolling is off (see
+//! [`super::windows_touchpad`]).
+//!
 //! Limits: Ctrl+Alt+Del, Win+L, UAC/secure desktop and windows of elevated
 //! processes (when we're not elevated) are never seen. Windows silently
 //! unhooks LL hooks whose callbacks are slow, so callbacks only call the sink.
@@ -19,7 +24,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX};
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK,
-    RID_INPUT, RIM_TYPEMOUSE,
+    RID_INPUT, RIM_TYPEHID, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostThreadMessageW,
@@ -30,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW,
 };
 
+use super::windows_touchpad::{self as touchpad, Touchpads};
 use crate::keymap::{win_ll_code, win_media_vk_to_hid, OsKey, WIN_ALTGR_FAKE_LCTRL};
 use crate::{CaptureBackend, CaptureError, EventSink, RawEvent, Result, Verdict};
 
@@ -39,6 +45,7 @@ struct HookState {
     sink: Arc<dyn EventSink>,
     raw_input: bool,
     last_pt: Option<POINT>,
+    touchpads: Touchpads,
 }
 
 thread_local! {
@@ -152,26 +159,57 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_INPUT {
-        let mut raw = RAWINPUT::default();
-        let mut size = std::mem::size_of::<RAWINPUT>() as u32;
-        let n = unsafe {
-            GetRawInputData(
-                HRAWINPUT(lparam.0 as _),
-                RID_INPUT,
-                Some(&mut raw as *mut RAWINPUT as *mut _),
-                &mut size,
-                std::mem::size_of::<RAWINPUTHEADER>() as u32,
-            )
-        };
-        if n != u32::MAX && n > 0 && raw.header.dwType == RIM_TYPEMOUSE.0 {
-            let m = unsafe { raw.data.mouse };
-            if m.usFlags.0 & MOUSE_MOVE_ABSOLUTE == 0 && (m.lLastX != 0 || m.lLastY != 0)
-                && let Some(sink) = sink() {
-                    sink.on_event(RawEvent::MouseMove { dx: m.lLastX, dy: m.lLastY });
-                }
-        }
+        raw_input(HRAWINPUT(lparam.0 as _));
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// One `WM_INPUT`: mouse motion, or a touchpad report.
+fn raw_input(h: HRAWINPUT) {
+    let header = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    let mut size = 0u32;
+    unsafe { GetRawInputData(h, RID_INPUT, None, &mut size, header) };
+    if size < header {
+        return;
+    }
+    // u64s: RAWINPUT needs 8-byte alignment.
+    let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+    let n = unsafe { GetRawInputData(h, RID_INPUT, Some(buf.as_mut_ptr().cast()), &mut size, header) };
+    if n == u32::MAX || n < header {
+        return;
+    }
+    let Some(sink) = sink() else { return };
+    let raw = buf.as_ptr() as *const RAWINPUT;
+    let kind = unsafe { (*raw).header.dwType };
+    if kind == RIM_TYPEMOUSE.0 {
+        let m = unsafe { (*raw).data.mouse };
+        if m.usFlags.0 & MOUSE_MOVE_ABSOLUTE == 0 && (m.lLastX != 0 || m.lLastY != 0) {
+            sink.on_event(RawEvent::MouseMove { dx: m.lLastX, dy: m.lLastY });
+        }
+    } else if kind == RIM_TYPEHID.0 {
+        let grabbed = sink.wants_grab();
+        let device = unsafe { (*raw).header.hDevice };
+        // RAWHID: dwSizeHid, dwCount, then dwCount reports of dwSizeHid bytes.
+        let bytes: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast(), n as usize) };
+        let hid = &mut bytes[header as usize..];
+        if hid.len() < 8 {
+            return;
+        }
+        let each = u32::from_ne_bytes([hid[0], hid[1], hid[2], hid[3]]) as usize;
+        let count = u32::from_ne_bytes([hid[4], hid[5], hid[6], hid[7]]) as usize;
+        let (v, h) = STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            let Some(t) = s.as_mut().map(|s| &mut s.touchpads) else { return (0, 0) };
+            if !grabbed {
+                t.reset();
+                return (0, 0);
+            }
+            t.input(device, each, count, &mut hid[8..])
+        });
+        if v != 0 || h != 0 {
+            sink.on_event(RawEvent::Scroll { v120: v, h120: h });
+        }
+    }
 }
 
 pub struct WinBackend {
@@ -200,6 +238,7 @@ impl CaptureBackend for WinBackend {
         if self.thread.is_some() {
             return Err(CaptureError::AlreadyStarted);
         }
+        touchpad::restore_leftover();
         let (tx, rx) = mpsc::channel::<Result<u32>>();
         let t = std::thread::Builder::new()
             .name("hidcast-llhook".into())
@@ -222,12 +261,19 @@ impl CaptureBackend for WinBackend {
         }
     }
 
-    /// Swallowing in the hooks is the whole grab on Windows.
-    fn set_grab(&mut self, _grab: bool) -> Result<()> {
+    /// Swallowing in the hooks is the whole grab on Windows, except for the
+    /// touchpad's own gestures, which never reach the hooks.
+    fn set_grab(&mut self, grab: bool) -> Result<()> {
+        if grab {
+            touchpad::suppress_local();
+        } else {
+            touchpad::restore_local();
+        }
         Ok(())
     }
 
     fn stop(&mut self) {
+        touchpad::restore_local();
         if let Some(t) = self.thread.take() {
             unsafe {
                 let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
@@ -278,7 +324,18 @@ fn run_hooks(sink: Arc<dyn EventSink>, ready: mpsc::Sender<Result<u32>>) {
         if !raw_input {
             log::warn!("Raw Input unavailable; using LL-hook mouse deltas");
         }
-        STATE.with(|s| *s.borrow_mut() = Some(HookState { sink: sink.clone(), raw_input, last_pt: None }));
+        // The precision touchpad, for its scroll gestures (see windows_touchpad).
+        let touchpad_input = hwnd.is_some_and(|hwnd| {
+            let dev = RAWINPUTDEVICE { usUsagePage: 0x0D, usUsage: 0x05, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd };
+            RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok()
+        });
+        if !touchpad_input {
+            log::warn!("touchpad Raw Input unavailable; touchpad scrolling stays local");
+        }
+        STATE.with(|s| {
+            *s.borrow_mut() =
+                Some(HookState { sink: sink.clone(), raw_input, last_pt: None, touchpads: Touchpads::default() })
+        });
 
         let hooks: std::result::Result<(HHOOK, HHOOK), _> = (|| {
             let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(hinst), 0)?;
