@@ -1548,7 +1548,7 @@ impl Core {
                 Ok(()) => self.notice(format!("[cmd] sent {keys:?}")),
                 Err(JobError::NotConfirmed) => self.warn(format!(
                     "{} did not go through. {}",
-                    hidcast_macros::chord_name(&keys),
+                    copy::sent_keys_name(&keys, self.s.effective_os),
                     copy::not_delivered(self.s.usb)
                 )),
                 Err(JobError::Cancelled) => {}

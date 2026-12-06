@@ -94,6 +94,7 @@ pub const PHASES: &[&str] = &[
     "long-name-auto",
     "searching-long",
     "searching-refused",
+    "key-failed",
     "usb-new",
     "usb-known",
     "usb-known-update",

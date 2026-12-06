@@ -294,6 +294,26 @@ pub fn target_unreachable(usb: Option<DeviceStatus>) -> Option<&'static str> {
     }
 }
 
+/// A key combination sent from the window, as the user knows it: the name
+/// on the button they pressed ("Screenshot"), else the keys in the words of
+/// the target's keyboard ("Shift+Cmd+4" for a Mac, not "Shift+Win+4").
+pub fn sent_keys_name(keys: &[hidcast_capture::HidKey], os: TargetOs) -> String {
+    if let Some(k) = hidcast_macros::soft_keys(os).into_iter().find(|k| k.keys() == keys) {
+        return k.label.to_string();
+    }
+    let mac = hidcast_macros::KeySet::for_os(os) == hidcast_macros::KeySet::Mac;
+    keys.iter()
+        .map(|k| match (mac, hidcast_macros::key_name(*k).as_str()) {
+            (true, "Win") => "Cmd".to_string(),
+            (true, "RWin") => "RCmd".to_string(),
+            (true, "Alt") => "Option".to_string(),
+            (true, "AltGr") => "ROption".to_string(),
+            (_, name) => name.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 /// What to say when the receiver did not confirm that keys reached the
 /// target: the reason if its USB state gives one, else what to do about not
 /// knowing.
@@ -744,6 +764,19 @@ mod tests {
         let mut up = other.clone();
         up.link_up = true;
         assert_eq!(text(pill_alert(&AlertView::of(&other), &AlertView::of(&up))).unwrap().0, "Connected to Bench");
+    }
+
+    #[test]
+    fn sent_keys_are_named_as_the_user_knows_them() {
+        let keys = |c: &str| hidcast_capture::parse_chord(c).unwrap();
+        // The button's name, for the target it was shown for.
+        assert_eq!(sent_keys_name(&keys("Shift+Win+4"), TargetOs::MacOs), "Screenshot");
+        assert_eq!(sent_keys_name(&keys("Win+R"), TargetOs::Windows), "Run");
+        assert_eq!(sent_keys_name(&keys("Ctrl+Alt+Del"), TargetOs::Unknown), "Ctrl+Alt+Del");
+        // No button for it: the keys, in the target keyboard's words.
+        assert_eq!(sent_keys_name(&keys("Shift+Win+9"), TargetOs::MacOs), "Shift+Cmd+9");
+        assert_eq!(sent_keys_name(&keys("Alt+Win+9"), TargetOs::MacOs), "Option+Cmd+9");
+        assert_eq!(sent_keys_name(&keys("Shift+Win+9"), TargetOs::Windows), "Shift+Win+9");
     }
 
     #[test]

@@ -369,6 +369,10 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             s.receivers[0].name = long.into();
             s.phase = if phase == "long-name" { Phase::Captured } else { auto("the link to the receiver was lost") };
         }
+        // A key that did not arrive: the notice is longer than the window is wide.
+        "key-failed" => {
+            s.last_error = Some("Screenshot did not go through. The target computer is asleep. Wake it with its own keyboard or power button, then try again.".into());
+        }
         "searching" | "searching-long" | "searching-refused" => {
             s.phase = Phase::Searching;
             s.link_up = false;
