@@ -165,12 +165,14 @@ or `hidcast flash --update`).
   **Search again** repeats the search.
 - **Settings** (the gear): the take-control hotkey (pick a preset, or record your own
   combination), sounds, open HIDCast at login, and for the selected receiver its keyboard
-  layout, target computer (automatic, Windows, Mac or Linux) and the ⌘/Ctrl swap. Also where
-  keys are kept, a password-protected backup of them (see [Security](#security-in-short)), and
-  a button that opens the log folder. **Saved receivers → Manage…** lists
-  every receiver saved on this computer with a **Forget…** button each, which deletes that
-  receiver's key from this computer, also when the receiver isn't selected or plugged in here:
-  the way to clear out the ones you no longer have.
+  layout, target computer (automatic, Windows, Mac or Linux) and the ⌘/Ctrl swap. Also a
+  button that opens the log folder.
+- **Settings → Receivers and keys** has everything about keys in one place: where they are
+  kept, a password-protected backup of them (see [Security](#security-in-short)), and
+  **Saved on this computer → Manage…**, which lists every receiver saved here with a
+  **Forget…** button each. Forget deletes that receiver's key from this computer, also when
+  the receiver isn't selected or plugged in here: the way to clear out the ones you no longer
+  have.
 - **Macros:** "Send keys" lists the soft keys you use most and the recent ones, plus your
   macros. The macro editor adds, edits and reorders steps, sets the command key (1–9), the
   systems a macro runs on and "Ask before running", and has a test run. Macros are saved in
@@ -219,7 +221,7 @@ running with the new one. Until then, an old key with the same name is listed as
 When the outcome is unclear (the write broke off part-way, or the receiver didn't come back in a
 way that identifies it), both keys stay saved and the message names them. Find out which one the
 receiver has (with it plugged into this computer, `hidcast info` shows the ID of its key and the
-name that key is saved under), then delete the leftover: in Settings, **Saved receivers → Manage…** and use its
+name that key is saved under), then delete the leftover: in Settings, **Receivers and keys → Manage…** and use its
 **Forget…**, or run `hidcast receivers forget "<name>"`. `hidcast flash` saves the new key under
 its own `--name` and leaves an older entry for the same receiver in place; forget that one the
 same way.
@@ -309,7 +311,7 @@ the measured error.
 - When the app flashes a dongle it also writes a random 256‑bit key, which it keeps in
   `keys.json` in its config folder, readable only by you, like SSH keys. So there are no
   Keychain password prompts. Anything running as your user could read it. To keep keys in the
-  OS keychain instead, choose "System keychain" under Settings → Where keys are kept (it moves the
+  OS keychain instead, choose "System keychain" under Settings → Receivers and keys (it moves the
   existing keys), or put `key_store = "keychain"` in `settings.toml` in the same folder.
   Every keystroke is encrypted and authenticated with keys derived from it, and
   replayed packets are rejected. A key file elsewhere (`--keystore-file PATH`) is also readable
@@ -332,7 +334,7 @@ the measured error.
     the app warns when it bundles one.
 - `hidcast flash --dry-run` output that includes a key is created readable by you only (0600);
   delete it after use.
-- **A key backup is as good as the keys in it.** Settings → **Backup of your keys → Save a
+- **A key backup is as good as the keys in it.** Settings → **Receivers and keys → Save a
   backup…** (or `hidcast receivers export FILE`) writes every saved receiver, key and settings,
   to one file sealed with a password of at least 8 characters (Argon2id, ChaCha20-Poly1305).
   **Load a backup…** (`hidcast receivers import FILE`) on another computer adds the receivers

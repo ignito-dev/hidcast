@@ -1,7 +1,8 @@
 //! The settings sheet: the hotkey (presets or a recorded shortcut), sounds,
 //! opening at login, the selected receiver's keyboard, target computer and
-//! ⌘/Ctrl swap, where keys are kept, a backup of the keys, the key history,
-//! the log folder.
+//! ⌘/Ctrl swap, then everything about keys in one section (the saved
+//! receivers, where keys are kept, a backup of them), the key history, the
+//! log folder.
 //!
 //! The sheet's content is rebuilt from the view's live state on every
 //! frame, so a change (from here or the controller) shows at once.
@@ -164,27 +165,6 @@ impl HidcastView {
             ));
         }
 
-        // The saved receivers, to forget one: also one that isn't selected
-        // or plugged in (the receiver panel's Forget needs it on USB), such
-        // as one that is gone or an entry kept for an old key.
-        let saved = s.receivers.len();
-        if saved > 0 {
-            let view = cx.entity().downgrade();
-            let manage = Button::new("manage-receivers").outline().small().label("Manage…").on_click(move |_, window, cx| {
-                let _ = view.update(cx, |this, cx| this.open_receivers(window, cx));
-            });
-            col = col.child(row(
-                "Saved receivers",
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(div().text_size(px(size::SMALL)).text_color(pp.muted).child(format!("{saved} saved")))
-                    .child(manage)
-                    .into_any_element(),
-            ));
-        }
-
         // --- The selected receiver.
         if let (Some(id), Some(name)) = (s.target_dev_id, s.target.clone()) {
             let cmd = self.cmd.clone();
@@ -196,10 +176,30 @@ impl HidcastView {
                 .child(target_settings(&self.cmd, id, &s).render(p));
         }
 
-        // --- Keys.
+        // --- Receivers and keys: everything about the keys in one place.
+        col = col.child(widgets::hairline(p)).child(section("Receivers and keys"));
+        // The saved receivers, to forget one: also one that isn't selected
+        // or plugged in (the receiver panel's Forget needs it on USB), such
+        // as one that is gone or an entry kept for an old key.
+        let saved = s.receivers.len();
+        if saved > 0 {
+            let view = cx.entity().downgrade();
+            let manage = Button::new("manage-receivers").outline().small().label("Manage…").on_click(move |_, window, cx| {
+                let _ = view.update(cx, |this, cx| this.open_receivers(window, cx));
+            });
+            col = col.child(row(
+                "Saved on this computer",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().text_size(px(size::SMALL)).text_color(pp.muted).child(if saved == 1 { "1 receiver".to_string() } else { format!("{saved} receivers") }))
+                    .child(manage)
+                    .into_any_element(),
+            ));
+        }
         col = col
-            .child(widgets::hairline(p))
-            .child(section("Where keys are kept"))
+            .child(div().min_h(px(26.)).flex().items_center().child("Where keys are kept"))
             .child(self.key_store_rows(&s, p, cx))
             .child(self.backup_rows(&s, p, cx));
 
