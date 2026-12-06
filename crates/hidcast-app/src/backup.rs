@@ -153,7 +153,6 @@ mod tests {
         a.add(0x11, &[1; 32], "Press", "mdkdongle").unwrap();
         a.add(0x22, &[2; 32], "Lathe", "mdkdongle").unwrap();
         a.set_layout("Lathe", hidcast_link::Layout::EnGb).unwrap();
-        a.set_swap("Lathe", Some(true)).unwrap();
         a.set_typing("Lathe", Some(TypingMeta { speed: Some("slow".into()), skip_blank_lines: true, line_wait_ms: 250 })).unwrap();
         let (file, n) = export(&a, PASSWORD).unwrap();
         assert_eq!(n, 2);
@@ -264,7 +263,6 @@ mod tests {
             created: 1,
             layout: None,
             target_os_override: None,
-            swap_cmd_ctrl: None,
             typing: None,
         }
     }

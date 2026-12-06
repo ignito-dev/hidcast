@@ -232,12 +232,9 @@ pub enum ReceiversCmd {
     /// Set the target PC's keyboard layout, used to type text and macros
     /// (en-US, en-GB, en-GB-mac).
     SetLayout { receiver: String, layout: String },
-    /// Set the target computer's OS (soft keys, macros, ⌘/Ctrl swap):
+    /// Set the target computer's OS (soft keys, macros):
     /// auto (what the receiver detects), windows, mac or linux.
     SetOs { receiver: String, os: String },
-    /// Swap ⌘ and Ctrl in what you type while in control: auto (on for a
-    /// Mac controlling a Windows or Linux PC), on or off.
-    SetSwap { receiver: String, swap: String },
     /// Use a receiver that was set up on another computer from this one
     /// too, keeping its key: with that receiver in update mode on this
     /// computer's USB (press its button twice quickly), read its key and
@@ -1084,15 +1081,13 @@ fn receivers(cmd: &ReceiversCmd, store: &KeyStore) -> Result<()> {
             }
             for r in l {
                 let os = crate::store::os_override(&r).map(crate::controller::target::os_name).unwrap_or("auto");
-                let swap = crate::controller::SwapSetting::from_stored(r.swap_cmd_ctrl).id();
                 println!(
-                    "{}  {:<20} {:<10} layout {:<10} os {:<8} swap {:<5} created {}",
+                    "{}  {:<20} {:<10} layout {:<10} os {:<8} created {}",
                     r.dev_id,
                     r.name,
                     r.board,
                     effective_layout(&r).name(),
                     os,
-                    swap,
                     r.created
                 );
             }
@@ -1155,20 +1150,6 @@ fn receivers(cmd: &ReceiversCmd, store: &KeyStore) -> Result<()> {
                 Some(o) => println!("{:?}: the target computer runs {} (not detected)", r.name, os_name(o)),
                 None => println!("{:?}: the target computer's OS is detected automatically", r.name),
             }
-        }
-        ReceiversCmd::SetSwap { receiver, swap } => {
-            use crate::controller::SwapSetting;
-            let v = SwapSetting::parse(swap).ok_or_else(|| anyhow!("unknown value {swap:?}: use auto, on or off"))?;
-            let r = store.set_swap(receiver, v.to_stored())?;
-            println!(
-                "{:?}: ⌘/Ctrl swap {}",
-                r.name,
-                match v {
-                    SwapSetting::Auto => "automatic (on when a Mac controls a Windows or Linux PC)",
-                    SwapSetting::On => "on",
-                    SwapSetting::Off => "off",
-                }
-            );
         }
     }
     Ok(())
@@ -1474,7 +1455,7 @@ mod tests {
         assert!(run(base(&["receivers", "set-layout", "bench-1", "de-DE"])).is_err());
         assert!(run(base(&["receivers", "list"])).is_ok());
 
-        // Target OS and the ⌘/Ctrl swap.
+        // Target OS.
         let meta = || store.find("bench-1").unwrap();
         run(base(&["receivers", "set-os", "bench-1", "mac"])).unwrap();
         assert_eq!(crate::store::os_override(&meta()), Some(hidcast_proto::os_detect::TargetOs::MacOs));
@@ -1482,11 +1463,6 @@ mod tests {
         assert_eq!(meta().target_os_override, None);
         assert!(run(base(&["receivers", "set-os", "bench-1", "bios"])).is_err(), "detected only, not settable");
         assert!(run(base(&["receivers", "set-os", "bench-1", "beos"])).is_err());
-        run(base(&["receivers", "set-swap", "bench-1", "off"])).unwrap();
-        assert_eq!(meta().swap_cmd_ctrl, Some(false));
-        run(base(&["receivers", "set-swap", "bench-1", "auto"])).unwrap();
-        assert_eq!(meta().swap_cmd_ctrl, None);
-        assert!(run(base(&["receivers", "set-swap", "bench-1", "sometimes"])).is_err());
         assert_eq!(meta().layout.as_deref(), Some("en-GB"), "other settings kept");
         std::fs::remove_dir_all(&d).ok();
     }

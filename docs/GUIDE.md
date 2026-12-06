@@ -165,8 +165,10 @@ or `hidcast flash --update`).
   **Search again** repeats the search.
 - **Settings** (the gear): the take-control hotkey (pick a preset, or record your own
   combination), sounds, open HIDCast at login, and for the selected receiver its keyboard
-  layout, target computer (automatic, Windows, Mac or Linux) and the ⌘/Ctrl swap. Also a
-  button that opens the log folder.
+  layout and target computer (automatic, Windows, Mac or Linux). Also a button that opens the
+  log folder.
+- **Keys go to the other computer as you press them.** On a Mac controlling a PC, ⌘ is the
+  Windows key and Ctrl is Ctrl: copy is Ctrl+C there, as on that PC's own keyboard.
 - **Settings → Receivers and keys** has everything about keys in one place: where they are
   kept, a password-protected backup of them (see [Security](#security-in-short)), and
   **Saved on this computer → Manage…**, which lists every receiver saved here with a
@@ -382,9 +384,9 @@ moves weekly).
 - `cargo run -p hidcast-app --features gui-shots -- --gui-shots DIR` renders every state, light and
   dark (plus the overlay and the dialogs), to PNGs offscreen with GPUI's headless renderer. No window
   appears. macOS and Linux only (GPUI has no headless renderer on Windows).
-  The README screenshots (`docs/images`) come from the macOS renders: run CI by hand (Actions →
-  CI → Run workflow) and its `screenshots` job uploads every state as the `gui-shots` artifact.
+  The README screenshots (`docs/images`) come from the macOS renders, made on a Mac:
   `released.png` is `released-windows-light.png`, `controlling.png` is `captured-light.png`.
+  (CI's `screenshots` job makes the same renders when CI is run by hand.)
 - A dongle plugged into this computer gets a panel in the window: set up a new one (name + target
   keyboard layout), or update / identify / rename / re-key / forget one. Take control is disabled
   while the selected receiver itself is plugged in here (it would loop). The firmware it writes is

@@ -113,7 +113,6 @@ pub const PHASES: &[&str] = &[
     "released-windows",
     "released-mac",
     "released-bios",
-    "swap-active",
     "settings-target",
     "receivers",
     "hotkey-record",
@@ -139,7 +138,6 @@ pub const HERO_STATES: &[&str] = &[
     "released-windows",
     "released-mac",
     "released-bios",
-    "swap-active",
     "type-text-sending",
     "send-keys-recent",
 ];

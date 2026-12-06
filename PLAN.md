@@ -577,10 +577,8 @@ The guess has to hold for 250 ms before it is reported: over the sealed session 
   - Soft keys and the command layer follow it: lock is Win+L or Ctrl+⌘+Q, `Del` is Ctrl+Alt+Del
     or Force Quit (⌥⌘Esc). An unknown target gets the Windows set.
   - Macros can be limited to target OSes.
-  - **The ⌘/Ctrl swap.** A pure remap of keyboard snapshots, LGUI↔LCTRL and RGUI↔RCTRL, so that
-    ⌘C on a Mac sends Ctrl+C to a PC. A per-receiver setting: automatic (on when this computer
-    is a Mac and the target runs Windows or Linux), on or off. It applies to what the user
-    types, not to macros and soft keys, whose keys are spelled out.
+  - Typed keys are not remapped: ⌘ on a Mac is the Windows key on a PC. (A ⌘/Ctrl swap,
+    automatic for a Mac controlling a PC, existed until app 2.19; removed in 2.20 as confusing.)
 
 ---
 

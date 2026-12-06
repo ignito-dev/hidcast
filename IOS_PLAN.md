@@ -27,7 +27,7 @@ desktop's pairing screen are still to come (§4).
 |---|---|
 | `hidcast-capture` | Holds the typing layouts (`capture::layout`; `hidcast-link` re-exports them for the desktop). No feature flag needed: on iOS the OS backends are compiled out and the stub `Unsupported` backend is used. Mobile reuses `HidKey`, `layout`, `hotkey` and the router. |
 | `hidcast-macros` | `tokio`, `tokio-util`, `directories` and the `hidcast-link` runner sit behind a default `desktop` feature. Mobile uses `Step`, parse, softkeys, validate and describe. |
-| **`hidcast-core`** (std) | `Driver` (the sans-IO session driver and job runner), the pairing codec, advert matching, GATT UUIDs, `target` (effective OS, Cmd↔Ctrl swap policy, OS-aware command chords), `typing` (planning "type text") and `trackpad` (touch gestures → mouse input); the desktop app uses `target` and `typing` from here too. Depends on proto, capture and macros without `desktop`. |
+| **`hidcast-core`** (std) | `Driver` (the sans-IO session driver and job runner), the pairing codec, advert matching, GATT UUIDs, `target` (effective OS, OS-aware command chords), `typing` (planning "type text") and `trackpad` (touch gestures → mouse input); the desktop app uses `target` and `typing` from here too. Depends on proto, capture and macros without `desktop`. |
 | **`hidcast-ffi`** | Thin UniFFI 0.33 proc-macro wrappers (staticlib for iOS, cdylib for `uniffi-bindgen --library`), so UniFFI stays out of `core`. An Android app could later build the same crate with Kotlin bindings. |
 
 ### `Driver` (one per receiver, kept across reconnects)
@@ -40,7 +40,7 @@ poll_event() -> Option<Event>                  // Active, CloseConnection,
                                                // Disconnected{reason, reconnect_in_ms, rescan},
                                                // Leds, Status, LinkQuality, TargetOs, JobProgress, JobDone
 is_active · is_busy
-key_down/key_up(HidKey) · set_swap_ctrl_gui · mouse_move · mouse_button · scroll
+key_down/key_up(HidKey) · mouse_move · mouse_button · scroll
 release_all · identify · shutdown · start
 send_chord(keys) · type_text(text, layout, delay) · run_macro(macro, layout, gap) -> JobId
 cancel(JobId) · cancel_all
@@ -176,7 +176,7 @@ phone will share one implementation and one test vector. The plan:
   (about 0.3 s), and the user confirms the name.
 - The PSK goes in the Keychain: service `hidcast.psk`, account = dev_id hex,
   `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, not synchronizable, so it never reaches iCloud.
-- Settings that aren't secret (layout, target-OS override, ⌘/Ctrl swap, typing speed, phone
+- Settings that aren't secret (layout, target-OS override, typing speed, phone
   macros) are stored as JSON in Application Support.
 - If the dev_id is already known, the user confirms "Update key".
 
@@ -221,7 +221,7 @@ Held mouse buttons, sticky modifiers and running jobs show as chips, each with a
    - Exit with a double-tap of Right ⌥, both Shift keys held 3 s (the desktop hotkey logic,
      reused), or a touch on the big **Stop** button.
    - Chords iPadOS keeps for itself (⌘Tab, Globe, ⌘Space) are covered by the soft keys.
-4. **Receiver settings:** name, layout, target OS, ⌘/Ctrl swap, typing speed, phone macros (a TOML
+4. **Receiver settings:** name, layout, target OS, typing speed, phone macros (a TOML
    editor validated by the core), Forget.
 
 **Lifecycle:**

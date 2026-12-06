@@ -359,9 +359,6 @@ impl HidcastDriver {
     pub fn key_up(&self, key: Key) {
         self.d().key_up(key.into())
     }
-    pub fn set_swap_ctrl_gui(&self, on: bool) {
-        self.d().set_swap_ctrl_gui(on)
-    }
     pub fn mouse_move(&self, dx: i32, dy: i32) {
         self.d().mouse_move(dx, dy)
     }
@@ -416,40 +413,11 @@ impl HidcastDriver {
 
 // ----------------------------------------------------- target and remote ---
 
-/// The per-receiver "Swap ⌘ and Ctrl" setting.
-#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SwapSetting {
-    /// On when the controller has a Mac keyboard and the target runs
-    /// Windows or Linux.
-    Auto,
-    On,
-    Off,
-}
-
-impl From<SwapSetting> for target::SwapSetting {
-    fn from(s: SwapSetting) -> Self {
-        match s {
-            SwapSetting::Auto => Self::Auto,
-            SwapSetting::On => Self::On,
-            SwapSetting::Off => Self::Off,
-        }
-    }
-}
-
 /// The OS to act on: the user's override, else what the receiver detected,
 /// else Unknown.
 #[uniffi::export]
 pub fn effective_os(override_os: Option<TargetOs>, detected: Option<TargetOs>) -> TargetOs {
     target::effective_os(override_os.map(Into::into), detected.map(Into::into)).into()
-}
-
-/// Whether `set_swap_ctrl_gui` should be on. `mac_keyboard`: the input has
-/// ⌘ keys, as an iPad's hardware keyboard does; the touch keyboard has none,
-/// so pass false for it.
-#[uniffi::export]
-pub fn swap_ctrl_gui(setting: SwapSetting, mac_keyboard: bool, target_os: TargetOs) -> bool {
-    let host = if mac_keyboard { target::KeyPlatform::Mac } else { target::KeyPlatform::Other };
-    target::swap_active(setting.into(), host, target_os.into())
 }
 
 /// "Windows", "macOS", "Linux", "iPadOS/iOS", "BIOS/UEFI", "Unknown".
@@ -896,10 +864,6 @@ mod tests {
         assert_eq!(effective_os(None, Some(TargetOs::Linux)), TargetOs::Linux);
         assert_eq!(effective_os(Some(TargetOs::Windows), Some(TargetOs::Linux)), TargetOs::Windows);
         assert_eq!(effective_os(None, None), TargetOs::Unknown);
-        assert!(swap_ctrl_gui(SwapSetting::Auto, true, TargetOs::Windows));
-        assert!(!swap_ctrl_gui(SwapSetting::Auto, false, TargetOs::Windows), "touch keyboard");
-        assert!(!swap_ctrl_gui(SwapSetting::Auto, true, TargetOs::MacOs));
-        assert!(swap_ctrl_gui(SwapSetting::On, false, TargetOs::MacOs));
         assert_eq!(os_name(TargetOs::MacOs), "macOS");
 
         for os in [TargetOs::Windows, TargetOs::MacOs, TargetOs::Linux, TargetOs::Bios, TargetOs::Unknown] {

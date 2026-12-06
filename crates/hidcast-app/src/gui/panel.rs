@@ -274,7 +274,7 @@ impl HidcastView {
                     ));
                 }
             }
-            LocalKind::Known => col = self.known(col, d, s, p, cx),
+            LocalKind::Known => col = self.known(col, d, p, cx),
             LocalKind::BootKnown => {
                 col = col.when(no_fw, |c| c.child(fw_missing())).child(self.boot_known(d, cx));
             }
@@ -316,7 +316,7 @@ impl HidcastView {
     /// One of this computer's receivers, running: its settings. A firmware
     /// update is offered only when there is one, and its last restart is
     /// mentioned only when it was a fault.
-    fn known(&self, col: Div, d: &LocalDevice, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> Div {
+    fn known(&self, col: Div, d: &LocalDevice, p: &Palette, cx: &mut Context<Self>) -> Div {
         let name = d.name.clone().unwrap_or_default();
         let can_update = d.can_write() && d.update_path != UpdatePath::Manual;
         let cmd = self.cmd.clone();
@@ -351,7 +351,7 @@ impl HidcastView {
             let n = n4.clone();
             let _ = view.update(cx, |v, cx| v.confirm_forget(n, UiCommand::ForgetLocal, window, cx));
         });
-        let settings = d.dev_id().map(|id| TargetSettings::stored(&self.cmd, id, d.os_override, d.swap, s.platform));
+        let settings = d.dev_id().map(|id| TargetSettings::stored(&self.cmd, id, d.os_override));
         let name_row = div().flex().items_center().gap(px(6.)).child(div().truncate().min_w_0().child(name.clone())).child(rename);
         col.children(update)
             .children(fault)
@@ -362,7 +362,7 @@ impl HidcastView {
                     .gap(px(12.))
                     .child(row("Name", name_row, p))
                     .child(row("Target keyboard", div().flex().child(layout), p))
-                    .when_some(settings, |c, t| c.children(t.rows(|l, v| row(l, v, p)))),
+                    .when_some(settings, |c, t| c.child(t.row(|l, v| row(l, v, p)))),
             )
             .child(div().flex().flex_wrap().items_center().gap(px(8.)).pt(px(22.)).border_t_1().border_color(p.hairline).child(replace).child(forget))
     }

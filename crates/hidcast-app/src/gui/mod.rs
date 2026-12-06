@@ -36,7 +36,7 @@ use crate::control::{BleRadio, ConfigMacros, DesktopPermissions, StoreReceivers}
 use crate::controller::local::{self, BootKey, BootloaderKind, BundledInfo, Detected, FwInfo, LocalJobKind, LocalJobView};
 use crate::controller::{
     CaptureView, Controller, ControllerConfig, Deps, KeyBackend, KeyPlatform, KeyStoreView, MacroProgress, MacroView, Phase,
-    PermissionProblem, PrefsView, ReceiverInfo, ReceiverView, SwapSetting, TargetOs, UiState, banner, capture_ext, copy, target,
+    PermissionProblem, PrefsView, ReceiverInfo, ReceiverView, TargetOs, UiState, banner, capture_ext, copy, target,
 };
 use crate::controller::typing::TypingProgress;
 use hidcast_proto::usb::{Flavor, ResetInfo};
@@ -259,12 +259,10 @@ pub fn run(a: GuiArgs) -> Result<()> {
 
 /// What the receiver detected and the user set, with the derived fields
 /// computed the way the controller does.
-fn with_os(s: &mut UiState, detected: Option<TargetOs>, set: Option<TargetOs>, swap: SwapSetting) {
+fn with_os(s: &mut UiState, detected: Option<TargetOs>, set: Option<TargetOs>) {
     s.target_os = detected;
     s.os_override = set;
-    s.swap_setting = swap;
     s.effective_os = target::effective_os(set, detected);
-    s.swap_active = target::swap_active(swap, s.platform, s.effective_os);
 }
 
 fn auto(reason: &str) -> Phase {
@@ -452,19 +450,15 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             s.macros.clear();
         }
         "macro" => s.macro_progress = Some(MacroProgress { name: "Login".into(), done: 1, total: 3 }),
-        // Detected target OS (a Mac controlling a Windows PC swaps ⌘/Ctrl by default).
-        "released-windows" => with_os(&mut s, Some(TargetOs::Windows), None, SwapSetting::Auto),
-        "released-mac" => with_os(&mut s, Some(TargetOs::MacOs), None, SwapSetting::Auto),
+        // Detected target OS.
+        "released-windows" => with_os(&mut s, Some(TargetOs::Windows), None),
+        "released-mac" => with_os(&mut s, Some(TargetOs::MacOs), None),
         "released-bios" => {
-            with_os(&mut s, Some(TargetOs::Bios), None, SwapSetting::Auto);
+            with_os(&mut s, Some(TargetOs::Bios), None);
             s.usb = Some(hidcast_proto::msg::DeviceStatus { usb_configured: true, usb_suspended: false, boot_protocol: true });
         }
-        "swap-active" => {
-            with_os(&mut s, Some(TargetOs::Linux), None, SwapSetting::On);
-            s.phase = Phase::Captured;
-        }
         "settings-backup" => s.key_store.backup_result = Some(Ok("Added 2 receivers. 1 receiver was already saved here.".into())),
-        "settings-target" => with_os(&mut s, Some(TargetOs::Windows), None, SwapSetting::Auto),
+        "settings-target" => with_os(&mut s, Some(TargetOs::Windows), None),
         // Saved receivers that are long gone, one with a name too long for its row.
         "receivers" => {
             let gone = ["Workshop PC", "Line 3 controller in the old packing hall (previous key)", "HIDCast 3", "Test bench", "HIDCast 4"];
@@ -478,7 +472,7 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             }));
         }
         "send-keys-recent" => {
-            with_os(&mut s, Some(TargetOs::Windows), None, SwapSetting::Auto);
+            with_os(&mut s, Some(TargetOs::Windows), None);
             let now = crate::controller::usage::now_secs();
             let mut u = crate::controller::usage::Usage::default();
             for (chord, n, ago) in [("Alt+F4", 6, 3600), ("F5", 2, 60), ("Ctrl+Alt+Del", 9, 86_400 * 2), ("Win+E", 1, 600)] {

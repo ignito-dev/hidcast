@@ -7,7 +7,7 @@
 //! - [`pairing`]: the QR code + short code that share a receiver's current
 //!   key with a phone. Together they give that key to whoever has both,
 //!   until the receiver is given a new key.
-//! - [`target`]: the effective target OS, the Cmd↔Ctrl swap policy and the
+//! - [`target`]: the effective target OS and the
 //!   command layer's OS-aware chords.
 //! - [`typing`]: planning "type text" (line endings, unsupported characters,
 //!   size limits, chunks, time estimates).

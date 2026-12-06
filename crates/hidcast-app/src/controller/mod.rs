@@ -34,7 +34,6 @@ mod tests;
 #[cfg(test)] mod review_f0323d0_terminal_macros;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -43,7 +42,6 @@ use async_trait::async_trait;
 use hidcast_capture::{CaptureBackend, Command, EventSink, HidKey, HotkeyConfig, Mode, Output, ReleaseReason, Router, RouterConfig};
 use hidcast_link::{Connection, Connector, DisconnectReason, Layout, Link, LinkConfig, LinkError, LinkEvent, LinkHandle, MouseSource};
 use hidcast_proto::crypto::Psk;
-use hidcast_proto::hid::KeyboardReport;
 use hidcast_proto::msg::DeviceStatus;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -54,7 +52,7 @@ use macros::MacroEntry;
 pub use hidcast_macros::{Macro, MacroSet};
 use session::{SessionEvent, SessionSource, SessionState};
 use typing::{TypeOptions, TypingProgress};
-pub use target::{SwapSetting, TargetOs};
+pub use target::TargetOs;
 
 // ------------------------------------------------------------------ inputs ---
 
@@ -68,8 +66,6 @@ pub struct ReceiverInfo {
     pub layout: Layout,
     /// "Target computer" set by the user; `None` = use what the receiver detects.
     pub os_override: Option<TargetOs>,
-    /// "Swap ⌘ and Ctrl".
-    pub swap: SwapSetting,
     /// "Type text" options.
     pub typing: TypeOptions,
 }
@@ -154,9 +150,6 @@ pub trait ReceiverSource: Send + Sync + 'static {
     }
     /// `None`: automatic (detected).
     fn set_target_os(&self, _dev_id: u64, _os: Option<TargetOs>) -> Result<(), String> {
-        Err(READ_ONLY.into())
-    }
-    fn set_swap(&self, _dev_id: u64, _swap: SwapSetting) -> Result<(), String> {
         Err(READ_ONLY.into())
     }
     fn set_typing(&self, _dev_id: u64, _opts: TypeOptions) -> Result<(), String> {
@@ -455,12 +448,8 @@ pub struct UiState {
     /// The selected receiver's "Target computer" setting (`None` = automatic).
     pub os_override: Option<TargetOs>,
     /// What the app acts on: the override, else `target_os`, else Unknown
-    /// (soft keys, command layer, macros, the swap).
+    /// (soft keys, command layer, macros).
     pub effective_os: TargetOs,
-    /// The selected receiver's "Swap ⌘ and Ctrl" setting.
-    pub swap_setting: SwapSetting,
-    /// The swap applies to forwarded keyboard input right now.
-    pub swap_active: bool,
     pub layout: Layout,
     pub receivers: Vec<ReceiverView>,
     /// HIDCast receivers in range that aren't ours.
@@ -632,8 +621,6 @@ pub enum UiCommand {
     ImportKeys { path: std::path::PathBuf, password: Password },
     /// A receiver's "Target computer" (`None` = automatic).
     SetTargetOs { dev_id: u64, os: Option<TargetOs> },
-    /// A receiver's "Swap ⌘ and Ctrl".
-    SetSwap { dev_id: u64, swap: SwapSetting },
     Quit,
 }
 
@@ -727,7 +714,6 @@ impl Controller {
         // Until a link is up, a grab auto-releases after the link-down timeout.
         router.set_link_up(false);
         let link: SharedLink = Arc::new(Mutex::new(None));
-        let swap = Arc::new(AtomicBool::new(false));
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let (pump_tx, pump_rx) = crossbeam_channel::unbounded();
         let backend_name = deps.backend.as_ref().map(|b| b.name().to_string()).unwrap_or_default();
@@ -735,12 +721,11 @@ impl Controller {
         let pump = {
             let router = router.clone();
             let link = link.clone();
-            let swap = swap.clone();
             let tick = cfg.tick;
             let backend = deps.backend;
             std::thread::Builder::new()
                 .name("hidcast-pump".into())
-                .spawn(move || pump_loop(router, outputs, backend, link, swap, ctl_tx, pump_rx, tick))?
+                .spawn(move || pump_loop(router, outputs, backend, link, ctl_tx, pump_rx, tick))?
         };
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
         let (notice_tx, notice_rx) = mpsc::unbounded_channel();
@@ -770,7 +755,6 @@ impl Controller {
             macro_src: deps.macros,
             router: router.clone(),
             link,
-            swap,
             link_gen: 0,
             link_tx,
             job_tx,
@@ -818,20 +802,12 @@ impl Controller {
 
 // -------------------------------------------------------------------- pump ---
 
-/// The keyboard snapshot as forwarded to the link: Ctrl↔GUI swapped when
-/// the Cmd↔Ctrl swap is on. Only grabbed input goes through here; soft keys,
-/// macros, the command layer and the hotkey never do.
-pub(crate) fn forwarded(r: KeyboardReport, swap: bool) -> KeyboardReport {
-    if swap { r.swap_ctrl_gui() } else { r }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn pump_loop(
     router: Arc<Router>,
     outputs: crossbeam_channel::Receiver<Output>,
     mut backend: Option<Box<dyn CaptureBackend>>,
     link: SharedLink,
-    swap: Arc<AtomicBool>,
     ctl: mpsc::UnboundedSender<Ctl>,
     cmds: crossbeam_channel::Receiver<PumpCmd>,
     tick: Duration,
@@ -844,10 +820,7 @@ fn pump_loop(
             }
         };
         match o {
-            // The flag is read under the link lock: the controller flips it
-            // under the same lock, after clearing the target (see
-            // `Core::sync_swap`), so no report straddles the change.
-            Output::Keyboard(r) => fwd(&|l| l.set_keyboard(forwarded(r, swap.load(Ordering::SeqCst)))),
+            Output::Keyboard(r) => fwd(&|l| l.set_keyboard(r)),
             Output::MouseDirty => fwd(&|l| l.mouse_dirty()),
             Output::Consumer(u) => fwd(&|l| l.set_consumer(u)),
             Output::System(u) => fwd(&|l| l.set_system(u)),
@@ -1005,8 +978,6 @@ struct Core {
     macro_src: Arc<dyn MacroProvider>,
     router: Arc<Router>,
     link: SharedLink,
-    /// The Cmd↔Ctrl swap as the pump applies it.
-    swap: Arc<AtomicBool>,
     link_gen: u64,
     link_tx: mpsc::UnboundedSender<(u64, LinkEvent)>,
     job_tx: mpsc::UnboundedSender<Job>,
@@ -1413,7 +1384,7 @@ impl Core {
                 ))
             }
             Ctl::CommandLayer(false) => {}
-            // In the target's terms; never swapped.
+            // In the target's terms.
             Ctl::Command(Command::SendChord(keys)) => {
                 let keys = target::command_chord(self.s.effective_os, keys);
                 self.record_use(&keys);
@@ -1850,10 +1821,6 @@ impl Core {
                 Ok(()) => self.reload_receivers(),
                 Err(e) => self.warn(format!("Could not set the target computer: {e}")),
             },
-            UiCommand::SetSwap { dev_id, swap } => match self.receivers_src.set_swap(dev_id, swap) {
-                Ok(()) => self.reload_receivers(),
-                Err(e) => self.warn(format!("Could not change the ⌘/Ctrl swap: {e}")),
-            },
             UiCommand::Quit => {}
         }
     }
@@ -1864,29 +1831,12 @@ impl Core {
         self.macros.iter().filter(move |m| m.applies_to_os(os))
     }
 
-    /// Recompute the effective OS and the swap. When the swap changes,
-    /// release every key first (an empty snapshot), so nothing pressed under
-    /// the old mapping stays held, then switch, both under the link lock
-    /// the pump forwards under.
-    fn sync_swap(&mut self) {
-        let (selected, os_override, setting) =
-            self.selected_rx().map(|r| (true, r.os_override, r.swap)).unwrap_or_default();
+    /// Recompute the OS the app acts on: the selected receiver's setting,
+    /// else what it detected.
+    fn sync_target_os(&mut self) {
+        let os_override = self.selected_rx().and_then(|r| r.os_override);
         self.s.os_override = os_override;
-        self.s.swap_setting = setting;
         self.s.effective_os = target::effective_os(os_override, self.s.target_os);
-        let on = selected && target::swap_active(setting, self.cfg.platform, self.s.effective_os);
-        self.s.swap_active = on;
-        let guard = self.link.lock().unwrap_or_else(|e| e.into_inner());
-        if self.swap.load(Ordering::SeqCst) != on {
-            if let Some(l) = guard.as_ref()
-                && self.router.is_grabbed()
-            {
-                l.set_keyboard(KeyboardReport::EMPTY);
-            }
-            self.swap.store(on, Ordering::SeqCst);
-            drop(guard);
-            self.notice(format!("[keys] ⌘/Ctrl swap {}", if on { "on" } else { "off" }));
-        }
     }
 
     /// Delete receiver `id`'s key and settings from this computer, and stop
@@ -2330,7 +2280,7 @@ impl Core {
                 selected: Some(r.dev_id) == self.selected,
             })
             .collect();
-        self.sync_swap();
+        self.sync_target_os();
         self.rerank();
         let macros: Vec<MacroView> = self
             .visible_macros()
