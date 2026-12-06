@@ -118,6 +118,11 @@ impl HidcastView {
                 .when_some(hd.sentence, |d, t| d.child(div().text_color(if hd.problem { theme::red() } else { p.muted }).child(t)))
         });
         let body: AnyElement = match (&s.local_job, &s.local_device) {
+            // It went well: the heading says so for a moment, over the
+            // receiver's usual view once it is back on USB. Nothing to
+            // confirm.
+            (Some(j), Some(d)) if j.succeeded() => self.device(d, s, p, window, cx).into_any_element(),
+            (Some(j), None) if j.succeeded() => div().into_any_element(),
             (Some(j), _) => self.job(j, p).into_any_element(),
             (None, Some(d)) => self.device(d, s, p, window, cx).into_any_element(),
             (None, None) => div().into_any_element(),
@@ -160,12 +165,14 @@ impl HidcastView {
                         ),
                 );
             }
-            Some(r) => {
-                // A failure in full (the heading only names it).
-                if let Err(e) = r {
-                    col = col.child(note(IconName::CircleAlert, theme::red(), e.clone(), p));
-                }
-                col = col.child(div().flex().child(Button::new("job-ok").outline().label("OK").on_click(move |_, _, _| cmd.send(UiCommand::DismissLocalJob))));
+            // A success has no view of its own: see `usb_view`'s body.
+            Some(Ok(_)) => {}
+            // A failure in full (the heading only names it), until it is
+            // dismissed.
+            Some(Err(e)) => {
+                col = col
+                    .child(note(IconName::CircleAlert, theme::red(), e.clone(), p))
+                    .child(div().flex().child(Button::new("job-ok").outline().label("OK").on_click(move |_, _, _| cmd.send(UiCommand::DismissLocalJob))));
             }
         }
         col

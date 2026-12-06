@@ -347,6 +347,8 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
         outcome,
         device: Some("HIDCast 2".into()),
         seen_after: true,
+        finished: None,
+        replaces_key: false,
     };
     // Receiver 2 ("HIDCast 2", not the selected one) on this Mac's USB.
     let known = |v: (u8, u8, u8), flavor: Flavor, reset: ResetInfo| plugged(running(0x0102_0304_0506_0708, v, flavor, reset), release.clone());
