@@ -380,6 +380,13 @@ the measured error.
   passwords for as long as they like, and the keys stay valid until each receiver is given a
   new one (**Replace key…**), so pick a long password and keep the file somewhere safe. A
   forgotten password can't be recovered.
+- **Pairing a phone hands it the receiver's key.** Settings → **Receiver → Pair a phone…** (or
+  `hidcast receivers share NAME`, in a terminal) shows a QR code for HIDCast on the phone to
+  scan, and then, once the QR code is off the screen, an 8-character code to type there: the
+  QR code holds the key sealed under that code (Argon2id, ChaCha20-Poly1305), so a photo or a
+  screenshot of one step is not enough. It needs no dongle on USB. Both together stay as good
+  as the key until the receiver is given a new one (**Replace key…**): closing the dialog, which
+  it also does by itself after 5 minutes, only takes them off the screen.
 - No forward secrecy: anyone who obtains the key could decrypt recorded traffic.
 
 Details are in PLAN.md §4.

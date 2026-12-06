@@ -185,11 +185,18 @@ impl HidcastView {
         if let (Some(id), Some(name)) = (s.target_dev_id, s.target.clone()) {
             let cmd = self.cmd.clone();
             let layout = self.layout_menu("settings-layout", s.layout, move |l, _| cmd.send(UiCommand::SetLayout { dev_id: id, layout: l }));
+            let view = cx.entity().downgrade();
+            let phone_name = name.clone();
+            let pair = Button::new("pair-phone").outline().small().label("Pair a phone…").on_click(move |_, window, cx| {
+                let n = phone_name.clone();
+                let _ = view.update(cx, |this, cx| this.open_pair_phone(id, n, window, cx));
+            });
             col = col
                 .child(widgets::hairline(p))
                 .child(section(&format!("Receiver “{name}”")))
                 .child(row("Keyboard layout of the other computer", div().flex().child(layout).into_any_element()))
-                .child(target_settings(&self.cmd, id, &s).render(p));
+                .child(target_settings(&self.cmd, id, &s).render(p))
+                .child(row("Use it from a phone too", pair.into_any_element()));
         }
 
         // --- Receivers and keys: everything about the keys in one place.

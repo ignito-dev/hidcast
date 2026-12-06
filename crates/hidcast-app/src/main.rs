@@ -17,6 +17,7 @@ mod desktop;
 mod dongle;
 mod firmware;
 mod gui;
+mod qr;
 #[cfg(target_os = "linux")]
 mod session_linux;
 mod store;

@@ -489,6 +489,17 @@ pub fn pill_alert(was: &AlertView, now: &AlertView) -> Option<PillAlert> {
 /// In the dialog that asks for a new backup's password.
 pub const BACKUP_WARNING: &str = "Anyone with the file and the password can control those computers, until each receiver is given a new key. A forgotten password can't be recovered.";
 
+/// With a phone-pairing invite, wherever one is shown. `name`: the receiver.
+pub fn pair_warning(name: &str) -> String {
+    format!("Anyone with this QR code and the code that follows it can control “{name}”, until its receiver is given a new key.")
+}
+
+/// Under the QR code: where to scan it.
+pub const PAIR_SCAN: &str = "Scan it in HIDCast on the phone, under Add a receiver.";
+
+/// With the code, once the QR code is off the screen.
+pub const PAIR_CODE: &str = "Type this code on the phone.";
+
 /// In the dialog that asks for a backup's password to load it.
 pub const BACKUP_LOAD_WHAT: &str = "Receivers that aren't saved on this computer yet are added. The ones saved here stay as they are.";
 

@@ -1685,6 +1685,29 @@ fn key_backup_reports_where_it_was_started() {
     assert!(!s.key_store.backup_busy);
 }
 
+/// "Pair a phone": the invite opens to the receiver's own key and name,
+/// never shows in a log, and goes when the dialog closes.
+#[test]
+fn pairing_a_phone_makes_an_invite_for_the_saved_key() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.h.send(UiCommand::PairPhone(ID));
+    let s = wait(&r.h, "invite", |s| s.pairing.as_ref().is_some_and(|p| p.invite.is_some()));
+    let p = s.pairing.clone().unwrap();
+    assert_eq!((p.dev_id, p.name.as_str()), (ID, "bench-1"));
+    let invite = p.invite.unwrap().unwrap();
+    let got = hidcast_core::pairing::open_invite(&invite.qr_text, &invite.code).unwrap();
+    assert_eq!((got.dev_id, got.psk, got.name.as_str()), (ID, PSK, "bench-1"));
+    let log = format!("{s:?}");
+    assert!(!log.contains(&invite.code) && !log.contains(&invite.qr_text), "an invite in a log");
+    r.h.send(UiCommand::EndPairing);
+    wait(&r.h, "gone", |s| s.pairing.is_none());
+    // A receiver that isn't saved here: an error, no dialog left waiting.
+    r.h.send(UiCommand::PairPhone(ID + 1));
+    let s = wait(&r.h, "refused", |s| s.last_error.is_some());
+    assert_eq!(s.pairing, None);
+}
+
 #[test]
 fn searching_turns_into_not_found() {
     let r = rig_with(Arc::new(Granted), vec![], |m| m.fail_next_connects(1000));
