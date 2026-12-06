@@ -202,10 +202,11 @@ or `hidcast flash --update`).
   This works with UF2 boards (the MDK dongle), whose update mode shows the key; see
   [Security](#security-in-short) for what that means.
 
-- **A receiver plugged into this computer** shows only what applies to it: its name, the
-  target's keyboard layout and system, **Replace key…** and **Forget…**, and an **Update
-  firmware** button when the app has newer firmware for it. The lamp in the window's top bar
-  blinks its light. The firmware it runs is in the bar at the bottom.
+- **A receiver plugged into this computer** that is set up reads **Ready to deploy**, with
+  three sections under it. **Receiver**: its name, the target's keyboard layout and system.
+  **Firmware**: the version it runs, and **Up to date** or an **Update to x.y.z** button when
+  the app has newer firmware for it. **Key**: **Replace key…** and **Forget…**. The lamp in
+  the window's top bar blinks its light.
 
 Only one HIDCast window runs at a time; opening it again brings the window forward.
 

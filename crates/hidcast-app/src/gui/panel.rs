@@ -33,6 +33,19 @@ fn row(label: &str, value: impl IntoElement, p: &Palette) -> Div {
         .child(div().flex_1().min_w_0().child(value))
 }
 
+/// A part of the receiver view: a divider, a small title (as in the
+/// settings), then its rows.
+fn section(title: &str, p: &Palette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .pt(px(16.))
+        .border_t_1()
+        .border_color(p.hairline)
+        .child(div().text_size(px(size::SMALL)).font_weight(FontWeight::SEMIBOLD).text_color(p.muted).child(title.to_string()))
+}
+
 fn note(icon: IconName, color: Hsla, text: impl Into<SharedString>, p: &Palette) -> Div {
     div()
         .flex()
@@ -87,9 +100,13 @@ impl HidcastView {
                 .gap(px(4.))
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
                         .text_size(px(size::TITLE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .line_height(relative(1.25))
+                        .when(hd.ok, |d| d.child(Icon::new(IconName::CircleCheck).size(px(20.)).text_color(theme::green())))
                         .child(hd.title),
                 )
                 .when_some(hd.sentence, |d, t| d.child(div().text_color(if hd.problem { theme::red() } else { p.muted }).child(t)))
@@ -313,23 +330,38 @@ impl HidcastView {
         col
     }
 
-    /// One of this computer's receivers, running: its settings. A firmware
-    /// update is offered only when there is one, and its last restart is
-    /// mentioned only when it was a fault.
+    /// One of this computer's receivers, running: its settings, its
+    /// firmware (up to date, or a button to update it), then what removes
+    /// it. Its last restart is mentioned only when it was a fault.
     fn known(&self, col: Div, d: &LocalDevice, p: &Palette, cx: &mut Context<Self>) -> Div {
         let name = d.name.clone().unwrap_or_default();
         let can_update = d.can_write() && d.update_path != UpdatePath::Manual;
         let cmd = self.cmd.clone();
-        let update = (d.update_recommended && can_update).then(|| {
-            let label = match d.bundled.as_ref().and_then(|b| b.version) {
-                Some((a, b, c)) => format!("Update firmware to {a}.{b}.{c}"),
-                None => "Update firmware".into(),
-            };
-            div().flex().child(Button::new("update").primary().large().min_w(px(180.)).label(label).on_click(move |_, _, _| cmd.send(UiCommand::UpdateLocal)))
-        });
+        let newer = d.bundled.as_ref().and_then(|b| b.version).map(|(a, b, c)| format!("{a}.{b}.{c}"));
+        let status = if !d.update_recommended {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(Icon::new(IconName::CircleCheck).size(px(15.)).text_color(theme::green()))
+                .child("Up to date")
+                .into_any_element()
+        } else if can_update {
+            let label = newer.map(|v| format!("Update to {v}")).unwrap_or_else(|| "Update".into());
+            Button::new("update").primary().small().label(label).on_click(move |_, _, _| cmd.send(UiCommand::UpdateLocal)).into_any_element()
+        } else {
+            div().text_color(p.muted).child(newer.map(|v| format!("{v} available")).unwrap_or_else(|| "Update available".into())).into_any_element()
+        };
+        let firmware = div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .child(div().font_features(theme::tabular()).child(d.fw_text().unwrap_or_default()))
+            .child(status);
         let fault = d.reset_problem.then(|| {
-            let what = d.reset_text().map(|r| format!(": {}", r.to_lowercase())).unwrap_or_default();
-            note(IconName::TriangleAlert, theme::red(), format!("It last restarted after a firmware fault{what}. Please report it."), p)
+            // "Watchdog (firmware hung) — please report": the last part is said once, below.
+            let what = d.reset_text().map(|r| format!(": {}", r.to_lowercase().replace(" — please report", ""))).unwrap_or_else(|| " was a fault".into());
+            note(IconName::TriangleAlert, theme::red(), format!("Last restart{what}. Please report it."), p)
         });
         let view = cx.entity().downgrade();
         let n2 = name.clone();
@@ -353,18 +385,15 @@ impl HidcastView {
         });
         let settings = d.dev_id().map(|id| TargetSettings::stored(&self.cmd, id, d.os_override));
         let name_row = div().flex().items_center().gap(px(6.)).child(div().truncate().min_w_0().child(name.clone())).child(rename);
-        col.children(update)
-            .children(fault)
+        col.gap(px(16.))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
+                section("Receiver", p)
                     .child(row("Name", name_row, p))
                     .child(row("Target keyboard", div().flex().child(layout), p))
                     .when_some(settings, |c, t| c.child(t.row(|l, v| row(l, v, p)))),
             )
-            .child(div().flex().flex_wrap().items_center().gap(px(8.)).pt(px(22.)).border_t_1().border_color(p.hairline).child(replace).child(forget))
+            .child(section("Firmware", p).child(row("Installed", firmware, p)).children(fault))
+            .child(section("Key", p).child(div().flex().flex_wrap().items_center().gap(px(8.)).child(replace).child(forget)))
     }
 
     pub(super) fn confirm_replace(&mut self, name: String, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
