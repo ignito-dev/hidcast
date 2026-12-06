@@ -30,8 +30,12 @@ Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC
   descriptors the same way, so the receiver can't tell them apart and reports both as a Mac
   (firmware 2.6.0 or later; older firmware reports a Mac as "iPadOS/iOS", so update it). The
   keys and shortcuts are the same for both; a macro limited to `ios` isn't offered.
-- **The iPhone test app's remaining checks are outstanding** (Caps Lock from the phone, pointer
-  frames per second, kill-the-app release); see [IOS_PLAN.md](../IOS_PLAN.md).
+- **Caps Lock on a Mac target covers only what HIDCast types.** macOS keeps Caps Lock for each
+  keyboard separately, and the receiver is a keyboard of its own. Caps Lock sent through
+  HIDCast shows the Mac's Caps Lock indicator and capitalises what HIDCast types. Typing on the
+  Mac's own keyboard stays in lower case, and its Caps Lock light stays off.
+- **The iPhone test app's connection interval is not measured yet.** Its other checks pass on
+  the MDK dongle with firmware 2.6.0; see [IOS_PLAN.md](../IOS_PLAN.md).
 
 ## Supported dongles
 

@@ -243,26 +243,28 @@ Held mouse buttons, sticky modifiers and running jobs show as chips, each with a
 | **M4** | iPad hardware keyboard and pointer lock | Full typing including modifiers and F-keys, relative mouse movement, and all three exit paths work. |
 | **M5** | Macros, type clipboard, polish, TestFlight | A 2 kB paste is typed correctly at the default speed. Cancel works mid-macro. A TestFlight build is installed. |
 
-**M1 so far** (iPhone 17 Pro, iOS 27, release firmware 2.2.0 on the nice!nano clone, a board
-no longer supported): connects with a key entered by hand; Bluetooth connect about 1.1 s, key
-check 60 ms; 244 bytes per write; 20 frames/s while idle (the 50 ms heartbeat); target OS, USB
-state and signal strength show. Identify, typing and the pointer test work. Caps Lock didn't
-reach the Mac: macOS ignores taps shorter than about 80 ms, so 2.2.1 holds any chord with Caps
-Lock for at least 150 ms. That is verified from the desktop app but not yet from the phone.
+**M1 checks** (6 December 2026: iPhone 17 Pro, the MDK dongle with release firmware 2.6.0
+plugged into a Mac, core 2.14.0):
 
-**To close M1** (needs the Mac and the phone): rebuild the core and repeat the M1 checks on the
-MDK dongle with firmware 2.6.0 or later. Since the run above:
+- Connects with a key handed over from the Mac at launch (`ios/README.md`). Bluetooth connect
+  842 ms, key check 60 ms, 244 bytes per write.
+- The pointer test sends 100 frames/s: one for each 10 ms tick, so nothing queues up behind the
+  radio.
+- The target shows as macOS; USB state and signal strength show.
+- Identify, typing, holding a key and "Release everything" work.
+- Caps Lock reaches the Mac and the app's Caps light follows it (the 150 ms hold from 2.2.1:
+  macOS ignores a Caps Lock tap shorter than about 80 ms). macOS keeps Caps Lock for each
+  keyboard separately, so it covers what the receiver types and nothing else: the Mac's own
+  keyboard stays in lower case and its Caps Lock light stays off.
+- A held key stops at once when the app is killed and when it goes to the background, and the
+  app reconnects by itself on return. "At once" is by eye: the 150 ms was not timed.
 
-- the core sends input differently (ordered transitions, jobs own the keyboard, shutdown until
-  `start()`; §1), which has not run on a phone at all;
-- firmware 2.4.0 acknowledges a Sync only once its reports are delivered;
-- firmware 2.5.0 supports only the MDK dongle;
-- firmware 2.6.0 reports a Mac target as macOS (older firmware said "iPadOS/iOS").
+Not read in that run: the idle frame rate. On the nice!nano clone with firmware 2.2.0 (a board
+no longer supported) it was 20 frames/s, the 50 ms heartbeat, and Bluetooth connect took about
+1.1 s.
 
-Check: connect time, write length and idle frame rate on the MDK dongle; Caps Lock reaching the
-Mac and the lock LEDs following it; the pointer test's frames per second; the target OS showing
-as macOS; and that killing the app releases everything within 150 ms. iOS doesn't expose the
-connection interval, so that has to be read on the receiver.
+**To close M1:** measure the connection interval, and with it the frames per interval. iOS
+doesn't expose it, so it has to be read on the receiver.
 
 ## 5. Risks and open questions
 
