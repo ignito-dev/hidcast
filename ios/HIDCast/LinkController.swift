@@ -37,8 +37,44 @@ enum LinkUpdate {
     case targetOs(TargetOs)
     /// The receiver can wake the target from sleep (firmware 0.2.9 and later).
     case canWake(Bool)
+    /// Mouse buttons the trackpad holds (1 left, 2 right, 4 middle), and
+    /// whether drag lock holds the left one with no finger down.
+    case pointer(held: UInt8, dragLocked: Bool)
+    /// Something the user has to know about what they just sent.
+    case notice(String)
     case stats(LinkStats)
     case log(String)
+}
+
+/// What to tell the user when keys could not be sent or may not have
+/// arrived. The same sentences as the desktop app's.
+enum SendCopy {
+    static let asleep = "The target computer is asleep."
+    static let notConnected = "The receiver is not plugged into a running computer."
+    static let didNotWake = "The target computer did not wake up."
+
+    /// Why keys sent now would not reach the target, going by what the
+    /// receiver last said about its USB side.
+    static func unreachable(_ status: DeviceStatus?) -> String? {
+        guard let status else { return nil }
+        if !status.usbConfigured { return notConnected }
+        if status.usbSuspended { return asleep }
+        return nil
+    }
+
+    /// Why nothing can be sent now, and nothing sent would change that: as
+    /// above, except a sleeping target that the receiver can wake.
+    static func blocked(_ status: DeviceStatus?, canWake: Bool) -> String? {
+        if let status, status.usbConfigured, status.usbSuspended, canWake { return nil }
+        return unreachable(status)
+    }
+
+    static func notSent(_ name: String, _ why: String) -> String { "\(name) was not sent. \(why)" }
+    static func justWoke(_ name: String) -> String { "The target computer just woke up. Send \(name) again." }
+    static func unconfirmed(_ name: String, _ status: DeviceStatus?) -> String {
+        if let why = unreachable(status) { return "\(name) did not go through. \(why)" }
+        return "\(name) may not have arrived. Check before sending it again."
+    }
 }
 
 /// Owns CoreBluetooth and the timer; `HidcastDriver` (Rust) owns everything
@@ -76,6 +112,26 @@ final class LinkController: NSObject, @unchecked Sendable {
     private var received = 0
     private var ticks = 0
     private var jobStarted: [UInt64: (name: String, at: UInt64)] = [:]
+
+    /// The trackpad's gestures, feeding the current driver.
+    private var trackpad: HidcastTrackpad?
+    /// The control screen is up: the receiver's light shows it. Outlives a
+    /// driver (one is made per connection).
+    private var controlling = false
+    /// What the receiver said in this session.
+    private var status: DeviceStatus?
+    private var canWake = false
+    private var pointerShown: (held: UInt8, locked: Bool) = (0, false)
+    /// Keys that wait for a sleeping target to wake up: given up at
+    /// `until`, sent at `sendAt` once the target reported awake.
+    private var waking: (keys: [Key], name: String, until: UInt64, sendAt: UInt64?)?
+    /// Jobs whose failure the user is told about, by name; `woken`: the
+    /// target was woken for it first.
+    private var keysSent: [UInt64: (name: String, woken: Bool)] = [:]
+    /// How long a sleeping target gets to wake up, and how long after it
+    /// reports awake before the keys follow (as on the desktop).
+    private static let wakeWaitMs: UInt64 = 6000
+    private static let wakeSettleMs: UInt64 = 400
     private var stress: (start: UInt64, until: UInt64, sentAtStart: Int, step: Int)?
     private var totalSent = 0
 
@@ -104,6 +160,10 @@ final class LinkController: NSObject, @unchecked Sendable {
             }
             self.psk = psk
             self.wanted = true
+            self.driver?.setControlling(on: self.controlling)
+            if let driver = self.driver {
+                self.trackpad = HidcastTrackpad(driver: driver, settings: trackpadDefaults(os: .unknown))
+            }
             if let central = self.central {
                 self.attempt(central)
             } else {
@@ -147,6 +207,110 @@ final class LinkController: NSObject, @unchecked Sendable {
             guard let driver = self.driver else { return }
             body(driver)
             self.pump()
+        }
+    }
+
+    /// The control screen came up or went away. The receiver's light is
+    /// blue while it is up.
+    func setControlling(_ on: Bool) {
+        queue.async {
+            self.controlling = on
+            self.driver?.setControlling(on: on)
+            if !on {
+                self.trackpad?.reset()
+                self.waking = nil
+                self.reportPointer()
+            }
+            self.pump()
+        }
+    }
+
+    /// One finger on the trackpad changed (`x`, `y` in points).
+    func touch(id: UInt64, phase: TouchPhase, x: Float, y: Float) {
+        let now = HidcastClock.nowMs()
+        queue.async {
+            // Without a session nothing is kept for later: a touch made
+            // while searching must not click when the link comes up.
+            guard let driver = self.driver, driver.isActive(), let pad = self.trackpad else { return }
+            pad.touch(id: id, phase: phase, x: x, y: y, nowMs: now)
+            self.pump()
+            self.reportPointer()
+        }
+    }
+
+    /// Let go of the buttons the trackpad holds (drag lock).
+    func releasePointer() {
+        queue.async {
+            self.trackpad?.release()
+            self.pump()
+            self.reportPointer()
+        }
+    }
+
+    /// Let go of everything on the target and forget the fingers: the app
+    /// is no longer in front.
+    func releaseEverything() {
+        queue.async {
+            self.waking = nil
+            self.trackpad?.reset()
+            self.driver?.cancelAll()
+            self.driver?.releaseAll()
+            self.pump()
+            self.reportPointer()
+        }
+    }
+
+    /// Send a key combination (`name`: what its button says). A sleeping
+    /// target is woken first when the receiver can do that; when it can't,
+    /// or there is no running computer, nothing is sent and a notice says why.
+    func sendKeys(_ keys: [Key], name: String) {
+        queue.async {
+            guard let driver = self.driver, driver.isActive() else { return }
+            if let why = SendCopy.blocked(self.status, canWake: self.canWake) {
+                self.send(.notice(SendCopy.notSent(name, why)))
+                return
+            }
+            if let s = self.status, s.usbSuspended {
+                driver.wake()
+                self.waking = (keys, name, HidcastClock.nowMs() + Self.wakeWaitMs, nil)
+                self.pump()
+                return
+            }
+            self.startKeys(keys, name: name, woken: false)
+        }
+    }
+
+    private func startKeys(_ keys: [Key], name: String, woken: Bool) {
+        guard let driver, driver.isActive() else { return }
+        do {
+            let id = try driver.sendChord(keys: keys)
+            keysSent[id] = (name, woken)
+        } catch {
+            send(.notice("\(name) was not sent. \(error.localizedDescription)"))
+        }
+        pump()
+    }
+
+    /// Keys waiting for the target to wake up: send them once it has,
+    /// give up when it takes too long.
+    private func checkWaking(_ now: UInt64) {
+        guard let w = waking else { return }
+        if let at = w.sendAt {
+            if now >= at {
+                waking = nil
+                startKeys(w.keys, name: w.name, woken: true)
+            }
+        } else if now >= w.until {
+            waking = nil
+            send(.notice(SendCopy.notSent(w.name, SendCopy.didNotWake)))
+        }
+    }
+
+    private func reportPointer() {
+        let now = (trackpad?.heldButtons() ?? 0, trackpad?.dragLocked() ?? false)
+        if now != pointerShown {
+            pointerShown = now
+            send(.pointer(held: now.0, dragLocked: now.1))
         }
     }
 
@@ -215,6 +379,7 @@ final class LinkController: NSObject, @unchecked Sendable {
         tx = nil
         peripheral = nil
         stress = nil
+        sessionOver()
         let now = HidcastClock.nowMs()
         if wasUp {
             driver?.onDisconnected(nowMs: now)
@@ -226,7 +391,19 @@ final class LinkController: NSObject, @unchecked Sendable {
         pump()
     }
 
+    /// What belonged to the session that just ended.
+    private func sessionOver() {
+        waking = nil
+        keysSent.removeAll()
+        status = nil
+        canWake = false
+        trackpad?.reset()
+        reportPointer()
+    }
+
     private func dropEverything() {
+        sessionOver()
+        trackpad = nil
         retry?.cancel()
         deadline?.cancel()
         stopTimer()
@@ -299,16 +476,29 @@ final class LinkController: NSObject, @unchecked Sendable {
         case let .leds(bits):
             send(.leds(bits))
         case let .status(status):
+            self.status = status
+            if var w = waking, w.sendAt == nil, status.usbConfigured, !status.usbSuspended {
+                w.sendAt = HidcastClock.nowMs() + Self.wakeSettleMs
+                waking = w
+            }
             send(.status(status))
         case let .linkQuality(rssi):
             send(.rssi(rssi))
         case let .targetOs(os):
+            // No trackpad settings of the user's yet: the target's defaults
+            // (a Mac reverses the wheel itself).
+            trackpad?.setSettings(settings: trackpadDefaults(os: os))
             send(.targetOs(os))
         case let .canWake(on):
+            canWake = on
             send(.canWake(on))
         case .jobProgress:
             break
         case let .jobDone(job, outcome):
+            if let sent = keysSent.removeValue(forKey: job), case .failed = outcome, driver.isActive() {
+                // Still connected, so the receiver did not confirm the keys.
+                send(.notice(sent.woken ? SendCopy.justWoke(sent.name) : SendCopy.unconfirmed(sent.name, status)))
+            }
             guard let started = jobStarted.removeValue(forKey: job) else { return }
             let ms = HidcastClock.nowMs() - started.at
             switch outcome {
@@ -354,8 +544,12 @@ final class LinkController: NSObject, @unchecked Sendable {
                 stress = nil
             }
         }
+        // Fires a tap's click once the wait for a second tap is over.
+        trackpad?.tick(nowMs: now)
+        checkWaking(now)
         driver.tick(nowMs: now)
         pump()
+        reportPointer()
         ticks += 1
         if ticks >= 100 {
             stats.sentPerSecond = sent
