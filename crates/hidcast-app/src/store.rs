@@ -59,6 +59,9 @@ pub struct Settings {
     /// Capture / release sounds.
     #[serde(default = "yes")]
     pub sounds: bool,
+    /// Holding both Shift keys returns control, next to the hotkey.
+    #[serde(default = "yes")]
+    pub both_shifts_release: bool,
 }
 
 fn yes() -> bool {
@@ -67,7 +70,7 @@ fn yes() -> bool {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { key_store: KeyStoreKind::default(), hotkey: None, sounds: true }
+        Settings { key_store: KeyStoreKind::default(), hotkey: None, sounds: true, both_shifts_release: true }
     }
 }
 
@@ -785,9 +788,11 @@ mod tests {
     fn settings_default_to_file() {
         let s: Settings = toml::from_str("").unwrap();
         assert_eq!(s.key_store, KeyStoreKind::File);
-        assert!(s.sounds && s.hotkey.is_none());
+        assert!(s.sounds && s.both_shifts_release && s.hotkey.is_none());
         let s: Settings = toml::from_str("hotkey = \"Ctrl+Alt+Space\"\nsounds = false").unwrap();
-        assert_eq!((s.hotkey.as_deref(), s.sounds), (Some("Ctrl+Alt+Space"), false));
+        assert_eq!((s.hotkey.as_deref(), s.sounds, s.both_shifts_release), (Some("Ctrl+Alt+Space"), false, true));
+        let s: Settings = toml::from_str("both_shifts_release = false").unwrap();
+        assert!(!s.both_shifts_release && s.sounds);
         let text = toml::to_string_pretty(&Settings::default()).unwrap();
         assert!(!text.contains("hotkey"), "{text}");
         let s: Settings = toml::from_str("key_store = \"keychain\"").unwrap();

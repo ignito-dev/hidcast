@@ -425,7 +425,8 @@ someone plugs them into a host again. So:
 
 **Safety nets on the host:**
 
-- **Emergency release:** both Shift keys held for 3 s, whatever the hotkey is.
+- **Both Shift keys** held for half a second return control, whatever the hotkey is (a switch
+  in Settings, on by default; a 3 s "emergency release" until app 2.22).
 - Control returns when the link is down for more than 2 s, when the backend loses its hook or
   tap, and when the window closes.
 - On Linux, control returns, and can't be taken, while this computer's session is locked,
@@ -495,7 +496,6 @@ working?".
   click-through where the OS allows.
 - **Audio cues:** a rising tone on capture, a falling one on release and a distinct warning when
   control returns on its own, because the user is looking at the target's screen.
-- **Emergency release** (both Shift keys for 3 s) is shown in every state.
 - A **Take control** button as an alternative to the hotkey, the receiver selector, link
   quality, the target's lock LEDs and its detected OS.
 - Send keys, macros and Type text (§5b); the panel for a receiver plugged into this computer

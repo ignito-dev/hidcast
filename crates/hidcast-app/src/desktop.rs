@@ -14,7 +14,7 @@ const USAGE_FILE: &str = "usage.toml";
 
 // ------------------------------------------------------------ preferences ---
 
-/// `settings.toml` (hotkey, sounds), `usage.toml`, and the login item.
+/// `settings.toml` (hotkey, sounds, both Shift keys), `usage.toml`, and the login item.
 pub struct DesktopApp {
     pub config_dir: PathBuf,
 }
@@ -22,7 +22,7 @@ pub struct DesktopApp {
 impl AppStore for DesktopApp {
     fn load_prefs(&self) -> Prefs {
         match Settings::load(&self.config_dir) {
-            Ok(s) => Prefs { hotkey: s.hotkey, sounds: s.sounds },
+            Ok(s) => Prefs { hotkey: s.hotkey, sounds: s.sounds, both_shifts: s.both_shifts_release },
             Err(e) => {
                 log::warn!("{e:#}");
                 Prefs::default()
@@ -34,6 +34,7 @@ impl AppStore for DesktopApp {
         let mut s = Settings::load(&self.config_dir).map_err(|e| format!("{e:#}"))?;
         s.hotkey = p.hotkey.clone();
         s.sounds = p.sounds;
+        s.both_shifts_release = p.both_shifts;
         s.save(&self.config_dir).map_err(|e| format!("{e:#}"))
     }
     fn load_usage(&self) -> Usage {
@@ -436,10 +437,10 @@ mod tests {
         // Keep the key store setting.
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("settings.toml"), "key_store = \"keychain\"\n").unwrap();
-        app.save_prefs(&Prefs { hotkey: Some("Ctrl+Alt+Space".into()), sounds: false }).unwrap();
+        app.save_prefs(&Prefs { hotkey: Some("Ctrl+Alt+Space".into()), sounds: false, both_shifts: false }).unwrap();
         let s = Settings::load(&dir).unwrap();
         assert_eq!(s.key_store, crate::store::KeyStoreKind::Keychain);
-        assert_eq!(app.load_prefs(), Prefs { hotkey: Some("Ctrl+Alt+Space".into()), sounds: false });
+        assert_eq!(app.load_prefs(), Prefs { hotkey: Some("Ctrl+Alt+Space".into()), sounds: false, both_shifts: false });
         let mut u = Usage::default();
         u.record(hidcast_macros::TargetOs::Windows, &hidcast_capture::parse_chord("Win+L").unwrap(), 5);
         app.save_usage(&u).unwrap();

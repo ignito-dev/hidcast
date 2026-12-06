@@ -75,15 +75,10 @@ pub fn release_reason(r: ReleaseReason) -> (String, bool) {
         ReleaseReason::MaxDuration => ("maximum capture time reached", true),
         ReleaseReason::Forced => ("released by HIDCast (error or shutdown)", true),
         ReleaseReason::CaptureLost => ("the OS turned input capture off", true),
-        ReleaseReason::Emergency => ("emergency release (both Shift keys held)", true),
+        // Asked for, like the hotkey.
+        ReleaseReason::BothShifts => ("both Shift keys", false),
     };
     (text.to_string(), auto)
-}
-
-/// Short form for banners ("hold both Shift keys 3 s"). The full sentence
-/// is [`Router::emergency_help`].
-pub fn emergency_help() -> String {
-    "hold both Shift keys 3 s".to_string()
 }
 
 #[cfg(test)]
@@ -109,11 +104,10 @@ mod tests {
     fn reasons() {
         assert!(!release_reason(ReleaseReason::Hotkey).1);
         assert!(release_reason(ReleaseReason::LinkDown).1);
-        assert!(release_reason(ReleaseReason::Emergency).1);
+        assert!(!release_reason(ReleaseReason::BothShifts).1, "asked for, like the hotkey");
         // Both end an attempt the user is still waiting on: they are told.
         assert_eq!(release_reason(ReleaseReason::PendingTimeout), (PENDING_TIMEOUT.to_string(), true));
         assert_eq!(release_reason(ReleaseReason::GrabFailed), (GRAB_FAILED.to_string(), true));
         assert!(!release_reason(ReleaseReason::PendingCancelled).1);
-        assert!(Router::emergency_help().contains("both Shift"));
     }
 }

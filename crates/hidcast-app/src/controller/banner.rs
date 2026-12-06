@@ -108,7 +108,6 @@ mod tests {
             platform: p,
             hotkey_text: hotkey_text(&h, p),
             hotkey_short: hotkey_short(&h, p),
-            emergency_text: "hold both Shift keys 3 s".into(),
             ..UiState::default()
         }
     }

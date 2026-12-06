@@ -218,7 +218,7 @@ Held mouse buttons, sticky modifiers and running jobs show as chips, each with a
 3. **iPad hardware mode:** a **"Control with this keyboard"** button.
    - `GCKeyboard` key events (`GCKeyCode` values are already HID usages) feed the capture router.
      `GCMouse` deltas arrive with `prefersPointerLocked`.
-   - Exit with a double-tap of Right ⌥, both Shift keys held 3 s (the desktop hotkey logic,
+   - Exit with a double-tap of Right ⌥, both Shift keys held (the desktop hotkey logic,
      reused), or a touch on the big **Stop** button.
    - Chords iPadOS keeps for itself (⌘Tab, Globe, ⌘Space) are covered by the soft keys.
 4. **Receiver settings:** name, layout, target OS, typing speed, phone macros (a TOML

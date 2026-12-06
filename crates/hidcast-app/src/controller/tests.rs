@@ -228,7 +228,7 @@ fn rig_cfg(
     let mut cfg = ControllerConfig {
         router: RouterConfig {
             link_down_release: Duration::from_millis(300),
-            emergency_hold: Duration::from_millis(300),
+            both_shifts_release: Some(Duration::from_millis(300)),
             defer_grab_until_idle: false,
             // The fake backend timestamps key events when the test thread
             // sends them, so a busy CI runner that pauses the thread between
@@ -610,21 +610,21 @@ fn start_from_command_layer(r: &Rig) {
 }
 
 #[test]
-fn emergency_release_cancels_macro() {
+fn both_shifts_cancel_a_macro() {
     let r = rig_with(Arc::new(Granted), vec![slow_macro()], |_| {});
     wait(&r.h, "released", |s| s.phase == Phase::Released);
-    // Started from the panel while released: only an automatic release stops it.
+    // Started from the panel while released: the hotkey would leave it
+    // running. Both Shift keys stop everything.
     r.h.send(UiCommand::RunMacro("slow".into()));
     wait_running(&r);
     r.h.send(UiCommand::Capture);
     wait(&r.h, "captured", |s| s.phase == Phase::Captured);
     r.be.key(usage::LEFT_SHIFT, true);
     r.be.key(usage::RIGHT_SHIFT, true);
-    let s = wait(&r.h, "emergency release", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    // An ordinary return of control: no "control returned" warning.
+    wait(&r.h, "released by both Shift keys", |s| s.phase == Phase::Released);
     r.be.key(usage::LEFT_SHIFT, false);
     r.be.key(usage::RIGHT_SHIFT, false);
-    let Phase::AutoReleased { reason, .. } = &s.phase else { unreachable!() };
-    assert!(reason.contains("emergency"), "{reason}");
     assert_stopped_sending(&r);
 }
 
@@ -1848,7 +1848,7 @@ fn typing_reports_progress_and_stops_mid_text() {
 }
 
 #[test]
-fn emergency_release_stops_typing() {
+fn both_shifts_stop_typing() {
     let r = rig();
     wait(&r.h, "released", |s| s.phase == Phase::Released);
     type_text(&r, &"b".repeat(3000), STEADY, false);
@@ -1857,7 +1857,7 @@ fn emergency_release_stops_typing() {
     wait(&r.h, "captured", |s| s.phase == Phase::Captured);
     r.be.key(usage::LEFT_SHIFT, true);
     r.be.key(usage::RIGHT_SHIFT, true);
-    wait(&r.h, "emergency release", |s| matches!(s.phase, Phase::AutoReleased { .. }));
+    wait(&r.h, "released by both Shift keys", |s| s.phase == Phase::Released);
     r.be.key(usage::LEFT_SHIFT, false);
     r.be.key(usage::RIGHT_SHIFT, false);
     wait(&r.h, "typing stopped", |s| s.typing.is_none());
@@ -1966,6 +1966,11 @@ fn hotkey_changes_apply_live_and_are_saved() {
     r.h.send(UiCommand::SetSounds(false));
     wait(&r.h, "muted", |s| !s.prefs.sounds);
     assert!(!app.prefs.lock().unwrap().sounds);
+    // Both Shift keys: on unless switched off, and saved.
+    assert!(r.h.state().prefs.both_shifts);
+    r.h.send(UiCommand::SetBothShifts(false));
+    wait(&r.h, "both Shifts off", |s| !s.prefs.both_shifts);
+    assert!(!app.prefs.lock().unwrap().both_shifts);
 }
 
 #[test]
@@ -2115,24 +2120,22 @@ fn failed_job_releases_then_holds_the_users_keys_again() {
     wait_log(&r.mock, "release, then Shift again", |log| keyboards_after_release(log) == Some(vec![SHIFT_HELD]));
 }
 
-/// The emergency release lets go of everything, the user's keys included,
-/// also while a job is running; and the job stops.
+/// Both Shift keys let go of everything, the user's keys included, also
+/// while a job is running; and the job stops.
 #[test]
-fn emergency_release_during_a_job_leaves_nothing_held() {
+fn both_shifts_during_a_job_leave_nothing_held() {
     let r = rig();
     capture_holding_shift(&r);
     type_long(&r);
     r.be.key(usage::RIGHT_SHIFT, true);
-    let s = wait(&r.h, "emergency release", |s| matches!(s.phase, Phase::AutoReleased { .. }));
-    let Phase::AutoReleased { reason, .. } = &s.phase else { unreachable!() };
-    assert!(reason.contains("emergency"), "{reason}");
+    wait(&r.h, "released by both Shift keys", |s| s.phase == Phase::Released);
     wait(&r.h, "typing cancelled", |s| s.typing.is_none());
     wait_release_all(&r.mock);
     // Let everything that is still on its way arrive.
     std::thread::sleep(Duration::from_millis(300));
     let after = keyboards_after_release(&r.mock.received()).expect("ReleaseAll");
     let held: Vec<_> = after.iter().filter(|k| **k != KeyboardReport::EMPTY).collect();
-    assert!(held.is_empty(), "keys down after the emergency release: {held:?}");
+    assert!(held.is_empty(), "keys down after the release: {held:?}");
     r.be.key(usage::LEFT_SHIFT, false);
     r.be.key(usage::RIGHT_SHIFT, false);
 }
