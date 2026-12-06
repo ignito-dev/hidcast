@@ -2030,10 +2030,9 @@ const ASLEEP: DeviceStatus = DeviceStatus { usb_configured: true, boot_protocol:
 const AWAKE: DeviceStatus = DeviceStatus { usb_configured: true, boot_protocol: false, usb_suspended: false };
 const NOT_CONNECTED: DeviceStatus = DeviceStatus { usb_configured: false, boot_protocol: false, usb_suspended: false };
 
-const ASLEEP_TEXT: &str = "The target computer is asleep. Wake it with its own keyboard or power button, then try again.";
-const NOT_CONNECTED_TEXT: &str = "The receiver isn't connected to a running computer. Check that it is plugged into the computer you want to control, and that the computer is on.";
-const UNCONFIRMED_TEXT: &str =
-    "The receiver did not confirm that the keys reached the target computer. Check what arrived there before you send it again.";
+const ASLEEP_TEXT: &str = "The target computer is asleep.";
+const NOT_CONNECTED_TEXT: &str = "The receiver is not plugged into a running computer.";
+const UNCONFIRMED_TEXT: &str = "Check what arrived on the target computer before sending again.";
 
 /// Long enough to still be typing when the test does the next thing.
 fn long_text() -> String {
@@ -2205,16 +2204,102 @@ fn macro_and_a_target_that_is_not_listening() {
     wait(&r.h, "macro over", |s| s.macro_progress.is_none());
 }
 
-/// A soft key is not refused up front, but its error is as plain.
+/// A soft key for a target that is asleep and can't be woken by the
+/// receiver (older firmware, or the target does not allow it): refused at
+/// once, in one short line, and nothing is sent.
 #[test]
 fn soft_key_to_a_sleeping_target_says_so() {
     let r = rig();
     wait(&r.h, "released", |s| s.phase == Phase::Released);
-    r.mock.set_auto_sync_ack(false);
     report_status(&r, ASLEEP);
+    r.mock.clear_log();
+    r.h.send(UiCommand::SendSoftKey(parse_chord("Win+R").unwrap()));
+    let s = wait(&r.h, "chord refused", |s| s.last_error.is_some());
+    assert_eq!(s.last_error.unwrap(), format!("Run was not sent. {ASLEEP_TEXT}"));
+    std::thread::sleep(Duration::from_millis(100));
+    let log = r.mock.received();
+    assert!(keyboards(&r.mock).is_empty() && !log.contains(&HostMsg::Wake), "{log:?}");
+}
+
+/// A soft key the receiver did not confirm, with nothing known to be in
+/// the way: one short line that says what to do.
+#[test]
+fn unconfirmed_soft_key_says_to_check() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    r.mock.set_auto_sync_ack(false);
     r.h.send(UiCommand::SendSoftKey(parse_chord("Win+R").unwrap()));
     let s = wait(&r.h, "chord failed", |s| s.last_error.is_some());
-    assert_eq!(s.last_error.unwrap(), format!("Run did not go through. {ASLEEP_TEXT}"));
+    assert_eq!(s.last_error.unwrap(), "Run may not have arrived. Check before sending it again.");
+}
+
+/// The receiver says whether it can wake its target; wait until the controller has it.
+fn report_can_wake(r: &Rig, on: bool) {
+    assert!(r.mock.notify(&DeviceMsg::CanWake(on)));
+    wait(&r.h, "can wake", |s| s.can_wake == on);
+}
+
+/// The receiver can wake the target: a soft key wakes it first, and goes
+/// out once the target is awake. Nothing is typed before that.
+#[test]
+fn soft_key_wakes_a_sleeping_target_first() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    report_status(&r, ASLEEP);
+    report_can_wake(&r, true);
+    r.mock.clear_log();
+    r.h.send(UiCommand::SendSoftKey(parse_chord("Win+R").unwrap()));
+    wait_log(&r.mock, "the wake-up", |log| log.contains(&HostMsg::Wake));
+    assert!(keyboards(&r.mock).is_empty(), "{:?}", r.mock.received());
+    report_status(&r, AWAKE);
+    wait_log(&r.mock, "the keys", |log| log.iter().any(|m| matches!(m, HostMsg::Keyboard(k) if !k.is_empty())));
+    wait_log(&r.mock, "the release", |log| log.iter().rev().find_map(|m| if let HostMsg::Keyboard(k) = m { Some(k.is_empty()) } else { None }) == Some(true));
+    std::thread::sleep(Duration::from_millis(100));
+    let s = r.h.state();
+    assert!(s.last_error.is_none(), "{:?}", s.last_error);
+}
+
+/// ...and when it does not wake up in time, nothing is sent and the notice
+/// says that.
+#[test]
+fn soft_key_for_a_target_that_does_not_wake_up() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    report_status(&r, ASLEEP);
+    report_can_wake(&r, true);
+    r.mock.clear_log();
+    r.h.send(UiCommand::SendSoftKey(parse_chord("Win+R").unwrap()));
+    let s = wait(&r.h, "given up", |s| s.last_error.is_some());
+    assert_eq!(s.last_error.unwrap(), "Run was not sent. The target computer did not wake up.");
+    assert!(r.mock.received().contains(&HostMsg::Wake));
+    assert!(keyboards(&r.mock).is_empty(), "{:?}", r.mock.received());
+}
+
+/// Text is not typed into a computer that is only just waking up: the
+/// target is woken, and the user is told to send it again.
+#[test]
+fn text_for_a_sleeping_target_wakes_it_and_is_not_typed() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    report_status(&r, ASLEEP);
+    report_can_wake(&r, true);
+    r.mock.clear_log();
+    type_short(&r, "ab");
+    let s = wait(&r.h, "refused", |s| s.last_error.is_some());
+    assert_eq!(s.last_error.unwrap(), "Nothing was sent. The target computer was asleep and is waking up.");
+    wait_log(&r.mock, "the wake-up", |log| log.contains(&HostMsg::Wake));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(keyboards(&r.mock).is_empty(), "{:?}", r.mock.received());
+}
+
+/// The permission to wake belongs to the session it was reported in.
+#[test]
+fn can_wake_is_forgotten_with_the_session() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    report_can_wake(&r, true);
+    r.mock.drop_link();
+    wait(&r.h, "forgotten", |s| !s.can_wake);
 }
 
 /// What a session reported about its target says nothing about the next

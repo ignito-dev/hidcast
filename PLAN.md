@@ -310,7 +310,8 @@ drops what was still queued or held by a writer, on any of:
 - **USB suspend, bus reset, deconfiguration, or power removed.** While the target is suspended
   or has not configured the receiver, reports from the host are dropped on arrival rather than
   kept: kept, they would all be typed in at once when the target wakes or finishes enumerating.
-  The receiver can't wake a sleeping target.
+  A key or mouse button going down, or `HostMsg::Wake`, wakes a sleeping target that allows it
+  (USB remote wake-up, firmware 0.2.9 and later); what was sent to do so is dropped like the rest.
 - `EnterBootloader`, before the reset.
 - **Host `ReleaseAll`.** Unlike the failsafes above it is part of the command stream: it takes
   effect in order with the reports around it, and reports sent after it stand.

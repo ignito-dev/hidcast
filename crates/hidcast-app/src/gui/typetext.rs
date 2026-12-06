@@ -75,8 +75,14 @@ impl HidcastView {
     }
 
     fn type_sources(&mut self, s: &UiState, _p: &Palette, _window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let on = s.link_up && s.macro_progress.is_none();
-        let why = (!on).then_some(if s.link_up { "Wait for the macro to finish." } else { "Not connected to the receiver yet." });
+        // Also off while the target can't take anything (asleep, not there).
+        let blocked = copy::send_blocked(s).filter(|_| s.link_up);
+        let on = s.link_up && s.macro_progress.is_none() && blocked.is_none();
+        let why = (!on).then_some(match blocked {
+            Some(why) => why,
+            None if s.link_up => "Wait for the macro to finish.",
+            None => "Not connected to the receiver yet.",
+        });
         let tip = format!("Typed as keystrokes with the {} layout. You can also drop a text file on the window.", s.layout.name());
         let view = cx.entity().downgrade();
         let clip = Button::new("type-clipboard")

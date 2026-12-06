@@ -831,6 +831,8 @@ impl Driver {
             }
             // What the firmware understands: nothing this driver sends yet.
             DeviceMsg::Features(_) => {}
+            // The phone does not wake a target yet.
+            DeviceMsg::CanWake(_) => {}
             DeviceMsg::EnteringBootloader | DeviceMsg::Confirm => {}
         }
     }

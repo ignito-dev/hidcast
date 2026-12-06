@@ -774,6 +774,49 @@ async fn forged_reject_in_active_session_is_ignored() {
     assert_eq!(rx.sessions(), 1);
 }
 
+/// `Wake` is only for firmware 0.2.9 and later, which says so with
+/// `CanWake`: a receiver that never said it can wake the target is not sent
+/// it (older firmware would end the session), and neither is one that took
+/// it back.
+#[tokio::test(start_paused = true)]
+async fn wake_is_only_sent_to_a_receiver_that_can() {
+    let wakes = |rx: &MockReceiver| rx.received().iter().filter(|m| **m == HostMsg::Wake).count();
+    let rx = MockReceiver::new(ID, PSK);
+    let (link, mut ev) = start(&rx, cfg(), None);
+    active(&mut ev).await;
+    link.wake();
+    link.identify();
+    sleep(Duration::from_millis(100)).await;
+    assert!(rx.received().contains(&HostMsg::Identify), "the link is sending");
+    assert_eq!(wakes(&rx), 0, "older firmware would end the session over it");
+
+    assert!(rx.notify(&DeviceMsg::CanWake(true)));
+    until(&mut ev, |e| *e == LinkEvent::CanWake(true)).await;
+    link.wake();
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(wakes(&rx), 1);
+
+    assert!(rx.notify(&DeviceMsg::CanWake(false)));
+    until(&mut ev, |e| *e == LinkEvent::CanWake(false)).await;
+    link.wake();
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(wakes(&rx), 1, "the target took its permission back");
+
+    // A new session starts without it.
+    assert!(rx.notify(&DeviceMsg::CanWake(true)));
+    until(&mut ev, |e| *e == LinkEvent::CanWake(true)).await;
+    rx.drop_link();
+    until(&mut ev, |e| matches!(e, LinkEvent::Disconnected(_))).await;
+    active(&mut ev).await;
+    rx.clear_log();
+    link.wake();
+    link.identify();
+    sleep(Duration::from_millis(100)).await;
+    assert!(rx.received().contains(&HostMsg::Identify));
+    assert_eq!(wakes(&rx), 0);
+    link.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn enter_bootloader_is_acked() {
     let rx = MockReceiver::new(ID, PSK);

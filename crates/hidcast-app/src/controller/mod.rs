@@ -447,6 +447,10 @@ pub struct UiState {
     /// Target lock LEDs ([`hidcast_proto::hid::led`] bits), once reported.
     pub leds: Option<u8>,
     pub usb: Option<DeviceStatus>,
+    /// The receiver can wake the target from sleep: the target allows it
+    /// (USB remote wake-up), and the firmware does it (0.2.9 and later).
+    /// From the current session; `false` until reported.
+    pub can_wake: bool,
     /// The receiver's guess at the target PC's OS, from the current session
     /// (`None` until reported, and after a disconnect).
     pub target_os: Option<TargetOs>,
@@ -768,6 +772,7 @@ impl Controller {
             link_gen: 0,
             link_tx,
             job_tx,
+            usb_tx: watch::channel(None).0,
             notice_tx,
             pump_tx,
             has_backend,
@@ -919,8 +924,9 @@ enum Job {
     /// Characters typed so far.
     TypeProgress(u64, usize),
     Done(u64, String, Result<(), JobError>),
-    /// A soft key or command-layer chord was sent, or not.
-    Chord(Vec<HidKey>, Result<(), JobError>),
+    /// A soft key or command-layer chord was sent, or not. `true`: the
+    /// target was asleep and was woken for it first.
+    Chord(Vec<HidKey>, Result<(), JobError>, bool),
     Notice(Notice),
     Error(String),
     Detected(Vec<Detected>),
@@ -940,8 +946,17 @@ pub enum JobError {
     /// stays silent when it had to drop them, for example because the target
     /// is asleep (see [`hidcast_proto::msg::HostMsg::Sync`]).
     NotConfirmed,
+    /// The target was asleep and did not wake up when asked to.
+    DidNotWake,
     Other(String),
 }
+
+/// How long a sleeping target gets to wake up before a key that was to
+/// follow is given up. A phone is back at once; a computer coming out of
+/// sleep takes a few seconds to run its USB ports again.
+const WAKE_WAIT: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(6) };
+/// ...and how long after it reports awake before the keys follow.
+const WAKE_SETTLE: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_millis(400) };
 
 impl From<LinkError> for JobError {
     fn from(e: LinkError) -> Self {
@@ -994,6 +1009,8 @@ struct Core {
     link_gen: u64,
     link_tx: mpsc::UnboundedSender<(u64, LinkEvent)>,
     job_tx: mpsc::UnboundedSender<Job>,
+    /// [`UiState::usb`], for a task that waits for the target to wake up.
+    usb_tx: watch::Sender<Option<DeviceStatus>>,
     notice_tx: mpsc::UnboundedSender<Notice>,
     pump_tx: crossbeam_channel::Sender<PumpCmd>,
     has_backend: bool,
@@ -1220,6 +1237,8 @@ impl Core {
         self.s.rssi_live = false;
         self.s.target_os = None;
         self.s.usb = None;
+        self.s.can_wake = false;
+        self.usb_tx.send_replace(None);
     }
 
     fn connect(&mut self, dev_id: u64) {
@@ -1333,7 +1352,9 @@ impl Core {
                     log::info!("[target] {st:?}");
                 }
                 self.s.usb = Some(st);
+                self.usb_tx.send_replace(Some(st));
             }
+            LinkEvent::CanWake(on) => self.s.can_wake = on,
             LinkEvent::LinkQuality(rssi) => {
                 // Only meaningful for the session it was measured on.
                 if self.s.link_up {
@@ -1540,20 +1561,23 @@ impl Core {
                 match r {
                     Ok(()) => self.notice(format!("[macro] {name}: done")),
                     Err(JobError::Cancelled) => self.notice(format!("[macro] {name}: cancelled")),
-                    Err(JobError::NotConfirmed) => self.warn(format!("{name} stopped. {}", copy::not_delivered(self.s.usb))),
+                    Err(JobError::NotConfirmed | JobError::DidNotWake) => self.warn(format!("{name} stopped. {}", copy::not_delivered(self.s.usb))),
                     Err(JobError::Other(e)) => self.warn(format!("{name} failed: {e}")),
                 }
             }
-            Job::Chord(keys, r) => match r {
-                Ok(()) => self.notice(format!("[cmd] sent {keys:?}")),
-                Err(JobError::NotConfirmed) => self.warn(format!(
-                    "{} did not go through. {}",
-                    copy::sent_keys_name(&keys, self.s.effective_os),
-                    copy::not_delivered(self.s.usb)
-                )),
-                Err(JobError::Cancelled) => {}
-                Err(JobError::Other(e)) => self.warn(format!("chord failed: {e}")),
-            },
+            Job::Chord(keys, r, woken) => {
+                let name = copy::sent_keys_name(&keys, self.s.effective_os);
+                match r {
+                    Ok(()) => self.notice(format!("[cmd] sent {keys:?}")),
+                    Err(JobError::DidNotWake) => self.warn(format!("{name} was not sent. {}", copy::DID_NOT_WAKE)),
+                    // Awake, but not taking keys yet: a computer needs a
+                    // moment after its USB ports are back.
+                    Err(JobError::NotConfirmed) if woken => self.warn(copy::just_woke(&name)),
+                    Err(JobError::NotConfirmed) => self.warn(copy::keys_unconfirmed(&name, self.s.usb)),
+                    Err(JobError::Cancelled) => {}
+                    Err(JobError::Other(e)) => self.warn(format!("chord failed: {e}")),
+                }
+            }
             Job::Notice(n) => {
                 let _ = self.notice_tx.send(n);
             }
@@ -1913,10 +1937,30 @@ impl Core {
 
     fn send_chord(&mut self, keys: Vec<HidKey>) {
         let Some(l) = self.active_link() else { return };
+        // A target the receiver can't reach gets nothing: say so at once
+        // instead of a second later, when the receiver has not confirmed.
+        if let Some(why) = copy::send_blocked(&self.s) {
+            let name = copy::sent_keys_name(&keys, self.s.effective_os);
+            self.warn(format!("{name} was not sent. {why}"));
+            return;
+        }
+        // Asleep, and the receiver can wake it: wake it first, as the first
+        // key on its own keyboard would, then send.
+        let wake = copy::asleep(self.s.usb);
+        let mut usb = self.usb_tx.subscribe();
         let jobs = self.job_tx.clone();
         tokio::spawn(async move {
+            if wake {
+                l.wake();
+                let awake = usb.wait_for(|u| u.is_some_and(|u| u.usb_configured && !u.usb_suspended));
+                if !matches!(tokio::time::timeout(WAKE_WAIT, awake).await, Ok(Ok(_))) {
+                    let _ = jobs.send(Job::Chord(keys, Err(JobError::DidNotWake), true));
+                    return;
+                }
+                tokio::time::sleep(WAKE_SETTLE).await;
+            }
             let r = l.send_chord(&keys).await.map_err(JobError::from);
-            let _ = jobs.send(Job::Chord(keys, r));
+            let _ = jobs.send(Job::Chord(keys, r, wake));
         });
     }
 
@@ -1931,7 +1975,15 @@ impl Core {
         // and the job would fail at its first key a second later. Only what
         // the receiver reported in this session counts; no report, no refusal.
         if let Some(why) = copy::target_unreachable(self.s.usb) {
-            self.warn(format!("Nothing was sent. {why}"));
+            // Text or a macro is not sent into a computer that is only just
+            // waking up (it would land in whatever comes up first, a
+            // password field for example). Waking it is all this does.
+            if copy::send_blocked(&self.s).is_none() {
+                l.wake();
+                self.warn(format!("Nothing was sent. {}", copy::WAKING));
+            } else {
+                self.warn(format!("Nothing was sent. {why}"));
+            }
             return None;
         }
         let id = rand_id();
