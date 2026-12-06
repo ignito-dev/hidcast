@@ -35,6 +35,8 @@ enum LinkUpdate {
     case status(DeviceStatus)
     case rssi(Int8)
     case targetOs(TargetOs)
+    /// The receiver can wake the target from sleep (firmware 0.2.9 and later).
+    case canWake(Bool)
     case stats(LinkStats)
     case log(String)
 }
@@ -302,6 +304,8 @@ final class LinkController: NSObject, @unchecked Sendable {
             send(.rssi(rssi))
         case let .targetOs(os):
             send(.targetOs(os))
+        case let .canWake(on):
+            send(.canWake(on))
         case .jobProgress:
             break
         case let .jobDone(job, outcome):

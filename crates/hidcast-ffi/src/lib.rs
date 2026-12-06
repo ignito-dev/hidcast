@@ -177,6 +177,9 @@ pub enum DriverEvent {
     Status { status: DeviceStatus },
     LinkQuality { rssi: i8 },
     TargetOs { os: TargetOs },
+    /// The receiver can wake the target from sleep (`wake`), or no longer
+    /// can. Never sent by firmware before 0.2.9.
+    CanWake { on: bool },
     JobProgress { job: u64, done: u32, total: u32 },
     JobDone { job: u64, outcome: JobOutcome },
 }
@@ -203,6 +206,7 @@ impl From<driver::Event> for DriverEvent {
             },
             E::LinkQuality(rssi) => Self::LinkQuality { rssi },
             E::TargetOs(os) => Self::TargetOs { os: os.into() },
+            E::CanWake(on) => Self::CanWake { on },
             E::JobProgress { job, done, total } => Self::JobProgress { job, done, total },
             E::JobDone { job, outcome } => Self::JobDone {
                 job,
@@ -374,6 +378,18 @@ impl HidcastDriver {
     }
     pub fn identify(&self) {
         self.d().identify()
+    }
+    /// The user is controlling the target from this device (the control
+    /// screen is up), or stopped: the receiver's light shows it. Kept
+    /// across reconnects.
+    pub fn set_controlling(&self, on: bool) {
+        self.d().set_controlling(on)
+    }
+    /// Wake the target if it is asleep; nothing is typed. Does nothing
+    /// unless the receiver said it can (`CanWake`). The target is awake
+    /// once a `Status` says so.
+    pub fn wake(&self) {
+        self.d().wake()
     }
     /// Release everything, then close; no reconnect, and no new session
     /// until `start`. With nothing connected, `CloseConnection` means: stop

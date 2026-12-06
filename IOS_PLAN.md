@@ -38,10 +38,13 @@ on_notify(frame, now) · tick(now)              // ~10 ms timer from Swift
 next_frame(now) -> Option<frame>               // call while canSendWriteWithoutResponse
 poll_event() -> Option<Event>                  // Active, CloseConnection,
                                                // Disconnected{reason, reconnect_in_ms, rescan},
-                                               // Leds, Status, LinkQuality, TargetOs, JobProgress, JobDone
-is_active · is_busy
+                                               // Leds, Status, LinkQuality, TargetOs, CanWake,
+                                               // JobProgress, JobDone
+is_active · is_busy · can_wake
 key_down/key_up(HidKey) · mouse_move · mouse_button · scroll
 release_all · identify · shutdown · start
+set_controlling(bool)                          // the receiver's light: blue while controlling
+wake                                           // wake a sleeping target, if the receiver can
 send_chord(keys) · type_text(text, layout, delay) · run_macro(macro, layout, gap) -> JobId
 cancel(JobId) · cancel_all
 ```
@@ -66,6 +69,10 @@ reference; in short:
   and system reports. What the user holds meanwhile is tracked and sent when the last job
   finishes, fails or is cancelled; a key pressed and released entirely during a job is never
   sent. The mouse stays live.
+- **Newer firmware only:** `Controlling` goes only to a receiver that announced it (firmware
+  0.2.8 and later) and `Wake` only to one that said `CanWake(true)` (0.2.9 and later): older
+  firmware ends the session on a message it can't decode. What a receiver said is forgotten
+  with its session.
 - **Other rules it handles:** the handshake deadline (3 s from `on_connected`; the receiver's
   own limit is 2 s) and the "3 Rejects before final" rule.
 - **Write pacing:** iOS gives no completion for write-without-response, so the driver caps output
