@@ -120,20 +120,15 @@ pub struct KeyStoreView {
     pub backup_result: Option<Result<String, String>>,
 }
 
-/// A phone-pairing invite on its way to the window. Its two parts together
-/// are as good as the receiver's key, and the state is `Debug`: neither
-/// must ever reach a log through it.
+/// The QR text of a phone-pairing invite on its way to the window. It is
+/// the receiver's key, and the state is `Debug`: it must never reach a log
+/// through it.
 #[derive(Clone, PartialEq, Eq)]
-pub struct InviteView {
-    /// The QR code's text.
-    pub qr_text: String,
-    /// The code to type on the phone, as `XXXX-XXXX`.
-    pub code: String,
-}
+pub struct InviteText(pub String);
 
-impl std::fmt::Debug for InviteView {
+impl std::fmt::Debug for InviteText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("InviteView(…)")
+        f.write_str("InviteText(…)")
     }
 }
 
@@ -143,8 +138,7 @@ pub struct PairingView {
     pub dev_id: u64,
     /// The receiver's name, as the phone will show it.
     pub name: String,
-    /// `None`: being made (a moment).
-    pub invite: Option<Result<InviteView, String>>,
+    pub invite: InviteText,
 }
 
 /// A password on its way from the window to the key backup. Commands are
@@ -973,7 +967,6 @@ enum Job {
     KeyStoreSwitched(Result<usize, String>),
     KeysExported(Result<(usize, String), String>),
     KeysImported(Result<String, String>),
-    Invited(u64, Result<InviteView, String>),
 }
 
 /// Why a typing job, macro or chord ended before it was done.
@@ -1700,12 +1693,6 @@ impl Core {
                 self.backup_done(r.map_err(|e| format!("Not loaded: {e}.")));
                 self.reload_receivers();
             }
-            Job::Invited(id, r) => {
-                // Not for a dialog that closed, or was opened again, meanwhile.
-                if let Some(p) = self.s.pairing.as_mut().filter(|p| p.dev_id == id && p.invite.is_none()) {
-                    p.invite = Some(r);
-                }
-            }
         }
     }
 
@@ -1924,15 +1911,8 @@ impl Core {
                     self.warn("That receiver is no longer saved on this computer.");
                     return;
                 };
-                self.s.pairing = Some(PairingView { dev_id: id, name: r.name.clone(), invite: None });
-                let jobs = self.job_tx.clone();
-                // Sealing the key takes about a third of a second.
-                tokio::task::spawn_blocking(move || {
-                    let invite = hidcast_core::pairing::create_invite(r.dev_id, &r.psk, &r.name)
-                        .map(|i| InviteView { qr_text: i.qr_text, code: i.code })
-                        .map_err(|e| e.to_string());
-                    let _ = jobs.send(Job::Invited(id, invite));
-                });
+                let invite = InviteText(hidcast_core::pairing::create_invite(r.dev_id, &r.psk, &r.name));
+                self.s.pairing = Some(PairingView { dev_id: id, name: r.name, invite });
             }
             UiCommand::EndPairing => self.s.pairing = None,
             UiCommand::Quit => {}

@@ -87,17 +87,19 @@ impl Qr {
 mod tests {
     use super::*;
 
-    /// The longest invite there is (a 32-byte name): 179 characters.
+    /// The longest invite there is (a 32-byte name): 133 characters.
     fn longest() -> String {
-        format!("{}{}", hidcast_core::pairing::PREFIX, "0123456789ABCDEFGHJKMNPQRSTVWXYZ".repeat(6).split_at(170).0)
+        let text = hidcast_core::pairing::create_invite(u64::MAX, &[0xA5; 32], &"W".repeat(40));
+        assert_eq!(text.len(), 133);
+        text
     }
 
     #[test]
     fn an_invite_fits_a_small_code() {
-        // Uppercase text goes in alphanumeric mode: version 8 (49 modules)
-        // at the most. As bytes it would need version 9.
+        // Uppercase text goes in alphanumeric mode: version 6 (41 modules)
+        // at the most. As bytes it would need version 7.
         let q = Qr::new(&longest()).unwrap();
-        assert!(q.width() <= 49, "{}", q.width());
+        assert!(q.width() <= 41, "{}", q.width());
         // The three finder patterns: a dark 7×7 ring in each corner but the
         // bottom right.
         let w = q.width();
@@ -125,7 +127,7 @@ mod tests {
 
     #[test]
     fn the_terminal_code_has_its_quiet_zone() {
-        let q = Qr::new("HIDCAST1:ABC").unwrap();
+        let q = Qr::new("HIDCAST2:ABC").unwrap();
         let side = q.width() + 2 * QUIET;
         let text = q.terminal();
         let lines: Vec<&str> = text.lines().collect();

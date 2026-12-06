@@ -50,18 +50,21 @@ final class CoreTests: XCTestCase {
     }
 
     /// The core's fixed pairing vector opens here as it does on the desktop.
-    func testAnInviteOpensWithItsCode() throws {
-        let qr = "HIDCAST1:04H248H248H248H248H248H248H3Q5Z9034GQJGJ4V4MC7M7JNM26WPBGPVW57ND7B4GK249FNNFQZCQA6MFPVGZANWB16PFGHDPS227C3W8M1QJ4HT13T78JB87J8GHV995GMR"
+    func testAnInviteOpens() throws {
+        let qr = "HIDCAST2:103GC1840C10248H248H248H248H248H248H248H248H248H248H248H248H248H1966JVK540SJ0M2C8DQQGA75"
         XCTAssertTrue(isInvite(qrText: qr))
-        let r = try openInvite(qrText: qr, code: " k7qm 3xra")
+        let r = try openInvite(qrText: qr)
         XCTAssertEqual(r.devId, 0x0102_0304_0506_0708)
         XCTAssertEqual(r.psk, Data(repeating: 0x11, count: 32))
         XCTAssertEqual(r.name, "Line 3 PLC")
-        XCTAssertThrowsError(try openInvite(qrText: qr, code: "K7QM-3XRB")) {
-            XCTAssertEqual(errorText($0), "The code doesn't match the QR code. Check it and try again.")
+        XCTAssertThrowsError(try openInvite(qrText: String(qr.dropLast(3)))) {
+            XCTAssertEqual(errorText($0), "The QR code couldn't be read whole. Show it again on the computer.")
         }
-        XCTAssertThrowsError(try openInvite(qrText: "https://example.com", code: "K7QM-3XRA")) {
+        XCTAssertThrowsError(try openInvite(qrText: "https://example.com")) {
             XCTAssertEqual(errorText($0), "This QR code isn't a HIDCast pairing code.")
+        }
+        XCTAssertThrowsError(try openInvite(qrText: "HIDCAST1:04H248")) {
+            XCTAssertEqual($0 as? HidcastError, .UnsupportedInvite(version: 1))
         }
         XCTAssertEqual(errorText(HidcastError.Layout(message: "“é” can't be typed")), "“é” can't be typed.")
     }
