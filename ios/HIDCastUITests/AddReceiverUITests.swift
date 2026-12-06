@@ -84,6 +84,27 @@ final class AddReceiverUITests: XCTestCase {
         add(shot)
         app.navigationBars["Send keys"].buttons["Cancel"].tap()
 
+        // A modifier stays armed until the next key.
+        let ctrl = app.buttons["Ctrl"]
+        ctrl.tap()
+        XCTAssertTrue(ctrl.isSelected)
+        app.buttons["Esc"].tap()
+        XCTAssertFalse(ctrl.isSelected)
+
+        // The phone's keyboard types on the target. A character the
+        // target's layout doesn't have is refused in words.
+        app.buttons["Keyboard"].tap()
+        XCTAssertTrue(app.buttons["Hide the keyboard"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Ctrl+Alt+Del"].exists, "the room goes to the trackpad while typing")
+        app.typeText("é")
+        XCTAssertTrue(app.staticTexts["Nothing was sent. “é” can't be typed with the US English layout."].waitForExistence(timeout: 5))
+        let typing = XCTAttachment(screenshot: app.screenshot())
+        typing.name = "keyboard"
+        typing.lifetime = .keepAlways
+        add(typing)
+        app.buttons["Hide the keyboard"].tap()
+        XCTAssertTrue(app.buttons["Ctrl+Alt+Del"].waitForExistence(timeout: 5))
+
         // Back at the list, forget the demo receiver.
         app.navigationBars.buttons.element(boundBy: 0).tap()
         let row = app.staticTexts["Demo PC"]
