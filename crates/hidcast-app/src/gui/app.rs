@@ -119,6 +119,9 @@ pub struct HidcastView {
     audio: Option<Audio>,
     /// Settings: recording a new hotkey.
     pub(super) hotkey_rec: Option<HotkeyRec>,
+    /// The open "Pair a phone" dialog, and a count of its openings.
+    pub(super) pairing: Option<super::pairing::PairDialog>,
+    pub(super) pair_token: u64,
     /// "Type text": the snippet field, and the options the preview edits.
     pub(super) snippet: Option<Entity<TextareaState>>,
     pub(super) type_opts: TypeOptions,
@@ -167,6 +170,8 @@ impl HidcastView {
             mode,
             audio: if mode == Mode::Live { Some(Audio::new()) } else { None },
             hotkey_rec: None,
+            pairing: None,
+            pair_token: 0,
             snippet: None,
             type_opts: TypeOptions::default(),
             editor: None,
@@ -339,6 +344,17 @@ impl HidcastView {
                 "keys-load" => {
                     self.open_settings(window, cx);
                     self.open_load_backup("HIDCast keys.hidcastkeys".into(), window, cx);
+                }
+                "pair-making" | "pair-qr" | "pair-code" | "pair-failed" => {
+                    self.open_settings(window, cx);
+                    if let (Some(id), Some(name)) = (self.state.target_dev_id, self.state.target.clone()) {
+                        self.open_pair_phone(id, name, window, cx);
+                    }
+                    if which == "pair-code"
+                        && let Some(d) = self.pairing.as_mut()
+                    {
+                        d.code_shown = true;
+                    }
                 }
                 // As in use: on top of Settings.
                 "receivers" => {

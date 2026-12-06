@@ -119,6 +119,10 @@ pub const PHASES: &[&str] = &[
     "released-bios",
     "settings-target",
     "receivers",
+    "pair-making",
+    "pair-qr",
+    "pair-code",
+    "pair-failed",
     "hotkey-record",
     "macro-editor",
     "macro-step-edit",
@@ -267,6 +271,10 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
                 "keys-load" => Some("keys-load"),
                 "settings-backup" => Some("settings"),
                 "receivers" => Some("receivers"),
+                "pair-making" => Some("pair-making"),
+                "pair-qr" => Some("pair-qr"),
+                "pair-code" => Some("pair-code"),
+                "pair-failed" => Some("pair-failed"),
                 _ => None,
             };
             let sizes: &[(f32, f32, &str)] = if also_min(phase) {
