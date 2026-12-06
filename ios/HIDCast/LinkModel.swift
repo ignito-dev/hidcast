@@ -107,6 +107,10 @@ final class LinkModel {
         controller.setControlling(on)
     }
 
+    func setPointerSpeed(_ factor: Double) {
+        controller.setPointerSpeed(Float(factor))
+    }
+
     /// One finger on the trackpad changed (`x`, `y` in points).
     func touch(id: UInt64, phase: TouchPhase, x: Float, y: Float) {
         controller.touch(id: id, phase: phase, x: x, y: y)

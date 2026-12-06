@@ -58,7 +58,7 @@ pub struct TrackpadConfig {
 impl Default for TrackpadConfig {
     fn default() -> Self {
         Self {
-            pointer_speed: 1.5,
+            pointer_speed: 2.0,
             scroll_step: 12.0,
             natural_scroll: true,
             tap_drag: true,
@@ -445,6 +445,12 @@ mod tests {
         Action::Button { mask, down: false }
     }
 
+    /// The speed these tests' numbers are worked out for, whatever the
+    /// default is.
+    fn base() -> TrackpadConfig {
+        TrackpadConfig { pointer_speed: 1.5, ..Default::default() }
+    }
+
     fn pad(cfg: TrackpadConfig) -> Trackpad {
         Trackpad::new(cfg)
     }
@@ -485,7 +491,7 @@ mod tests {
 
     #[test]
     fn one_finger_moves_the_pointer_past_the_slop() {
-        let mut p = pad(TrackpadConfig { pointer_speed: 2.0, ..Default::default() });
+        let mut p = pad(TrackpadConfig { pointer_speed: 2.0, ..base() });
         // 3 points: inside the slop, nothing moves.
         p.touch(1, Began, 0.0, 0.0, 0);
         p.touch(1, Moved, 3.0, 0.0, 10);
@@ -503,7 +509,7 @@ mod tests {
 
     #[test]
     fn slow_movement_adds_up() {
-        let mut p = pad(TrackpadConfig { pointer_speed: 0.5, ..Default::default() });
+        let mut p = pad(TrackpadConfig { pointer_speed: 0.5, ..base() });
         p.touch(1, Began, 0.0, 0.0, 0);
         p.touch(1, Moved, 20.0, 0.0, 10);
         let mut x = 20.0;
@@ -516,7 +522,7 @@ mod tests {
 
     #[test]
     fn a_tap_clicks_after_the_double_tap_wait() {
-        let mut p = pad(TrackpadConfig::default());
+        let mut p = pad(base());
         tap(&mut p, 1, 0);
         assert_eq!(drain(&mut p), [], "waits for a possible second touch");
         assert_eq!(p.deadline(), Some(50 + 180));
@@ -529,7 +535,7 @@ mod tests {
 
     #[test]
     fn without_tap_drag_a_tap_clicks_at_once() {
-        let mut p = pad(TrackpadConfig { tap_drag: false, ..Default::default() });
+        let mut p = pad(TrackpadConfig { tap_drag: false, ..base() });
         tap(&mut p, 1, 0);
         assert_eq!(drain(&mut p), [down(L), up(L)]);
         assert_eq!(p.deadline(), None);
@@ -537,7 +543,7 @@ mod tests {
 
     #[test]
     fn small_wiggle_still_taps_but_long_presses_and_cancels_do_not() {
-        let mut p = pad(TrackpadConfig { tap_drag: false, ..Default::default() });
+        let mut p = pad(TrackpadConfig { tap_drag: false, ..base() });
         stroke(&mut p, 1, 0, 100, 3, (2.0, 1.0));
         assert_eq!(drain(&mut p), [down(L), up(L)], "6 points of wiggle");
         stroke(&mut p, 1, 1000, 400, 0, (0.0, 0.0));
@@ -549,7 +555,7 @@ mod tests {
 
     #[test]
     fn two_and_three_finger_taps() {
-        let mut p = pad(TrackpadConfig::default());
+        let mut p = pad(base());
         p.touch(1, Began, 0.0, 0.0, 0);
         p.touch(2, Began, 40.0, 0.0, 20);
         p.touch(1, Ended, 0.0, 0.0, 90);
@@ -593,18 +599,18 @@ mod tests {
     fn two_fingers_scroll_in_the_chosen_direction() {
         // 2 points per step, 30 steps = 60 points. Nothing scrolls until a
         // finger is past the 10-point slop; then 12 points per detent.
-        let mut p = pad(TrackpadConfig::default());
+        let mut p = pad(base());
         let a = two_finger_drag(&mut p, (0.0, 2.0), 30);
         assert!(a.iter().all(|a| matches!(a, Action::Scroll { .. })), "{a:?}");
         let (wheel, pan) = scrolls(&a);
         assert_eq!(pan, 0);
         assert!((3..=5).contains(&wheel), "fingers down, natural: wheel away from the user, got {wheel}");
 
-        let mut p = pad(TrackpadConfig { natural_scroll: false, ..Default::default() });
+        let mut p = pad(TrackpadConfig { natural_scroll: false, ..base() });
         let (wheel, _) = scrolls(&two_finger_drag(&mut p, (0.0, 2.0), 30));
         assert!(wheel < 0, "{wheel}");
 
-        let mut p = pad(TrackpadConfig::default());
+        let mut p = pad(base());
         let (wheel, pan) = scrolls(&two_finger_drag(&mut p, (2.0, 0.0), 30));
         assert_eq!(wheel, 0);
         assert!(pan < 0, "fingers right, natural: pan left, got {pan}");
@@ -612,7 +618,7 @@ mod tests {
 
     #[test]
     fn a_second_finger_turns_pointing_into_scrolling() {
-        let mut p = pad(TrackpadConfig::default());
+        let mut p = pad(base());
         p.touch(1, Began, 0.0, 0.0, 0);
         p.touch(1, Moved, 30.0, 0.0, 10);
         p.touch(1, Moved, 40.0, 0.0, 20);
@@ -635,7 +641,7 @@ mod tests {
 
     #[test]
     fn double_tap_is_a_double_click() {
-        let mut p = pad(TrackpadConfig::default());
+        let mut p = pad(base());
         tap(&mut p, 1, 0);
         tap(&mut p, 2, 150);
         assert_eq!(drain(&mut p), [down(L), up(L), down(L), up(L)]);
@@ -646,7 +652,7 @@ mod tests {
 
     #[test]
     fn double_tap_and_hold_drags() {
-        let mut p = pad(TrackpadConfig::default());
+        let mut p = pad(base());
         tap(&mut p, 1, 0);
         p.touch(2, Began, 100.0, 100.0, 150);
         assert_eq!(drain(&mut p), [down(L)], "the button goes down with the second touch");
@@ -666,7 +672,7 @@ mod tests {
 
     #[test]
     fn a_late_second_touch_is_a_new_gesture() {
-        let mut p = pad(TrackpadConfig::default());
+        let mut p = pad(base());
         tap(&mut p, 1, 0);
         // No tick came in time: the click goes out first, then this touch
         // moves the pointer without a button.
@@ -679,7 +685,7 @@ mod tests {
 
     #[test]
     fn drag_lock_holds_until_a_tap() {
-        let mut p = pad(TrackpadConfig { drag_lock: true, ..Default::default() });
+        let mut p = pad(TrackpadConfig { drag_lock: true, ..base() });
         tap(&mut p, 1, 0);
         stroke(&mut p, 2, 100, 200, 3, (12.0, 0.0));
         assert_eq!(drain(&mut p)[0], down(L));
@@ -700,18 +706,18 @@ mod tests {
 
     #[test]
     fn turning_drag_lock_off_lets_go() {
-        let mut p = pad(TrackpadConfig { drag_lock: true, ..Default::default() });
+        let mut p = pad(TrackpadConfig { drag_lock: true, ..base() });
         tap(&mut p, 1, 0);
         stroke(&mut p, 2, 100, 200, 3, (12.0, 0.0));
         drain(&mut p);
-        p.set_config(TrackpadConfig::default());
+        p.set_config(base());
         assert_eq!(drain(&mut p), [up(L)]);
         assert!(!p.drag_locked());
     }
 
     #[test]
     fn release_lets_go_mid_drag() {
-        let mut p = pad(TrackpadConfig::default());
+        let mut p = pad(base());
         tap(&mut p, 1, 0);
         p.touch(2, Began, 100.0, 100.0, 100);
         p.touch(2, Moved, 130.0, 100.0, 110);

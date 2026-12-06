@@ -222,7 +222,8 @@ Held mouse buttons, sticky modifiers and running jobs show as chips, each with a
 2. **Control** (once the session is active):
    - **Trackpad:** 1 finger moves; tap = left click; 2-finger tap = right click; 2-finger drag =
      scroll; double-tap-hold = drag. A drag-lock toggle shows as a chip. Pointer speed is a
-     setting.
+     setting (More → Pointer speed, one for all receivers). Going back by a swipe is off on this
+     screen, since a swipe to the right moves the pointer; the back button still goes back.
    - **Keyboard:** a hidden text input with autocorrect, smart quotes and smart dashes off. Text is
      typed through the target layout, chosen per receiver (More → Target's keyboard layout): one
      character is one key press (`key_stroke`), anything longer (a paste, dictation, a swiped word)

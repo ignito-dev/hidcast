@@ -76,6 +76,16 @@ final class AddReceiverUITests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["Caps Lock on"].firstMatch.exists)
         XCTAssertTrue(app.buttons["Ctrl+Alt+Del"].isEnabled)
 
+        // A swipe to the right moves the pointer: from the screen's edge or
+        // from the middle, it must not go back to the list.
+        for from in [0.0, 0.3] {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: from, dy: 0.5))
+            start.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)))
+            sleep(1)
+            XCTAssertTrue(app.staticTexts["Controlling Demo PC"].exists, "a swipe from \(from) went back")
+            XCTAssertFalse(app.buttons["Add a receiver"].exists)
+        }
+
         app.buttons["More keys"].tap()
         XCTAssertTrue(app.navigationBars["Send keys"].waitForExistence(timeout: 5))
         let shot = XCTAttachment(screenshot: app.screenshot())
