@@ -5,9 +5,8 @@ holding a receiver's PSK. The dongle and protocol don't change. Android isn't pl
 shared Rust core is shaped so a Kotlin app can reuse it.
 
 **Decisions:** shared Rust core through UniFFI, BLE in Swift (CoreBluetooth, not btleplug), and
-pairing by a QR code plus a typed code that carry **only the key** (dev_id, PSK, name). The QR
-and its code are a sealed copy of the receiver's current key: they work until the receiver gets
-a new key, not just once (§2). Settings and macros are set up on the phone.
+pairing by a QR code that carries **only the key** (dev_id, PSK, name). The QR code is a copy of
+the receiver's current key: it works until the receiver gets a new key, not just once (§2). Settings and macros are set up on the phone.
 
 **Built so far:** `hidcast-core` and `hidcast-ffi` (the driver, the pairing codec, advert
 matching), the Swift package `ios/HIDCastCore` around the generated bindings, and
@@ -19,8 +18,8 @@ bar, the soft keys and the lock lights (`ios/HIDCast/ControlView.swift`, `Keyboa
 M2 has driven a Mac from an iPhone 17 Pro through the MDK dongle (6 December 2026: trackpad,
 keyboard, key bar, soft keys, lock lights, the dongle's blue light); a Windows target is still to
 be checked. For M3, the desktop makes invites (**Pair a phone…** and `hidcast receivers share`,
-§2) and the phone's Add a receiver scans one, takes the code and saves the key
-(`ios/HIDCast/AddReceiverView.swift`); a real phone has not yet scanned a real screen. After
+§2) and the phone's Add a receiver scans one and saves the key
+(`ios/HIDCast/AddReceiverView.swift`). After
 that: the rest of the screens (§3).
 
 ## 1. Architecture
@@ -144,57 +143,52 @@ awake (up to 6 s), and the buttons are off while nothing can be sent. That logic
 
 ## 2. Pairing (QR) and security
 
-**What pairing is.** An invite (QR plus code) is a sealed copy of the receiver's current key,
-the long-lived one in its key page. `create_invite` draws a random code and salt and encrypts
-the key under them; `open_invite` is a pure function of the QR text and the code. Nothing is
-redeemed, counted or expired, on the phone, the desktop or the receiver. A saved QR together
-with its code recovers that key again at any time, until the receiver is given a new key
-(desktop **Replace key…**). The UI has to say so wherever it shows an invite.
+**What pairing is.** An invite is a QR code that holds a copy of the receiver's current key,
+the long-lived one in its key page, in the clear. Whoever scans or photographs it has that key,
+until the receiver is given a new one (desktop **Replace key…**). Nothing is redeemed, counted
+or expired, on the phone, the desktop or the receiver. The UI says so wherever it shows an
+invite, and takes it off the screen again.
 
-**Payload.** The format is defined in `crates/hidcast-core/src/pairing.rs` (module docs, `seal`
-and `open_with`) and pinned byte for byte by `STANDARD_VECTOR` and the `standard_cost_vector`
-test there. This is a summary of it, not a second definition. `HIDCAST1:` is followed by
-Crockford base32 (uppercase, so the QR uses alphanumeric mode) of:
+**No typed code (the owner's decision, 6 December 2026).** The first design sealed the key under
+an 8-character code shown after the QR code, so that one photo or screenshot of the QR code was
+useless. It was built (`HIDCAST1:`), tried, and dropped the same day as one step too many; it was
+never released. What that gives up: a QR code caught by a camera, a screen share or a screenshot
+is now enough to control the target. What limits it: the QR code shows only when asked for, the
+dialog closes itself after 5 minutes, the terminal clears it, and **Replace key…** ends every
+copy.
+
+**Payload.** The format is defined in `crates/hidcast-core/src/pairing.rs` and pinned byte for
+byte by `VECTOR` there, which was checked against an independent implementation. This is a
+summary of it, not a second definition. `HIDCAST2:` is followed by Crockford base32 (uppercase,
+so the QR uses alphanumeric mode) of:
 
 ```
-envelope = ver(1)=1 ‖ salt(16) ‖ ChaCha20-Poly1305_k(nonce=0, aad="hidcast pair v1", body) ‖ tag(16)
-body     = dev_id (8 bytes, little endian) ‖ psk(32) ‖ name_len(1) ‖ name (UTF-8, ≤ 32 bytes)
-k        = Argon2id(code, salt, m=64 MiB, t=3, p=1)
+body  = dev_id (8 bytes, little endian) ‖ psk(32) ‖ name_len(1) ‖ name (UTF-8, ≤ 32 bytes)
+check = SHA-256("hidcast pair v2" ‖ body)[..4]
 ```
 
-The body is fixed-layout bytes, not postcard. The envelope is 74 bytes plus the name, so at most
-106, roughly a version 8 QR. A zero nonce is safe because each salt gives a new key. Scanning
-happens only inside the app: there's no URL scheme, so the system Camera and other scanners
-never handle it.
+At most 133 characters, a version 6 QR code. The check tells a damaged or cut-off text from a
+good one; it is not a secret. Scanning happens only inside the app: there's no URL scheme, so
+the system Camera and other scanners never handle it. A text that starts `HIDCAST<n>:` with
+another number is reported as another version of HIDCast.
 
-**The code is 8 Crockford base32 characters (40 bits), shown as `XXXX-XXXX` and case-insensitive.**
-
-- **Why not 6 digits:** someone with a photo of the QR can guess offline. 10⁶ Argon2 guesses at
-  about 10⁴ guesses/s on a GPU rig takes about 2 minutes.
-- **Why 8 characters is enough:** 2⁴⁰ at the same rate takes about 3.5 years for half the space.
-  Typing it takes about 5 seconds.
-- **Why two steps:** a code shown next to the QR protects nothing. The desktop dialog is to show
-  the **QR first; "Next" hides it and shows the code**. A single screenshot, screen share or CCTV
-  frame never holds both.
-
-**Desktop (built; no phone has scanned one yet).** The codec is `hidcast-core::pairing`, so the
-desktop and the phone share one implementation and one test vector.
+**Desktop (built).** The codec is `hidcast-core::pairing`, so the desktop and the phone share
+one implementation and one test vector.
 
 - Settings → Receiver has **"Pair a phone…"** (`gui/pairing.rs`), which works without the dongle
-  plugged in. It shows the QR code with "Anyone with this QR code and the code that follows it
-  can control <receiver>, until its receiver is given a new key"; **Next** takes the QR code off
-  the screen and shows the code. It closes itself after 5 minutes. Closing the dialog only takes
-  the invite off the screen: a copy that was photographed or saved stays valid.
+  plugged in. It shows the QR code with "This QR code is the key: anyone who scans or
+  photographs it can control <receiver>, until its receiver is given a new key." It closes
+  itself after 5 minutes. Closing the dialog only takes the invite off the screen: a copy that
+  was photographed or saved stays valid.
 - `hidcast receivers share <name>` prints a half-block QR code, black on white whatever the
-  terminal's colours, waits for Enter, clears the screen and its scrollback, prints the code,
-  and clears again after another Enter. It refuses to run outside a terminal.
-- The QR grid comes from the `qrcode` crate (`qr.rs`); uppercase text keeps it in alphanumeric
-  mode, version 8 at the most.
+  terminal's colours, waits for Enter, and clears the screen and its scrollback. It refuses to
+  run outside a terminal.
+- The QR grid comes from the `qrcode` crate (`qr.rs`).
 
 **Phone:**
 
-- VisionKit's `DataScannerViewController` scans the QR. The user enters the code, Rust decodes it
-  (about 0.3 s), and the user confirms the name.
+- VisionKit's `DataScannerViewController` scans the QR code, Rust reads it, and the user
+  confirms the name.
 - The PSK goes in the Keychain: service `hidcast.psk`, account = dev_id hex,
   `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, not synchronizable, so it never reaches iCloud.
 - Settings that aren't secret (layout, target-OS override, typing speed, phone

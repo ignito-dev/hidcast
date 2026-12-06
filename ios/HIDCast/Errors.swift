@@ -8,10 +8,8 @@ extension HidcastError {
         case .InvalidKey: "A receiver key is 64 letters and digits."
         case .NotActive: "The receiver isn't connected."
         case .NotAnInvite: "This QR code isn't a HIDCast pairing code."
-        case .UnsupportedInvite: "This pairing code needs a newer version of HIDCast on this phone."
-        case .BadCode: "The code is 8 letters and digits, like K7QM-3XRA."
-        case .WrongCode: "The code doesn't match the QR code. Check it and try again."
-        case .DamagedInvite: "The QR code is damaged. Show a new one on the computer."
+        case .UnsupportedInvite: "This pairing QR code is for another version of HIDCast. Update HIDCast on the phone and on the computer."
+        case .DamagedInvite: "The QR code couldn't be read whole. Show it again on the computer."
         case let .Layout(message), let .Macro(message), let .Internal(message): Self.sentence(message)
         }
     }

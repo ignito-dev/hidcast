@@ -231,10 +231,6 @@ pub enum HidcastError {
     NotActive,
     NotAnInvite,
     UnsupportedInvite { version: u8 },
-    /// The code isn't 8 letters and digits.
-    BadCode,
-    /// The code doesn't open this invite (mistyped, or the wrong QR).
-    WrongCode,
     DamagedInvite,
     Internal { message: String },
 }
@@ -247,8 +243,6 @@ impl std::fmt::Display for HidcastError {
             Self::NotActive => f.write_str("not connected to the receiver"),
             Self::NotAnInvite => pairing::PairingError::NotAnInvite.fmt(f),
             Self::UnsupportedInvite { version } => pairing::PairingError::UnsupportedVersion(*version).fmt(f),
-            Self::BadCode => pairing::PairingError::BadCode.fmt(f),
-            Self::WrongCode => pairing::PairingError::WrongCode.fmt(f),
             Self::DamagedInvite => pairing::PairingError::Malformed.fmt(f),
         }
     }
@@ -270,10 +264,7 @@ impl From<pairing::PairingError> for HidcastError {
         match e {
             P::NotAnInvite => Self::NotAnInvite,
             P::UnsupportedVersion(version) => Self::UnsupportedInvite { version },
-            P::BadCode => Self::BadCode,
-            P::WrongCode => Self::WrongCode,
             P::Malformed => Self::DamagedInvite,
-            P::Rng(m) | P::Kdf(m) => Self::Internal { message: m },
         }
     }
 }
@@ -742,12 +733,6 @@ impl HidcastTrackpad {
 
 // ---------------------------------------------------------------- pairing ---
 
-#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
-pub struct Invite {
-    pub qr_text: String,
-    pub code: String,
-}
-
 #[derive(uniffi::Record, Clone, PartialEq, Eq)]
 pub struct SharedReceiver {
     pub dev_id: u64,
@@ -762,32 +747,24 @@ impl std::fmt::Debug for SharedReceiver {
     }
 }
 
-/// Desktop side: an invite for one receiver.
+/// The QR text of an invite for one receiver. It is the key, in the clear.
 #[uniffi::export]
-pub fn create_invite(dev_id: u64, psk: Vec<u8>, name: String) -> Result<Invite, HidcastError> {
-    let i = pairing::create_invite(dev_id, &self::psk(&psk)?, &name)?;
-    Ok(Invite { qr_text: i.qr_text, code: i.code })
+pub fn create_invite(dev_id: u64, psk: Vec<u8>, name: String) -> Result<String, HidcastError> {
+    Ok(pairing::create_invite(dev_id, &self::psk(&psk)?, &name))
 }
 
-/// Phone side: open a scanned invite with the typed code. Takes about a
-/// third of a second; call it off the main thread.
+/// Phone side: read a scanned invite.
 #[uniffi::export]
-pub fn open_invite(qr_text: String, code: String) -> Result<SharedReceiver, HidcastError> {
-    let r = pairing::open_invite(&qr_text, &code)?;
+pub fn open_invite(qr_text: String) -> Result<SharedReceiver, HidcastError> {
+    let r = pairing::open_invite(&qr_text)?;
     Ok(SharedReceiver { dev_id: r.dev_id, psk: r.psk.to_vec(), name: r.name })
 }
 
-/// Is this scanned text a HIDCast invite (before asking for the code)?
+/// Is this scanned text a HIDCast invite at all, of any version?
+/// (`open_invite` then says what is wrong with one.)
 #[uniffi::export]
 pub fn is_invite(qr_text: String) -> bool {
     pairing::is_invite(&qr_text)
-}
-
-/// The code as the core reads it (`XXXXXXXX`), or `BadCode`, for live
-/// validation while the user types.
-#[uniffi::export]
-pub fn normalise_code(code: String) -> Result<String, HidcastError> {
-    Ok(pairing::normalise_code(&code)?)
 }
 
 // -------------------------------------------------------------- bluetooth ---
@@ -843,11 +820,13 @@ mod tests {
 
     #[test]
     fn invite_roundtrip_through_the_ffi_types() {
-        let i = create_invite(7, vec![1; 32], "Bench".into()).unwrap();
-        assert!(is_invite(i.qr_text.clone()));
-        let r = open_invite(i.qr_text.clone(), i.code.to_lowercase()).unwrap();
+        let qr = create_invite(7, vec![1; 32], "Bench".into()).unwrap();
+        assert!(is_invite(qr.clone()));
+        let r = open_invite(qr.clone()).unwrap();
         assert_eq!((r.dev_id, r.psk, r.name.as_str()), (7, vec![1; 32], "Bench"));
-        assert_eq!(open_invite(i.qr_text, "0000-0000".into()).unwrap_err(), HidcastError::WrongCode);
+        assert_eq!(open_invite(qr[..qr.len() - 1].to_string()).unwrap_err(), HidcastError::DamagedInvite);
+        assert_eq!(open_invite("https://example.com".into()).unwrap_err(), HidcastError::NotAnInvite);
+        assert_eq!(create_invite(7, vec![1; 31], "Bench".into()).unwrap_err(), HidcastError::InvalidKey);
     }
 
     /// The phone app carries the workspace's version (CLAUDE.md).

@@ -471,15 +471,12 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             with_os(&mut s, Some(TargetOs::Bios), None);
             s.usb = Some(hidcast_proto::msg::DeviceStatus { usb_configured: true, usb_suspended: false, boot_protocol: true });
         }
-        // "Pair a phone": the canned invite opens with the code 7K3M-9QXA.
-        "pair-making" | "pair-qr" | "pair-code" | "pair-failed" => {
-            use crate::controller::{InviteView, PairingView};
-            let invite = match phase {
-                "pair-making" => None,
-                "pair-failed" => Some(Err("random number generator failed".into())),
-                _ => Some(Ok(InviteView { qr_text: DEMO_INVITE.into(), code: "7K3M-9QXA".into() })),
-            };
-            s.pairing = Some(PairingView { dev_id: s.target_dev_id.unwrap_or_default(), name: s.target.clone().unwrap_or_default(), invite });
+        // "Pair a phone", with an invite for a made-up key.
+        "pair-qr" => {
+            use crate::controller::{InviteText, PairingView};
+            let (dev_id, name) = (s.target_dev_id.unwrap_or_default(), s.target.clone().unwrap_or_default());
+            let invite = InviteText(hidcast_core::pairing::create_invite(dev_id, &[0x11; 32], &name));
+            s.pairing = Some(PairingView { dev_id, name, invite });
         }
         "settings-backup" => s.key_store.backup_result = Some(Ok("Added 2 receivers. 1 receiver was already saved here.".into())),
         "settings-target" => with_os(&mut s, Some(TargetOs::Windows), None),
@@ -522,9 +519,6 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
     }
     s
 }
-
-/// A QR text of an invite's usual length (shots only; it opens to nothing).
-const DEMO_INVITE: &str = "HIDCAST1:04A8N3QZ7M2KX9R5TB6WJ1CVD0PYE4HG8F3S7N2M6K9Q5XR1TB4WJ8CVD0PYE3HG7FA2S6N9M5K1Q4XR8TB3WJ7CVD0PYE2HG6F5S9N1M4K8Q3XR7TB2WJ6CVD0PYEHG5F4S8N";
 
 /// The canned macro library (the editor shots): a login macro first.
 fn demo_library() -> Vec<crate::controller::Macro> {
