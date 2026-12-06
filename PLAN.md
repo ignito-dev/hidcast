@@ -78,6 +78,11 @@ window's receiver panel and in `hidcast devices` / `hidcast flash`:
 3. The host keeps the PSK in `keys.json` in its config folder, readable by the user only, or in
    the OS keychain when the user chooses that (`hidcast-app/src/store.rs`). Name, board, layout
    and the other per-receiver settings are in `receivers.toml`.
+   A **key backup** carries them to another computer: every saved receiver, key and settings,
+   as JSON in one file sealed with a password (`hidcast_core::backup`: Argon2id with the cost
+   in the header, ChaCha20-Poly1305; `hidcast-app/src/backup.rs` for the contents). Loading one
+   only adds receivers the computer doesn't have; it never changes a saved one. Nothing limits
+   how long a backup stays good: its keys are the receivers' own.
 4. The running firmware only reads the key page. No USB or Bluetooth command writes it; a new key
    takes a write from the bootloader. That way malware on the target PC can't swap the key.
 5. **Readout protection of the debug port is not enabled.** The firmware does not set APPROTECT

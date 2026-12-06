@@ -104,6 +104,9 @@ pub const PHASES: &[&str] = &[
     "usb-crash",
     "usb-dev-firmware",
     "settings-keys",
+    "keys-save",
+    "keys-load",
+    "settings-backup",
     "released-windows",
     "released-mac",
     "released-bios",
@@ -145,7 +148,7 @@ pub const USB_STATES: &[&str] = &["usb-known", "usb-known-update", "usb-flashing
 /// Receiver-view states: also rendered tall (`<phase>-tall-<tag>.png`) so
 /// the whole body shows.
 fn also_tall(phase: &str) -> bool {
-    phase.starts_with("usb-") || matches!(phase, "send-keys-recent" | "type-text-sending" | "more")
+    phase.starts_with("usb-") || matches!(phase, "send-keys-recent" | "type-text-sending" | "more" | "settings-backup")
 }
 
 /// One render: (name, "Send keys" top or the receiver view's body line, header ink (y, x), scale).
@@ -261,6 +264,9 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
                 "macro-step-edit" => Some("macro-step-edit"),
                 "type-text" => Some("type-text"),
                 "settings-keys" => Some("settings-keys"),
+                "keys-save" => Some("keys-save"),
+                "keys-load" => Some("keys-load"),
+                "settings-backup" => Some("settings"),
                 "receivers" => Some("receivers"),
                 _ => None,
             };

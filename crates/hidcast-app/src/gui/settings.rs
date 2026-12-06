@@ -1,11 +1,17 @@
 //! The settings sheet: the hotkey (presets or a recorded shortcut), sounds,
 //! opening at login, the selected receiver's keyboard, target computer and
-//! ⌘/Ctrl swap, where keys are kept, the key history, the log folder.
+//! ⌘/Ctrl swap, where keys are kept, a backup of the keys, the key history,
+//! the log folder.
 //!
 //! The sheet's content is rebuilt from the view's live state on every
 //! frame, so a change (from here or the controller) shows at once.
 
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::switch::Switch;
@@ -17,7 +23,7 @@ use super::app::{HidcastView, Mode, target_settings};
 use super::theme::{self, Palette, size};
 use super::widgets::{self, CapOn, CapSize, keycaps};
 use crate::controller::editing::{self, HOTKEY_PRESETS, Mods};
-use crate::controller::{KeyBackend, UiCommand, UiState, copy};
+use crate::controller::{KeyBackend, Password, UiCommand, UiState, copy};
 use hidcast_capture::HotkeyConfig;
 
 /// The sheet's height outside its scrolling body: window margins, padding,
@@ -191,7 +197,11 @@ impl HidcastView {
         }
 
         // --- Keys.
-        col = col.child(widgets::hairline(p)).child(section("Where keys are kept")).child(self.key_store_rows(&s, p, cx));
+        col = col
+            .child(widgets::hairline(p))
+            .child(section("Where keys are kept"))
+            .child(self.key_store_rows(&s, p, cx))
+            .child(self.backup_rows(&s, p, cx));
 
         // --- History and logs.
         let cmd = self.cmd.clone();
@@ -323,6 +333,180 @@ impl HidcastView {
             .child(opt("ks-keychain", "System keychain", KeyBackend::Keychain))
             .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(if ks.busy { "Moving keys…".to_string() } else { ks.detail.clone() }))
     }
+}
+
+/// Label and field of a password dialog.
+fn password_row(label: &'static str, input: &Entity<InputState>, p: &Palette) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .child(div().w(px(110.)).flex_none().text_color(p.muted).child(label))
+        .child(div().flex_1().min_w_0().child(Input::new(input).aria_label(label)))
+}
+
+impl HidcastView {
+    /// "Backup of your keys": save every receiver to a password-protected
+    /// file, or load one. Loading is offered with nothing saved too: that
+    /// is the new computer.
+    fn backup_rows(&self, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let ks = &s.key_store;
+        let off = ks.busy || ks.backup_busy;
+        let view = cx.entity().downgrade();
+        let save = Button::new("keys-save").outline().small().label("Save a backup…").disabled(off || s.receivers.is_empty()).on_click(move |_, window, cx| {
+            let _ = view.update(cx, |this, cx| this.open_save_backup(window, cx));
+        });
+        let view = cx.entity().downgrade();
+        let load = Button::new("keys-load").outline().small().label("Load a backup…").disabled(off).on_click(move |_, window, cx| {
+            let _ = view.update(cx, |this, cx| this.pick_backup(window, cx));
+        });
+        let result = |icon: IconName, color: Hsla, text: String| {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(div().pt(px(1.)).child(Icon::new(icon).size(px(15.)).text_color(color)))
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .mt(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .min_h(px(32.))
+                    .child(div().child("Backup of your keys"))
+                    .child(div().flex().gap(px(8.)).child(save).child(load)),
+            )
+            .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(copy::BACKUP_WHAT))
+            .when(ks.backup_busy, |d| d.child(div().text_size(px(size::SMALL)).text_color(p.muted).child("Working…")))
+            .when_some(ks.backup_result.clone().filter(|_| !ks.backup_busy), |d, r| {
+                d.child(match r {
+                    Ok(m) => result(IconName::CircleCheck, theme::green(), m),
+                    Err(e) => result(IconName::CircleAlert, theme::red(), e),
+                })
+            })
+    }
+
+    /// Ask for the backup's password (twice), then where to save it.
+    pub(super) fn open_save_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let p = Palette::get(cx);
+        let n = self.state.receivers.len();
+        let first = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let again = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let problem: Rc<Cell<Option<&'static str>>> = Rc::default();
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (a, b, pr, v) = (first.clone(), again.clone(), problem.clone(), view.clone());
+            dialog
+                .w(px(440.))
+                .bg(p.raised)
+                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("Save a backup of your keys"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(div().child(copy::backup_holds(n)))
+                        .child(div().text_color(p.muted).child(copy::BACKUP_WARNING))
+                        .child(password_row("Password", &first, &p))
+                        .child(password_row("Again", &again, &p))
+                        .when_some(problem.get(), |d, e| d.child(div().text_color(theme::red()).child(e))),
+                )
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(Button::new("backup-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("backup-go").primary().label("Choose where to save…").on_click(move |_, window, cx| {
+                            let (x, y) = (a.read(cx).value().to_string(), b.read(cx).value().to_string());
+                            if let Some(e) = copy::backup_password_problem(&x, &y) {
+                                pr.set(Some(e));
+                                window.refresh();
+                                return;
+                            }
+                            window.close_dialog(cx);
+                            let _ = v.update(cx, |this, cx| this.save_backup(Password(x), window, cx));
+                        })),
+                )
+        });
+    }
+
+    /// The save panel, then the backup itself.
+    fn save_backup(&mut self, password: Password, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = directories::UserDirs::new()
+            .map(|u| u.document_dir().unwrap_or(u.home_dir()).to_path_buf())
+            .unwrap_or_default();
+        let rx = cx.prompt_for_new_path(&dir, Some(&format!("HIDCast keys.{}", hidcast_core::backup::EXTENSION)));
+        let cmd = self.cmd.clone();
+        cx.spawn_in(window, async move |_, _| {
+            if let Ok(Ok(Some(mut path))) = rx.await {
+                if path.extension().is_none() {
+                    path.set_extension(hidcast_core::backup::EXTENSION);
+                }
+                cmd.send(UiCommand::ExportKeys { path, password });
+            }
+        })
+        .detach();
+    }
+
+    /// Choose a backup file, then ask for its password.
+    fn pick_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Load".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, window, cx| this.open_load_backup(path, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn open_load_backup(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let p = Palette::get(cx);
+        let name = file_name(&path);
+        let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let cmd = self.cmd.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (c, i, path) = (cmd.clone(), input.clone(), path.clone());
+            dialog
+                .w(px(440.))
+                .bg(p.raised)
+                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("Load a backup of keys"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(div().child(format!("From “{name}”.")))
+                        .child(div().text_color(p.muted).child(copy::BACKUP_LOAD_WHAT))
+                        .child(password_row("Password", &input, &p)),
+                )
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(Button::new("load-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("load-go").primary().label("Load keys").on_click(move |_, window, cx| {
+                            c.send(UiCommand::ImportKeys { path: path.clone(), password: Password(i.read(cx).value().to_string()) });
+                            window.close_dialog(cx);
+                        })),
+                )
+        });
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
 }
 
 /// Settings opened from canned states start a recording at once

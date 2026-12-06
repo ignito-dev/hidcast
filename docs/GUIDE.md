@@ -166,7 +166,8 @@ or `hidcast flash --update`).
 - **Settings** (the gear): the take-control hotkey (pick a preset, or record your own
   combination), sounds, open HIDCast at login, and for the selected receiver its keyboard
   layout, target computer (automatic, Windows, Mac or Linux) and the ⌘/Ctrl swap. Also where
-  keys are kept and a button that opens the log folder. **Saved receivers → Manage…** lists
+  keys are kept, a password-protected backup of them (see [Security](#security-in-short)), and
+  a button that opens the log folder. **Saved receivers → Manage…** lists
   every receiver saved on this computer with a **Forget…** button each, which deletes that
   receiver's key from this computer, also when the receiver isn't selected or plugged in here:
   the way to clear out the ones you no longer have.
@@ -331,6 +332,14 @@ the measured error.
     the app warns when it bundles one.
 - `hidcast flash --dry-run` output that includes a key is created readable by you only (0600);
   delete it after use.
+- **A key backup is as good as the keys in it.** Settings → **Backup of your keys → Save a
+  backup…** (or `hidcast receivers export FILE`) writes every saved receiver, key and settings,
+  to one file sealed with a password of at least 8 characters (Argon2id, ChaCha20-Poly1305).
+  **Load a backup…** (`hidcast receivers import FILE`) on another computer adds the receivers
+  it doesn't have yet and leaves the ones saved there as they are. Whoever has the file can try
+  passwords for as long as they like, and the keys stay valid until each receiver is given a
+  new one (**Replace key…**), so pick a long password and keep the file somewhere safe. A
+  forgotten password can't be recovered.
 - No forward secrecy: anyone who obtains the key could decrypt recorded traffic.
 
 Details are in PLAN.md §4.

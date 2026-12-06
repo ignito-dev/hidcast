@@ -686,7 +686,7 @@ impl ReceiverSource for StoreReceivers {
                 backend: Some(controller::KeyBackend::File),
                 switchable: false,
                 detail: format!("{} (--keystore-file)", f.display()),
-                busy: false,
+                ..Default::default()
             };
         }
         let kind = Settings::load(&dir).map(|s| s.key_store).unwrap_or_default();
@@ -700,7 +700,7 @@ impl ReceiverSource for StoreReceivers {
                 KeyStoreKind::File => format!("{}, readable only by you", dir.join("keys.json").display()),
                 KeyStoreKind::Keychain => "The system keychain may ask for your password.".into(),
             },
-            busy: false,
+            ..Default::default()
         }
     }
     fn set_key_store(&self, to: controller::KeyBackend) -> Result<usize, String> {
@@ -712,6 +712,12 @@ impl ReceiverSource for StoreReceivers {
             controller::KeyBackend::Keychain => crate::store::KeyStoreKind::Keychain,
         };
         self.config_dir().and_then(|d| crate::store::switch_key_store(&d, kind)).map_err(|e| format!("{e:#}"))
+    }
+    fn export_keys(&self, path: &std::path::Path, password: &str) -> Result<usize, String> {
+        self.with(|s| crate::backup::export_to(s, path, password))
+    }
+    fn import_keys(&self, path: &std::path::Path, password: &str) -> Result<String, String> {
+        self.with(|s| crate::backup::import_from(s, path, password).map(|r| r.sentence()))
     }
 }
 

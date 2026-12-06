@@ -761,7 +761,7 @@ impl ReceiverSource for MemStore {
         Ok(())
     }
     fn key_store(&self) -> KeyStoreView {
-        KeyStoreView { backend: *self.backend.lock().unwrap(), switchable: true, detail: "memory".into(), busy: false }
+        KeyStoreView { backend: *self.backend.lock().unwrap(), switchable: true, detail: "memory".into(), ..Default::default() }
     }
     fn set_key_store(&self, to: KeyBackend) -> Result<usize, String> {
         if self.fail_switch.load(Ordering::SeqCst) {
@@ -1569,6 +1569,25 @@ fn key_store_switching() {
     let s = wait(&r.h, "error", |s| s.last_error.is_some() && !s.key_store.busy);
     assert_eq!(s.key_store.backend, Some(KeyBackend::Keychain), "unchanged on failure");
     assert!(s.last_error.unwrap().contains("keychain locked"));
+}
+
+/// A key backup's outcome goes to the settings, next to its buttons, and
+/// not to the window's error line; its password never shows in a log.
+#[test]
+fn key_backup_reports_where_it_was_started() {
+    let r = local_rig(MemStore::with(vec![bench1()]), FakeUsb::new());
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    let cmd = UiCommand::ImportKeys { path: "keys.hidcastkeys".into(), password: Password("hunter22222".into()) };
+    assert!(!format!("{cmd:?}").contains("hunter"), "{cmd:?}");
+    r.h.send(cmd);
+    let s = wait(&r.h, "result", |s| s.key_store.backup_result.is_some());
+    assert!(!s.key_store.backup_busy);
+    // This test's receiver list can't be written to.
+    assert_eq!(s.key_store.backup_result, Some(Err("Not loaded: the receiver list is read-only here.".into())));
+    assert_eq!(s.last_error, None);
+    r.h.send(UiCommand::ExportKeys { path: "keys.hidcastkeys".into(), password: Password("hunter22222".into()) });
+    let s = wait(&r.h, "second result", |s| matches!(&s.key_store.backup_result, Some(Err(e)) if e.starts_with("Not saved")));
+    assert!(!s.key_store.backup_busy);
 }
 
 #[test]

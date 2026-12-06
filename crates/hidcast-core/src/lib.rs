@@ -18,6 +18,7 @@
 //! No async runtime and no I/O: the same code runs under Swift, Kotlin and
 //! the desktop's tests.
 
+pub mod backup;
 pub mod driver;
 pub mod pairing;
 pub mod target;

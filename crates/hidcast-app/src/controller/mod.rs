@@ -117,6 +117,22 @@ pub struct KeyStoreView {
     pub detail: String,
     /// A switch is in progress.
     pub busy: bool,
+    /// A key backup is being written or read.
+    pub backup_busy: bool,
+    /// How the last backup or load went, for the settings to show next to
+    /// the buttons that started it.
+    pub backup_result: Option<Result<String, String>>,
+}
+
+/// A password on its way from the window to the key backup. Commands are
+/// `Debug`, and a password must never reach a log through one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Password(pub String);
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(…)")
+    }
 }
 
 /// The known receivers (the key store on desktop). The write methods
@@ -151,6 +167,16 @@ pub trait ReceiverSource: Send + Sync + 'static {
     }
     /// Move every key to `to`. Returns how many moved.
     fn set_key_store(&self, _to: KeyBackend) -> Result<usize, String> {
+        Err(READ_ONLY.into())
+    }
+    /// Write every saved receiver, key and settings, to a backup file
+    /// sealed with `password`. Returns how many receivers it holds.
+    fn export_keys(&self, _path: &std::path::Path, _password: &str) -> Result<usize, String> {
+        Err(READ_ONLY.into())
+    }
+    /// Add the receivers of a backup file that aren't saved here yet; those
+    /// that are stay as they are. Returns what happened, as a sentence.
+    fn import_keys(&self, _path: &std::path::Path, _password: &str) -> Result<String, String> {
         Err(READ_ONLY.into())
     }
 }
@@ -597,6 +623,10 @@ pub enum UiCommand {
     DismissLocalJob,
     /// Move the keys to the other backend.
     SetKeyStore(KeyBackend),
+    /// Write a password-protected backup of every saved receiver.
+    ExportKeys { path: std::path::PathBuf, password: Password },
+    /// Add the receivers of a backup file that aren't saved here yet.
+    ImportKeys { path: std::path::PathBuf, password: Password },
     /// A receiver's "Target computer" (`None` = automatic).
     SetTargetOs { dev_id: u64, os: Option<TargetOs> },
     /// A receiver's "Swap ⌘ and Ctrl".
@@ -908,6 +938,8 @@ enum Job {
     LocalStep(u64, local::JobStep),
     LocalDone(u64, Result<String, String>),
     KeyStoreSwitched(Result<usize, String>),
+    KeysExported(Result<(usize, String), String>),
+    KeysImported(Result<String, String>),
 }
 
 /// Why a typing job, macro or chord ended before it was done.
@@ -1055,6 +1087,23 @@ impl Core {
         self.quit().await;
     }
 
+    /// The keys are being moved, backed up or loaded: one thing at a time.
+    /// (The settings switch their buttons off meanwhile.)
+    fn keys_busy(&self) -> bool {
+        self.s.key_store.busy || self.s.key_store.backup_busy
+    }
+
+    /// A backup or load ended: the settings show the result where it was
+    /// started, so it is not a window-wide error.
+    fn backup_done(&mut self, r: Result<String, String>) {
+        match &r {
+            Ok(m) => log::info!("key backup: {m}"),
+            Err(e) => log::warn!("key backup: {e}"),
+        }
+        self.s.key_store.backup_busy = false;
+        self.s.key_store.backup_result = Some(r);
+    }
+
     fn notice(&self, text: impl Into<String>) {
         let text = text.into();
         log::info!("{text}");
@@ -1111,7 +1160,12 @@ impl Core {
             Ok(r) => self.receivers = r,
             Err(e) => self.warn(format!("can't read the receiver list: {e}")),
         }
-        self.s.key_store = KeyStoreView { busy: self.s.key_store.busy, ..self.receivers_src.key_store() };
+        self.s.key_store = KeyStoreView {
+            busy: self.s.key_store.busy,
+            backup_busy: self.s.key_store.backup_busy,
+            backup_result: self.s.key_store.backup_result.clone(),
+            ..self.receivers_src.key_store()
+        };
     }
 
     fn try_start_capture(&mut self) {
@@ -1575,6 +1629,14 @@ impl Core {
                 }
                 self.reload_receivers();
             }
+            Job::KeysExported(r) => {
+                let r = r.map(|(n, file)| format!("Saved {} to “{file}”.", if n == 1 { "1 receiver".to_string() } else { format!("{n} receivers") }));
+                self.backup_done(r.map_err(|e| format!("Not saved: {e}.")));
+            }
+            Job::KeysImported(r) => {
+                self.backup_done(r.map_err(|e| format!("Not loaded: {e}.")));
+                self.reload_receivers();
+            }
         }
     }
 
@@ -1741,7 +1803,7 @@ impl Core {
                 }
             }
             UiCommand::SetKeyStore(to) => {
-                if self.s.key_store.busy || self.s.key_store.backend == Some(to) {
+                if self.s.key_store.busy || self.s.key_store.backup_busy || self.s.key_store.backend == Some(to) {
                     return;
                 }
                 if !self.s.key_store.switchable {
@@ -1752,6 +1814,29 @@ impl Core {
                 let (src, jobs) = (self.receivers_src.clone(), self.job_tx.clone());
                 tokio::task::spawn_blocking(move || {
                     let _ = jobs.send(Job::KeyStoreSwitched(src.set_key_store(to)));
+                });
+            }
+            UiCommand::ExportKeys { path, password } => {
+                if self.keys_busy() {
+                    return;
+                }
+                self.s.key_store.backup_busy = true;
+                self.s.key_store.backup_result = None;
+                let (src, jobs) = (self.receivers_src.clone(), self.job_tx.clone());
+                tokio::task::spawn_blocking(move || {
+                    let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+                    let _ = jobs.send(Job::KeysExported(src.export_keys(&path, &password.0).map(|n| (n, file))));
+                });
+            }
+            UiCommand::ImportKeys { path, password } => {
+                if self.keys_busy() {
+                    return;
+                }
+                self.s.key_store.backup_busy = true;
+                self.s.key_store.backup_result = None;
+                let (src, jobs) = (self.receivers_src.clone(), self.job_tx.clone());
+                tokio::task::spawn_blocking(move || {
+                    let _ = jobs.send(Job::KeysImported(src.import_keys(&path, &password.0)));
                 });
             }
             UiCommand::SetTargetOs { dev_id, os } => match self.receivers_src.set_target_os(dev_id, os) {
