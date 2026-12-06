@@ -74,11 +74,6 @@ pub fn host_title(p: KeyPlatform) -> &'static str {
     if p == KeyPlatform::Mac { "This Mac" } else { "This computer" }
 }
 
-/// The Shift key cap ("⇧" / "Shift").
-pub fn shift_cap(p: KeyPlatform) -> &'static str {
-    if p == KeyPlatform::Mac { "⇧" } else { "Shift" }
-}
-
 /// Whether a receiver name could be mistaken for the app ("HIDCast",
 /// "HIDCast 2", the default names from `hidcast flash`).
 pub fn shares_app_name(name: &str) -> bool {
@@ -104,18 +99,38 @@ fn target(s: &UiState) -> String {
     }
 }
 
-/// The hero line: where the keyboard and mouse go right now, or, while
-/// searching, that the receiver isn't there.
-pub fn input_location(s: &UiState) -> String {
-    if s.phase == Phase::Searching {
-        return if s.search_long { "Receiver not found".into() } else { "Looking for the receiver…".into() };
+/// How the hero's heading reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    /// All is well (a green tick next to it).
+    Ok,
+    /// Something went wrong (a red warning sign next to it).
+    Problem,
+}
+
+/// The hero's heading: what the state is, in a few words. The receiver
+/// view's headings ([`super::usb_view::heading`]) read the same way
+/// ("Ready to deploy" there, "Ready to control" here).
+pub fn hero_heading(s: &UiState) -> (String, Tone) {
+    let plain = |t: &str| (t.to_string(), Tone::Plain);
+    match &s.phase {
+        Phase::NoReceivers => plain("No receiver chosen"),
+        Phase::Searching if s.search_long => plain("Receiver not found"),
+        Phase::Searching => plain("Looking for the receiver…"),
+        Phase::Connecting => plain("Connecting…"),
+        Phase::Released if s.link_up && s.capture.running && s.control_blocked.is_none() => ("Ready to control".into(), Tone::Ok),
+        Phase::Released if s.link_up => plain("Connected"),
+        Phase::Released => plain("Not connected"),
+        Phase::Pending => plain("Waiting to take control"),
+        Phase::Captured => (format!("Controlling {}", target(s)), Tone::Plain),
+        Phase::CommandLayer => plain("Press one key"),
+        // Control never left this computer in these two.
+        Phase::AutoReleased { reason, .. } if matches!(reason.as_str(), capture_ext::PENDING_TIMEOUT | capture_ext::GRAB_FAILED) => {
+            ("Control did not start".into(), Tone::Problem)
+        }
+        Phase::AutoReleased { .. } => (format!("Control returned to {}", host(s.platform)), Tone::Problem),
     }
-    let at = match (&s.target, banner::is_captured(&s.phase)) {
-        (Some(t), true) => target_label(t),
-        (None, true) => "the receiver".into(),
-        (_, false) => host(s.platform).to_string(),
-    };
-    format!("Keyboard and mouse: {at}")
 }
 
 /// The target computer as the route node names it.
@@ -181,9 +196,12 @@ pub fn os_choice_note(detected: Option<TargetOs>) -> String {
     }
 }
 
-/// The line under the hero's heading: only something to do, something
-/// under way, or why control can't be taken. `None` otherwise: the heading
-/// and the picture already say where the keyboard and mouse are.
+const READY: &str = "Take control to use this keyboard and mouse on the other computer.";
+const CONTROLLING: &str = "This keyboard and mouse now work on the other computer.";
+
+/// The one sentence under the hero's heading: what to do next, what is
+/// under way, or why control can't be taken or came back. `None` when the
+/// heading says it all.
 pub fn link_line(s: &UiState) -> Option<String> {
     let t = target(s);
     Some(match &s.phase {
@@ -192,16 +210,20 @@ pub fn link_line(s: &UiState) -> Option<String> {
         // The heading says it; the details are in the node's tooltip.
         Phase::Searching if s.search_long => "Is it plugged in and nearby?".into(),
         Phase::Searching => return None,
-        Phase::Connecting => format!("Connecting to {t}…"),
-        // Why Take control is off right now says more than "Connected".
+        Phase::Connecting => return None,
+        // Why Take control is off right now.
         Phase::Released if s.control_blocked.is_some() => s.control_blocked.clone().unwrap_or_default(),
-        Phase::Released | Phase::AutoReleased { .. } => return None,
+        Phase::Released if s.link_up && s.capture.running => READY.into(),
+        Phase::Released => return None,
+        // Why control came back.
+        Phase::AutoReleased { reason, .. } => auto_release_text(reason, s.platform),
         Phase::Pending => format!("Let go of all keys and mouse buttons to control {t}."),
         Phase::Captured | Phase::CommandLayer if !s.link_up => {
             format!("Bluetooth link lost. Control returns to {} in 2 s unless it reconnects.", host(s.platform))
         }
-        Phase::Captured => return None,
-        Phase::CommandLayer => "Command layer: press one key.".into(),
+        Phase::Captured => CONTROLLING.into(),
+        // Its keys are shown in place of a sentence.
+        Phase::CommandLayer => return None,
     })
 }
 
@@ -250,15 +272,6 @@ pub fn session_returned(a: Away, p: KeyPlatform) -> String {
         Away::Locked => format!("{} was locked, so control returned to it.", host_title(p)),
         Away::Inactive => format!("You switched to another session, so control returned to {}.", host(p)),
         Away::Sleeping => format!("{} went to sleep, so control returned to it.", host_title(p)),
-    }
-}
-
-/// The auto-release banner's second line: how to take control again.
-pub fn auto_release_hint(s: &UiState) -> String {
-    if s.hotkey_short.is_empty() {
-        format!("Click {TAKE_CONTROL} to control {} again.", target(s))
-    } else {
-        format!("{} to take control again.", banner::cap_first(&s.hotkey_short))
     }
 }
 
@@ -402,10 +415,15 @@ mod tests {
     #[test]
     fn sentences() {
         let r = st(Phase::Released, KeyPlatform::Mac);
-        assert_eq!(input_location(&r), "Keyboard and mouse: this Mac");
+        assert_eq!(hero_heading(&r), ("Connected".into(), Tone::Plain), "capture is not running in this state");
+        let mut ready = r.clone();
+        ready.capture.running = true;
+        assert_eq!(hero_heading(&ready), ("Ready to control".into(), Tone::Ok));
+        assert_eq!(link_line(&ready).unwrap(), "Take control to use this keyboard and mouse on the other computer.");
         assert_eq!(window_title(&r), "HIDCast");
         let c = st(Phase::Captured, KeyPlatform::Other);
-        assert_eq!(input_location(&c), "Keyboard and mouse: Line 4");
+        assert_eq!(hero_heading(&c), ("Controlling Line 4".into(), Tone::Plain));
+        assert_eq!(link_line(&c).unwrap(), "This keyboard and mouse now work on the other computer.");
         assert_eq!(window_title(&c), "HIDCast: controlling Line 4");
         assert_eq!(overlay_lead(&c).unwrap(), "Controlling Line 4. Return control:");
         assert!(overlay_lead(&r).is_none());
@@ -422,7 +440,7 @@ mod tests {
     #[test]
     fn pending_is_not_captured() {
         let w = st(Phase::Pending, KeyPlatform::Other);
-        assert_eq!(input_location(&w), "Keyboard and mouse: this computer");
+        assert_eq!(hero_heading(&w), ("Waiting to take control".into(), Tone::Plain));
         assert_eq!(link_line(&w).unwrap(), "Let go of all keys and mouse buttons to control Line 4.");
         assert_eq!(window_title(&w), "HIDCast");
         assert!(overlay_lead(&w).is_none());
@@ -458,7 +476,10 @@ mod tests {
         s.control_blocked = Some(session_blocked(Away::Locked, p));
         assert_eq!(link_line(&s).unwrap(), "This computer is locked. Unlock it to take control.");
         s.control_blocked = None;
-        assert_eq!(link_line(&s), None, "connected: the picture says so");
+        assert_eq!(hero_heading(&s), ("Connected".into(), Tone::Plain), "not ready while it is blocked or capture is off");
+        s.control_blocked = None;
+        s.capture.running = true;
+        assert_eq!(hero_heading(&s).1, Tone::Ok);
         assert_eq!(
             auto_release_text("released by HIDCast (error or shutdown)", p),
             "HIDCast stopped control (an error, or quitting), so control returned to this computer."
@@ -470,12 +491,12 @@ mod tests {
         let mut s = st(Phase::Searching, KeyPlatform::Mac);
         s.link_up = false;
         s.link_detail = Some("not found".into());
-        assert_eq!(input_location(&s), "Looking for the receiver…");
+        assert_eq!(hero_heading(&s).0, "Looking for the receiver…");
         assert_eq!(link_line(&s), None);
         assert_eq!(target_node_label(&s), "");
         assert_eq!(target_node_tip(&s).unwrap(), "Last try: not found");
         s.search_long = true;
-        assert_eq!(input_location(&s), "Receiver not found");
+        assert_eq!(hero_heading(&s).0, "Receiver not found");
         assert_eq!(link_line(&s).unwrap(), "Is it plugged in and nearby?");
         assert_eq!(target_node_label(&s), "");
         let r = st(Phase::Released, KeyPlatform::Mac);
@@ -494,8 +515,7 @@ mod tests {
     fn app_named_receiver() {
         let mut c = st(Phase::Captured, KeyPlatform::Mac);
         c.target = Some("HIDCast".into());
-        assert_eq!(input_location(&c), "Keyboard and mouse: HIDCast receiver");
-        assert_eq!(link_line(&c), None, "the heading says where it goes");
+        assert_eq!(hero_heading(&c).0, "Controlling the HIDCast receiver");
         assert_eq!(window_title(&c), "HIDCast: controlling the HIDCast receiver");
         assert_eq!(overlay_lead(&c).unwrap(), "Controlling the HIDCast receiver. Return control:");
         let mut r = c.clone();

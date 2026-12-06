@@ -1691,7 +1691,7 @@ fn searching_turns_into_not_found() {
     let s = wait(&r.h, "searching", |s| s.phase == Phase::Searching);
     assert!(s.searching_since.is_some());
     let s = wait(&r.h, "long", |s| s.search_long);
-    assert_eq!(copy::input_location(&s), "Receiver not found");
+    assert_eq!(copy::hero_heading(&s).0, "Receiver not found");
 }
 
 // ---------------------------------------------------------------- target OS ---
@@ -2508,7 +2508,7 @@ fn control_asked_for_with_a_key_down_is_pending_not_captured() {
     let s = wait(&r.h, "pending", |s| s.phase == Phase::Pending);
     assert!(!banner::is_captured(&s.phase));
     assert_eq!(copy::link_line(&s).unwrap(), "Let go of all keys and mouse buttons to control bench-1.");
-    assert_eq!(copy::input_location(&s), "Keyboard and mouse: this computer");
+    assert_eq!(copy::hero_heading(&s).0, "Waiting to take control");
     assert_eq!(copy::window_title(&s), "HIDCast");
     assert!(copy::overlay_lead(&s).is_none());
     // Typing now goes nowhere near the target, and nothing is grabbed.
