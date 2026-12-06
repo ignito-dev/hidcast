@@ -369,9 +369,14 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             s.receivers[0].name = long.into();
             s.phase = if phase == "long-name" { Phase::Captured } else { auto("the link to the receiver was lost") };
         }
-        // A key that did not arrive: the notice is longer than the window is wide.
-        "key-failed" => {
-            s.last_error = Some("Screenshot did not go through. The target computer is asleep. Wake it with its own keyboard or power button, then try again.".into());
+        // A key that was not sent, one whose arrival is not known, and a
+        // notice long enough to wrap.
+        "key-failed" => s.last_error = Some(format!("Screenshot was not sent. {}", copy::DID_NOT_WAKE)),
+        "key-unconfirmed" => s.last_error = Some(copy::keys_unconfirmed("Screenshot", None)),
+        "job-unconfirmed" => s.last_error = Some(format!("Type text stopped. {}", copy::not_delivered(None))),
+        // The target is asleep and the receiver can't wake it: nothing can be sent.
+        "target-asleep" => {
+            s.usb = Some(hidcast_proto::msg::DeviceStatus { usb_configured: true, usb_suspended: true, boot_protocol: false });
         }
         "searching" | "searching-long" | "searching-refused" => {
             s.phase = Phase::Searching;

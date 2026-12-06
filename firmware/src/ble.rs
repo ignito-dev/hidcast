@@ -759,12 +759,26 @@ async fn handle_msg(ctx: &Ctx<'_>, msg: HostMsg, epoch: u32) {
         HostMsg::Sync(n) => cmd::submit_sync(epoch, n).await,
         HostMsg::Identify => led::identify(IDENTIFY_MS),
         HostMsg::Controlling(on) => led::set_controlled(on),
+        HostMsg::Wake => usb::wake_target(),
         HostMsg::EnterBootloader => enter_bootloader(ctx).await,
         m => {
             if let Some(c) = HidCommand::from_host_msg(&m) {
                 // Keys only: a mouse in motion would flicker without end.
                 if matches!(c, HidCommand::Keyboard(_) | HidCommand::Consumer(_) | HidCommand::System(_)) {
                     led::key_activity();
+                }
+                // A key or button going down wakes a sleeping target, as on
+                // a USB keyboard. The press itself is dropped with every
+                // other report for a suspended target. Not for mouse
+                // movement: a nudge of the mouse should not wake a computer.
+                if match c {
+                    HidCommand::Keyboard(r) => !r.is_empty(),
+                    HidCommand::Consumer(u) => u != 0,
+                    HidCommand::System(u) => u != 0,
+                    HidCommand::Mouse(m) => m.buttons != 0,
+                    HidCommand::ReleaseAll => false,
+                } {
+                    usb::wake_target();
                 }
                 cmd::submit(epoch, c).await;
             }
@@ -802,7 +816,10 @@ async fn outbound(ctx: &Ctx<'_>) {
             .await
         {
             Either4::First(leds) => ctx.send(DeviceMsg::Leds(leds)).await,
-            Either4::Second(Either::First(())) => ctx.send(DeviceMsg::Status(usb::status())).await,
+            Either4::Second(Either::First(())) => {
+                ctx.send(DeviceMsg::Status(usb::status())).await;
+                ctx.send(DeviceMsg::CanWake(usb::can_wake())).await;
+            }
             Either4::Second(Either::Second(os)) => ctx.send(DeviceMsg::TargetOs(os)).await,
             // The reports before Sync(n) have reached the target. A Sync
             // whose reports did not make it never shows up here: the host
@@ -813,6 +830,7 @@ async fn outbound(ctx: &Ctx<'_>) {
                 // First, so the app knows what it may send before it does.
                 ctx.send(DeviceMsg::Features(feature::CONTROLLING)).await;
                 ctx.send(DeviceMsg::Status(usb::status())).await;
+                ctx.send(DeviceMsg::CanWake(usb::can_wake())).await;
                 ctx.send(DeviceMsg::TargetOs(usb::os::target_os())).await;
                 ctx.send(DeviceMsg::Leds(usb::hid::KB_LEDS.load(core::sync::atomic::Ordering::Relaxed))).await;
             }
