@@ -850,6 +850,14 @@ mod tests {
         assert_eq!(open_invite(i.qr_text, "0000-0000".into()).unwrap_err(), HidcastError::WrongCode);
     }
 
+    /// The phone app carries the workspace's version (CLAUDE.md).
+    #[test]
+    fn the_phone_app_has_the_workspace_version() {
+        let project = include_str!("../../../ios/project.yml");
+        let want = format!("MARKETING_VERSION: \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(project.contains(&want), "ios/project.yml should say {want}");
+    }
+
     #[test]
     fn bad_keys_are_refused() {
         assert!(matches!(HidcastDriver::new(1, vec![0; 31]), Err(HidcastError::InvalidKey)));
