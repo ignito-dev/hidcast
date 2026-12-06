@@ -729,7 +729,16 @@ pub fn loop_reason(p: KeyPlatform) -> String {
 /// half second applies. "Twice quickly" works for both.
 pub const MANUAL_BOOTLOADER: &str = "Press the receiver's button twice quickly to put it in update mode.";
 
+/// The same step as [`MANUAL_BOOTLOADER`], as the window's card: a title and
+/// what follows from it.
+pub const BUTTON_TITLE: &str = "Press the receiver's button twice quickly";
+pub const BUTTON_THEN_SET_UP: &str = "That puts it in update mode, and you can set it up here.";
+pub const BUTTON_THEN_UPDATE: &str = "That puts it in update mode. Then choose \"Update firmware only\".";
+
 pub const REPLACE_KEY_WARNING: &str = "Any other computer paired with this receiver will stop working with it.";
+
+/// Under "Set up again" for a receiver from another computer.
+pub const SET_UP_AGAIN_WARNING: &str = "Setting it up again gives it a new key. Any other computer paired with this receiver will stop working with it.";
 
 /// Shown above setup and update when the app's firmware for the board is a
 /// development build (an app built from source, not a release).

@@ -401,6 +401,11 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
         "usb-unknown" => {
             s.local_device = plugged(running(0x7777_0000_1111_2222, (0, 1, 0), Flavor::Dev, ResetInfo::default()), release.clone());
         }
+        // Release firmware and a key this computer doesn't have: only the
+        // receiver's button gets it into update mode.
+        "usb-unknown-button" => {
+            s.local_device = plugged(running(0x7777_0000_1111_2222, (0, 2, 0), Flavor::Release, ResetInfo::default()), release.clone());
+        }
         "usb-flashing" => {
             s.local_device = known((0, 1, 0), Flavor::Dev, ResetInfo::default());
             s.local_job = Some(job(LocalJobKind::Update, "Writing firmware…", Some(42), None));
