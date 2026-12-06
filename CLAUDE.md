@@ -65,6 +65,33 @@ What keeps this in place:
   nothing on GitHub's side stops a push to `main`; the hooks and these rules do.
 - CI runs on pull requests and on `main`. A branch without a pull request gets no CI.
 
+## Test locally (before every pull request)
+
+Every CI run costs money, so the owner wants changes tested on whichever computer they are
+being written on, and CI kept for releases. Before opening a pull request, run there:
+
+```sh
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+Then, for what the change touches:
+
+- **Firmware** (`firmware/`, or `crates/hidcast-proto`, which the firmware builds):
+  `./firmware/build.sh mdkdongle` and `FLAVOR=release ./firmware/build.sh mdkdongle`.
+- **The phone's core** (`crates/hidcast-core`, `crates/hidcast-ffi`, `ios/`), on a Mac:
+  `PROFILE=dev scripts/build-ios-core.sh`, then in `ios/HIDCastCore`
+  `xcodebuild build -scheme HIDCastCore -destination 'generic/platform=iOS Simulator' -quiet`.
+- **The window:** render the states the change affects (`--gui-shots`, `docs/GUIDE.md`) and
+  look at them.
+
+The pull request says which commands were run and on which OS. Local tests cover one OS: say
+so plainly when a change touches code that only another OS builds (a capture backend, for
+example), and test it on that OS when there is one to hand.
+
+Do not push extra commits or open extra pull requests just to see what CI says, and do not
+start CI by hand unless the owner asks.
+
 ## Commit messages and pull requests
 
 - No AI attribution: never add a `Co-Authored-By: Claude …` trailer to commits, and no
