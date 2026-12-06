@@ -52,7 +52,8 @@ pub fn heading(s: &UiState) -> UsbHeading {
         return match (&j.outcome, j.kind) {
             (None, LocalJobKind::Update) => h("Updating firmware…", Some("Keep it plugged in until this finishes.".into())),
             (None, LocalJobKind::SetUp) => h("Setting up…", Some("Keep it plugged in until this finishes.".into())),
-            (Some(Ok(_)), LocalJobKind::SetUp) => h("Done", Some(MOVE_IT.into())),
+            (None, LocalJobKind::Adopt) => h("Adding it to this computer…", Some("Keep it plugged in until this finishes.".into())),
+            (Some(Ok(_)), LocalJobKind::SetUp | LocalJobKind::Adopt) => h("Done", Some(MOVE_IT.into())),
             (Some(Ok(_)), LocalJobKind::Update) => h("Ready", Some(MOVE_IT.into())),
             (Some(Err(e)), kind) => UsbHeading {
                 title: if kind == LocalJobKind::Update { "Update didn't finish" } else { "Setup didn't finish" }.into(),
@@ -66,6 +67,14 @@ pub fn heading(s: &UiState) -> UsbHeading {
     };
     match &d.kind {
         LocalKind::New(_) => h("Set up this dongle", Some("It's in update mode, ready for HIDCast. Name it, then set it up.".into())),
+        LocalKind::BootKnown => {
+            let name = d.name.as_deref().map(copy::target_label).unwrap_or_else(|| "Receiver".into());
+            h(name, Some(format!("Set up on {host}, and in update mode now, ready for a firmware update.")))
+        }
+        LocalKind::BootOther => h(
+            "Receiver from another computer",
+            Some(format!("It's in update mode. Use it from {host} too, or set it up again with a new key.")),
+        ),
         LocalKind::NoKey if d.update_path == UpdatePath::Manual => {
             h("Set up this dongle", Some("It runs HIDCast but has no key yet. Put it in update mode to set it up.".into()))
         }
@@ -86,11 +95,11 @@ pub fn heading(s: &UiState) -> UsbHeading {
         }
         LocalKind::UnknownKey if d.update_path == UpdatePath::Manual => h(
             "Receiver from another computer",
-            Some(format!("It was set up on another computer. To use it from {host}, put it in update mode and set it up again.")),
+            Some(format!("It was set up on another computer. To use it from {host}, put it in update mode first.")),
         ),
         LocalKind::UnknownKey => h(
             "Receiver from another computer",
-            Some(format!("It was set up on another computer. Set it up again here to use it from {host}.")),
+            Some(format!("It was set up on another computer. Use it from {host} too, or set it up again with a new key.")),
         ),
         LocalKind::UnsupportedBoard => h("Board not supported", Some("It's in update mode, but HIDCast has no firmware for this board.".into())),
         LocalKind::Unreadable(e) => UsbHeading {
@@ -106,6 +115,8 @@ pub fn node(s: &UiState) -> (String, &'static str) {
     if let Some(d) = &s.local_device {
         return match &d.kind {
             LocalKind::New(_) => ("New dongle".into(), "In update mode"),
+            LocalKind::BootKnown => (d.name.clone().unwrap_or_else(|| "Receiver".into()), "In update mode"),
+            LocalKind::BootOther => ("Receiver".into(), "In update mode"),
             LocalKind::UnsupportedBoard => ("Unknown board".into(), "In update mode"),
             LocalKind::NoKey => ("New dongle".into(), "Plugged in here"),
             LocalKind::Known => (d.name.clone().unwrap_or_else(|| "Receiver".into()), "Plugged in here"),
@@ -120,7 +131,7 @@ pub const WINDOW_TITLE: &str = "HIDCast: receiver on USB";
 
 #[cfg(test)]
 mod tests {
-    use super::super::local::{self, BootloaderKind, BundledInfo, Detected, FwInfo, LocalJobView};
+    use super::super::local::{self, BootKey, BootloaderKind, BundledInfo, Detected, FwInfo, LocalJobView};
     use super::super::{KeyPlatform, Phase, ReceiverInfo};
     use super::*;
     use hidcast_proto::usb::{Flavor, ResetInfo};
@@ -138,7 +149,7 @@ mod tests {
         }
     }
     fn boot() -> Detected {
-        Detected::Bootloader { kind: BootloaderKind::Uf2, location: "/Volumes/X".into(), board: Some("nicenano".into()), model: Some("nice!nano".into()) }
+        Detected::Bootloader { kind: BootloaderKind::Uf2, location: "/Volumes/X".into(), board: Some("nicenano".into()), model: Some("nice!nano".into()), key: BootKey::Unknown }
     }
     /// Released, connected to receiver 1 ("Line 4"); `d` plugged in here.
     fn state(d: Option<Detected>) -> UiState {
@@ -205,6 +216,27 @@ mod tests {
             info: Ok(FwInfo { dev_id: None, version: (0, 2, 0), flavor: None, board: "nicenano".into(), last_reset: ResetInfo::default() }),
         }))), "Set up this dongle");
 
+        // In update mode with a key on it: one of ours, or another computer's.
+        let boot_with = |id| {
+            let mut b = boot();
+            if let Detected::Bootloader { key, .. } = &mut b {
+                *key = BootKey::Id(id);
+            }
+            state(Some(b))
+        };
+        assert_eq!(t(&boot_with(2)), "Bench");
+        assert_eq!(node(&boot_with(2)), ("Bench".into(), "In update mode"));
+        assert_eq!(heading(&boot_with(7)), UsbHeading {
+            title: "Receiver from another computer".into(),
+            sentence: Some("It's in update mode. Use it from this Mac too, or set it up again with a new key.".into()),
+            problem: false,
+        });
+        let mut adopting = boot_with(7);
+        adopting.local_job = Some(job(LocalJobKind::Adopt, None));
+        assert_eq!(t(&adopting), "Adding it to this computer…");
+        adopting.local_job = Some(job(LocalJobKind::Adopt, Some(Ok(local::ADOPTED.into()))));
+        assert_eq!(t(&adopting), "Done");
+
         let known = state(Some(running(2, (0, 2, 0))));
         assert_eq!(heading(&known), UsbHeading {
             title: "Bench".into(),
@@ -250,17 +282,17 @@ mod tests {
         assert_eq!(unknown.local_device.as_ref().unwrap().update_path, local::UpdatePath::Manual);
         assert_eq!(heading(&unknown), UsbHeading {
             title: "Receiver from another computer".into(),
-            sentence: Some("It was set up on another computer. To use it from this Mac, put it in update mode and set it up again.".into()),
+            sentence: Some("It was set up on another computer. To use it from this Mac, put it in update mode first.".into()),
             problem: false,
         });
-        // Development firmware takes the request over USB: set up right away.
+        // Development firmware takes the request over USB: both choices right away.
         let mut dev = running(9, (0, 2, 0));
         if let Detected::Running { info: Ok(i), .. } = &mut dev {
             i.flavor = Some(Flavor::Dev);
         }
         assert_eq!(heading(&state(Some(dev))), UsbHeading {
             title: "Receiver from another computer".into(),
-            sentence: Some("It was set up on another computer. Set it up again here to use it from this Mac.".into()),
+            sentence: Some("It was set up on another computer. Use it from this Mac too, or set it up again with a new key.".into()),
             problem: false,
         });
         let no_key = |flavor| {

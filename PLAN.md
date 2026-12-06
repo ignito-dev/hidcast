@@ -83,6 +83,14 @@ window's receiver panel and in `hidcast devices` / `hidcast flash`:
    in the header, ChaCha20-Poly1305; `hidcast-app/src/backup.rs` for the contents). Loading one
    only adds receivers the computer doesn't have; it never changes a saved one. Nothing limits
    how long a backup stays good: its keys are the receivers' own.
+   A key can also come **from the receiver itself**: with a UF2 board in its bootloader on the
+   host's own USB, the host reads the key page out of the bootloader's `CURRENT.UF2`
+   (`hidcast_flash::flash::read_key_page`) and saves it, then writes the firmware without a key
+   page so the receiver restarts as it was ("Use it on this computer too", `hidcast receivers
+   adopt`). The app reads only the key's ID when a board shows up in its bootloader, to tell
+   a new board, one of this host's receivers and one from another host apart; the key itself is
+   read when the user asks to keep it. This is the same access point 5 describes, used on
+   purpose; the running firmware still has no command that gives the key out.
 4. The running firmware only reads the key page. No USB or Bluetooth command writes it; a new key
    takes a write from the bootloader. That way malware on the target PC can't swap the key.
 5. **Readout protection of the debug port is not enabled.** The firmware does not set APPROTECT

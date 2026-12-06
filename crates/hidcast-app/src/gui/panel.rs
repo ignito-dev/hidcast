@@ -229,6 +229,76 @@ impl HidcastView {
             .child(div().flex().mt(px(10.)).child(go))
     }
 
+    /// A receiver from another computer: name and layout, then the two
+    /// things to do with it. Keeping its key is the main one; a new key is
+    /// the other, with what it costs said next to it.
+    fn adopt_form(&mut self, d: &LocalDevice, host: &str, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = &Palette::get(cx);
+        let input = self.name_field(&d.default_name, window, cx);
+        let layout = self.setup_layout;
+        let view = cx.entity().downgrade();
+        let pick = self.layout_menu("setup-layout", layout, move |l, cx| {
+            let _ = view.update(cx, |v, cx| {
+                v.setup_layout = l;
+                cx.notify();
+            });
+        });
+        let enabled = d.can_write();
+        let (cmd, inp) = (self.cmd.clone(), input.clone());
+        let keep = Button::new("adopt-go").primary().large().min_w(px(180.)).label(format!("Use it on {host} too")).disabled(!enabled).on_click(
+            move |_, _, cx| {
+                let name = inp.read(cx).value().to_string();
+                cmd.send(UiCommand::AdoptLocal { name, layout });
+            },
+        );
+        let (view, inp) = (cx.entity().downgrade(), input.clone());
+        let again = Button::new("setup-again").outline().small().label("Set up again…").disabled(!enabled).on_click(move |_, window, cx| {
+            let name = inp.read(cx).value().to_string();
+            let _ = view.update(cx, |v, cx| v.confirm_replace(name, layout, window, cx));
+        });
+        let small = |text: &'static str| div().text_size(px(size::SMALL)).text_color(p.muted).child(text);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(row("Name", div().w(px(220.)).child(Input::new(&input).aria_label("Receiver name")), p))
+            .child(row("Target keyboard", div().flex().child(pick), p))
+            .child(div().flex().mt(px(10.)).child(keep))
+            .child(small(local::ADOPT_WHAT))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .mt(px(12.))
+                    .pt(px(18.))
+                    .border_t_1()
+                    .border_color(p.hairline)
+                    .child(small(local::NEW_KEY_INSTEAD))
+                    .child(div().flex().child(again)),
+            )
+    }
+
+    /// One of this computer's receivers, in update mode: update it, or
+    /// give it a new key.
+    fn boot_known(&mut self, d: &LocalDevice, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let cmd = self.cmd.clone();
+        let update = Button::new("update").primary().large().min_w(px(180.)).label("Update firmware").disabled(!d.can_write()).on_click(move |_, _, _| cmd.send(UiCommand::UpdateLocal));
+        let view = cx.entity().downgrade();
+        let (name, layout) = (d.name.clone().unwrap_or_default(), d.layout.unwrap_or_default());
+        let replace = Button::new("replace-key").outline().small().label("Replace key…").disabled(!d.can_write()).on_click(move |_, window, cx| {
+            let n = name.clone();
+            let _ = view.update(cx, |v, cx| v.confirm_replace(n, layout, window, cx));
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(div().flex().child(update))
+            .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(local::UPDATE_KEEPS_KEY))
+            .child(div().flex().mt(px(8.)).child(replace))
+    }
+
     fn device(&mut self, d: &LocalDevice, s: &UiState, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let host = copy::host(s.platform);
         let no_fw = d.bundled.is_none();
@@ -263,22 +333,29 @@ impl HidcastView {
                 }
             }
             LocalKind::Known => col = self.known(col, d, s, p, cx),
+            LocalKind::BootKnown => {
+                col = col.when(no_fw, |c| c.child(fw_missing())).child(self.boot_known(d, p, cx)).child(self.fw_rows(d, p));
+            }
+            LocalKind::BootOther => {
+                col = col.when(no_fw, |c| c.child(fw_missing())).child(self.adopt_form(d, host, window, cx)).child(self.fw_rows(d, p));
+            }
             LocalKind::UnknownKey | LocalKind::NoKey => {
                 let other = d.kind == LocalKind::UnknownKey;
                 let manual = d.update_path == UpdatePath::Manual;
-                let label = if other { format!("Set up again on {host}") } else { "Set up receiver".into() };
                 col = col.when(no_fw, |c| c.child(fw_missing()));
                 // The form can't be used until the receiver is in update
                 // mode, and comes back then (`LocalKind::New`): until then
                 // the one thing to do stands alone.
                 col = if manual {
-                    col.child(callout(local::BUTTON_TITLE, local::BUTTON_THEN_SET_UP, p))
+                    col.child(callout(local::BUTTON_TITLE, if other { local::BUTTON_THEN_CHOOSE } else { local::BUTTON_THEN_SET_UP }, p))
+                } else if other {
+                    // It can be restarted in update mode from here
+                    // (development firmware): the same two choices.
+                    col.child(self.adopt_form(d, host, window, cx))
                 } else {
-                    col.child(self.setup_form(d, label, other, d.can_write(), window, cx))
+                    col.child(self.setup_form(d, "Set up receiver".into(), false, d.can_write(), window, cx))
                 };
-                col = col
-                    .when(other, |c| c.child(div().text_size(px(size::SMALL)).text_color(p.muted).child(local::SET_UP_AGAIN_WARNING)))
-                    .child(self.fw_rows(d, p));
+                col = col.child(self.fw_rows(d, p));
             }
             LocalKind::UnsupportedBoard | LocalKind::Unreadable(_) => {
                 col = col.child(div().text_color(p.muted).child(d.summary.clone()));
