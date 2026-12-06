@@ -20,6 +20,8 @@ final class LinkModel {
     private(set) var status: DeviceStatus?
     private(set) var rssi: Int8?
     private(set) var targetOs: TargetOs?
+    /// The receiver can wake the target from sleep.
+    private(set) var canWake = false
     private(set) var stats = LinkStats()
     private(set) var log: [LogLine] = []
     /// The test screen is holding the A key down on the target.
@@ -149,6 +151,7 @@ final class LinkModel {
         case let .status(s): status = s
         case let .rssi(r): rssi = r
         case let .targetOs(os): targetOs = os
+        case let .canWake(on): canWake = on
         case let .stats(s): stats = s
         case let .log(text): note(text)
         }
@@ -159,6 +162,7 @@ final class LinkModel {
         status = nil
         rssi = nil
         targetOs = nil
+        canWake = false
         stats = LinkStats()
         holdingKey = false
     }
