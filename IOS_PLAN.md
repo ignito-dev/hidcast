@@ -243,8 +243,8 @@ Held mouse buttons, sticky modifiers and running jobs show as chips, each with a
 | **M4** | iPad hardware keyboard and pointer lock | Full typing including modifiers and F-keys, relative mouse movement, and all three exit paths work. |
 | **M5** | Macros, type clipboard, polish, TestFlight | A 2 kB paste is typed correctly at the default speed. Cancel works mid-macro. A TestFlight build is installed. |
 
-**M1 checks** (6 December 2026: iPhone 17 Pro, the MDK dongle with release firmware 2.6.0
-plugged into a Mac, core 2.14.0):
+**M1 checks** (6 December 2026: iPhone 17 Pro, the MDK dongle with release firmware 0.2.6
+plugged into a Mac, core 0.2.14):
 
 - Connects with a key handed over from the Mac at launch (`ios/README.md`). Bluetooth connect
   842 ms, key check 60 ms, 244 bytes per write.
@@ -252,18 +252,18 @@ plugged into a Mac, core 2.14.0):
   radio.
 - The target shows as macOS; USB state and signal strength show.
 - Identify, typing, holding a key and "Release everything" work.
-- Caps Lock reaches the Mac and the app's Caps light follows it (the 150 ms hold from 2.2.1:
-  macOS ignores a Caps Lock tap shorter than about 80 ms). macOS keeps Caps Lock for each
+- Caps Lock reaches the Mac and the app's Caps light follows it (the 150 ms hold from 0.2.2,
+  then numbered 2.2.1: macOS ignores a Caps Lock tap shorter than about 80 ms). macOS keeps Caps Lock for each
   keyboard separately, so it covers what the receiver types and nothing else: the Mac's own
   keyboard stays in lower case and its Caps Lock light stays off.
 - A held key stops at once when the app is killed and when it goes to the background, and the
   app reconnects by itself on return. "At once" is by eye: the 150 ms was not timed.
 
-Not read in that run: the idle frame rate. On the nice!nano clone with firmware 2.2.0 (a board
+Not read in that run: the idle frame rate. On the nice!nano clone with firmware 0.2.2 (a board
 no longer supported) it was 20 frames/s, the 50 ms heartbeat, and Bluetooth connect took about
 1.1 s.
 
-**Connection interval** (the same day, development firmware 2.7.0 with `usb-log`): the phone
+**Connection interval** (the same day, development firmware 0.2.7 with `usb-log`): the phone
 connects at 30 ms with a 0.72 s supervision timeout. The receiver then asks for 7.5–15 ms, and
 within a second the phone moves to 15 ms with a 2 s timeout and no latency; the ATT MTU is 247.
 At 15 ms the pointer test's 100 frames/s is 1.5 frames per interval, and the 50 ms heartbeat

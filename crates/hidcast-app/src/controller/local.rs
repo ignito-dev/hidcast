@@ -762,7 +762,7 @@ pub fn loop_reason(p: KeyPlatform) -> String {
     format!("This receiver is plugged into {}. Plug it into the computer you want to control.", copy::host(p))
 }
 
-/// Two presses of the reset button. Firmware 2.5.0 and later waits 3 s for
+/// Two presses of the reset button. Firmware 0.2.5 and later waits 3 s for
 /// the second one and shows it on the LED; before that the bootloader's own
 /// half second applies. "Twice quickly" works for both.
 pub const MANUAL_BOOTLOADER: &str = "Press the receiver's button twice quickly to put it in update mode.";

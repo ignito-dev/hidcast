@@ -18,7 +18,7 @@ See [PLAN.md](../PLAN.md) for the design, the security model and the roadmap.
 ## Status
 
 Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC, Windows host
-(2.3.0 CI build) → MDK dongle → Mac, and an iPhone (test app, see [IOS_PLAN.md](../IOS_PLAN.md))
+(0.2.3 CI build) → MDK dongle → Mac, and an iPhone (test app, see [IOS_PLAN.md](../IOS_PLAN.md))
 → dongle → Mac.
 - A Windows host could not connect to the tested nice!nano clone (see the table below); a Linux
   host compiles but is untested.
@@ -28,7 +28,7 @@ Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC
 
 - **An iPhone or iPad target is shown as a Mac.** A Mac and an iPad read the receiver's USB
   descriptors the same way, so the receiver can't tell them apart and reports both as a Mac
-  (firmware 2.6.0 or later; older firmware reports a Mac as "iPadOS/iOS", so update it). The
+  (firmware 0.2.6 or later; older firmware reports a Mac as "iPadOS/iOS", so update it). The
   keys and shortcuts are the same for both; a macro limited to `ios` isn't offered.
 - **Caps Lock on a Mac target covers only what HIDCast types.** macOS keeps Caps Lock for each
   keyboard separately, and the receiver is a keyboard of its own. Caps Lock sent through
@@ -153,7 +153,7 @@ Soft keys, macros and typed text go out in steps, and each step waits for the re
 confirm that the target computer has taken the keys. If it doesn't (the target is asleep, or the
 receiver isn't plugged into a running computer), sending stops with a message and the keys it
 sent are released, in the window and in `hidcast send` alike. That takes receiver firmware
-2.4.0 or later. Older firmware confirms a step whether or not the keys went out, so a paste to a
+0.2.4 or later. Older firmware confirms a step whether or not the keys went out, so a paste to a
 sleeping computer looks successful: update such a receiver (**Update firmware** in the window,
 or `hidcast flash --update`).
 
@@ -260,7 +260,7 @@ The window logs to a file, kept at three files of 2 MB each:
 
 ## Dongle light and button
 
-The light breathes in a colour that says what the dongle is doing (firmware 2.8.0 or later).
+The light breathes in a colour that says what the dongle is doing (firmware 0.2.8 or later).
 The line in the window is drawn in the same colours:
 
 | Light | Meaning |
@@ -276,7 +276,7 @@ The line in the window is drawn in the same colours:
 | white, fast blink | identify (2 s) |
 | red, fast blink | a connection was refused (wrong key) |
 
-Firmware 2.5.0 to 2.7.0 used other colours: yellow for no key, blue for waiting, green for
+Firmware 0.2.5 to 0.2.7 used other colours: yellow for no key, blue for waiting, green for
 linked whether or not the app was in control.
 
 Every colour is much dimmer while the computer the dongle is plugged into is asleep, off, or
@@ -288,7 +288,7 @@ firmware and a key to it. Normally you don't need the button: the window and `hi
 --update` ask a receiver to enter update mode themselves. The button is for when that isn't
 possible, for example for a receiver whose key this computer doesn't have.
 
-- With firmware older than 2.5.0 the two presses must be within half a second.
+- With firmware older than 0.2.5 the two presses must be within half a second.
 - A **new** dongle, before HIDCast is on it, reaches update mode by holding the button while
   plugging it in. That stops working once HIDCast runs on it: the first start makes the button
   the chip's reset line, permanently.
@@ -447,8 +447,10 @@ systems are all tested, so publish the draft only once that run is green.
 
 - **App:** `[workspace.package] version` in `Cargo.toml`. **Firmware:** `version` in
   `firmware/Cargo.toml`.
-- Scheme: **2.1.0, 2.2.0, 2.3.0, …** for features and user-visible changes, 2.1.1 for a pure
-  fix, and a new major only for a big step.
+- Scheme: **0.2.N** while HIDCast is pre-release. The third number goes up by one for every
+  feature, user-visible change or fix (0.2.25, 0.2.26, …); 0.3.0 and 1.0.0 only for a big step.
+  Until 6 December 2026 the same builds were numbered 2.N.0 (firmware 2.7.0 is 0.2.7), and a
+  receiver that still runs one reports that number.
 - **Every firmware change needs a new firmware version.** The app treats a receiver running the
   same version and flavor as up to date, so replacing a key then writes only the key.
 
