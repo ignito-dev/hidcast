@@ -125,8 +125,9 @@ pub fn hero_heading(s: &UiState) -> (String, Tone) {
         Phase::Released if s.link_up => plain("Connected"),
         Phase::Released => plain("Not connected"),
         Phase::Pending => plain("Waiting to take control"),
-        Phase::Captured => (format!("Controlling {}", target(s)), Tone::Plain),
-        Phase::CommandLayer => plain("Press one key"),
+        // The command layer is one key long: only the line under the button
+        // changes for it ([`command_line`]).
+        Phase::Captured | Phase::CommandLayer => (format!("Controlling {}", target(s)), Tone::Plain),
         // Control never left this computer in these two.
         Phase::AutoReleased { reason, .. } if matches!(reason.as_str(), capture_ext::PENDING_TIMEOUT | capture_ext::GRAB_FAILED) => {
             ("Control did not start".into(), Tone::Problem)
@@ -224,9 +225,7 @@ pub fn link_line(s: &UiState) -> Option<String> {
         Phase::Captured | Phase::CommandLayer if !s.link_up => {
             format!("Bluetooth link lost. Control returns to {} in 2 s unless it reconnects.", host(s.platform))
         }
-        Phase::Captured => CONTROLLING.into(),
-        // Its keys are shown in place of a sentence.
-        Phase::CommandLayer => return None,
+        Phase::Captured | Phase::CommandLayer => CONTROLLING.into(),
     })
 }
 
@@ -325,6 +324,23 @@ pub fn command_keys(s: &UiState) -> Vec<(String, String)> {
         ("1–9".to_string(), "Run a macro".to_string()),
         ("Esc".to_string(), RETURN_CONTROL.to_string()),
     ]
+}
+
+/// The command layer in the window, on the line under the button: the way
+/// back first (the line before it ended in "then Esc"), short enough for
+/// the narrowest window.
+pub fn command_line(s: &UiState) -> Vec<(String, String)> {
+    let mut keys = command_keys(s);
+    if let Some(i) = keys.iter().position(|(k, _)| k == "Esc") {
+        let esc = keys.remove(i);
+        keys.insert(0, esc);
+    }
+    for (k, what) in &mut keys {
+        if k == "1–9" {
+            *what = "Macro".into();
+        }
+    }
+    keys
 }
 
 /// Overlay pill: the words before the keycaps. `None`: no pill. The pill
@@ -575,6 +591,17 @@ mod tests {
         assert_eq!(cmd(TargetOs::Unknown)[0].1, "Ctrl+Alt+Del");
         assert_eq!(cmd(TargetOs::MacOs)[0].1, "Force Quit");
         assert_eq!(cmd(TargetOs::MacOs)[1].1, "Lock");
+        // In the window: the same keys, the way back first.
+        let mut c = st(Phase::CommandLayer, KeyPlatform::Mac);
+        c.effective_os = TargetOs::Windows;
+        let line: Vec<String> = command_line(&c).into_iter().map(|(k, what)| format!("{k} {what}")).collect();
+        assert_eq!(line, ["Esc Return control", "⌫ Ctrl+Alt+Del", "L Lock", "1–9 Macro"]);
+        // The rest of the window reads as it does while controlling.
+        c.link_up = true;
+        let mut cap = c.clone();
+        cap.phase = Phase::Captured;
+        assert_eq!(hero_heading(&c), hero_heading(&cap));
+        assert_eq!(link_line(&c), link_line(&cap));
     }
 
     #[test]
