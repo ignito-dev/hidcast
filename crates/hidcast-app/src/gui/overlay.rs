@@ -53,12 +53,20 @@ pub fn open(main: Entity<HidcastView>, cx: &mut App) -> Option<WindowHandle<Over
         app_id: Some("hidcast".into()),
         ..Default::default()
     };
-    cx.open_window(opts, |window, cx| {
-        super::native::click_through(window);
-        cx.new(|cx| OverlayView::following(main, cx))
-    })
-    .map_err(|e| log::warn!("overlay window: {e:#}"))
-    .ok()
+    let mut bare = None;
+    let handle = cx
+        .open_window(opts, |window, cx| {
+            super::native::click_through(window);
+            bare = Some(super::native::bare(window));
+            cx.new(|cx| OverlayView::following(main, cx))
+        })
+        .map_err(|e| log::warn!("overlay window: {e:#}"))
+        .ok();
+    // Once GPUI is done opening it (see `native::bare`).
+    if let (Some(_), Some(bare)) = (&handle, bare) {
+        cx.spawn(async move |_| bare()).detach();
+    }
+    handle
 }
 
 impl Render for OverlayView {

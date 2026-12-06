@@ -352,6 +352,8 @@ impl Render for HidcastView {
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);
         }
+        // An offscreen render has no window to round its corners.
+        let corner = if self.mode == Mode::Shot { 0. } else { super::native::window_corner_radius() };
         div()
             .id("hidcast")
             .track_focus(&self.focus)
@@ -368,17 +370,29 @@ impl Render for HidcastView {
             .relative()
             .flex()
             .flex_col()
-            .bg(p.surface)
             .text_color(p.text)
             .text_size(px(size::BODY))
             // A 3 px frame round the whole window, reserved in every state:
             // blue while captured, the surface colour otherwise, so the
-            // content never moves when it appears.
-            .border(px(FRAME))
-            .border_color(if captured { theme::control() } else { p.surface })
-            .child(self.header(&s, local, &p, cx))
-            .child(div().id("body").flex_1().min_h_0().overflow_y_scroll().child(body))
-            .child(if local { self.usb_footer(&s, &p).into_any_element() } else { self.footer(&s, &p).into_any_element() })
+            // content never moves when it appears. It is the window's own
+            // background showing round the content, so its outer edge is
+            // the window's, rounded corners included; the content's bottom
+            // corners are rounded to match, which keeps the frame 3 px wide
+            // round the corner instead of cut off by it.
+            .bg(if captured { theme::control() } else { p.surface })
+            .p(px(FRAME))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(p.surface)
+                    .rounded_b(px((corner - FRAME).max(0.)))
+                    .child(self.header(&s, local, &p, cx))
+                    .child(div().id("body").flex_1().min_h_0().overflow_y_scroll().child(body))
+                    .child(if local { self.usb_footer(&s, &p).into_any_element() } else { self.footer(&s, &p).into_any_element() }),
+            )
     }
 }
 
