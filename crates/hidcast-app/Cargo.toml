@@ -49,6 +49,8 @@ tokio-util = "0.7.20"
 async-trait = "0.1.92"
 # Single instance: a second launch asks the first to show its window.
 interprocess = "2.4.10"
+qrcode = { version = "0.14", default-features = false }
+anstream = "1.0.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Screen lock, session switches and sleep, from logind and the screen savers

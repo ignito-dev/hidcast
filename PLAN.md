@@ -536,7 +536,7 @@ What is not finished. Open questions that need a measurement or a decision are i
 
 **Product**
 
-- The phone app, and the desktop's side of pairing (§6b).
+- The phone app (§6b).
 - More typing layouts than `en-US`, `en-GB` and `en-GB-mac`.
 - Target-OS detection uses three signals; more are recorded in the fingerprint and wait for
   collected data (§6a). Telling an iPhone or iPad from a Mac is one use for them: it needs a
@@ -607,9 +607,10 @@ pinned by a fixed test vector there. An invite is a copy of the receiver's curre
 ticket: a saved QR plus its code recover the key again until the receiver is given a new one,
 and nothing is redeemed or expires.
 
-Not built: the app's real screens (keyboard, trackpad, QR scanning), the desktop's "Pair a
-phone" screen and `share` command, and an Android app (which could reuse `hidcast-ffi` with
-Kotlin bindings).
+The desktop makes invites: Settings → Receiver → **Pair a phone…** and `hidcast receivers share`
+show the QR code first and the code only once the QR code is off the screen. Not built: QR
+scanning in the phone app, and an Android app (which could reuse `hidcast-ffi` with Kotlin
+bindings).
 
 ---
 

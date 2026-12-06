@@ -245,6 +245,14 @@ pub enum ReceiversCmd {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Add a receiver to HIDCast on a phone: shows a QR code for the phone
+    /// to scan, then, once that is off the screen, the code to type there.
+    /// Both together are as good as the receiver's key, for as long as it
+    /// keeps that key.
+    Share {
+        /// The receiver, by name or dev_id prefix.
+        receiver: String,
+    },
     /// Save every known receiver, key and settings, to one
     /// password-protected backup file. Asks for the password.
     Export {
@@ -1127,6 +1135,7 @@ fn receivers(cmd: &ReceiversCmd, store: &KeyStore) -> Result<()> {
             }
             println!("It is still in update mode: run `hidcast flash --update`, or unplug it and plug it in again.");
         }
+        ReceiversCmd::Share { receiver } => share(store, receiver)?,
         ReceiversCmd::Import { file, password_file } => {
             let password = backup_password(password_file.as_deref(), false)?;
             println!("{}", crate::backup::import_from(store, file, &password)?.sentence());
@@ -1152,6 +1161,41 @@ fn receivers(cmd: &ReceiversCmd, store: &KeyStore) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// `receivers share`: the QR code, then the code, never both on screen.
+fn share(store: &KeyStore, receiver: &str) -> Result<()> {
+    use std::io::IsTerminal as _;
+    /// Clear the screen and what scrolled off it.
+    const CLEAR: &str = "\x1b[H\x1b[2J\x1b[3J";
+    let meta = store.find(receiver)?;
+    let dev_id = meta.dev_id()?;
+    let psk = store.psk(dev_id)?.ok_or_else(|| anyhow!("no key for receiver {:?} in {}", meta.name, store.describe()))?;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        bail!("`receivers share` shows a QR code and then a code on the screen: run it in a terminal");
+    }
+    let invite = hidcast_core::pairing::create_invite(dev_id, &psk, &meta.name)?;
+    let qr = crate::qr::Qr::new(&invite.qr_text).map_err(|e| anyhow!("could not make the QR code: {e}"))?;
+    let enter = || -> Result<()> {
+        std::io::stdin().read_line(&mut String::new())?;
+        Ok(())
+    };
+    let mut out = anstream::stdout();
+    writeln!(out, "Pair a phone with {:?}\n", meta.name)?;
+    writeln!(out, "{}\n", crate::controller::copy::pair_warning(&meta.name))?;
+    writeln!(out, "{}", qr.terminal())?;
+    writeln!(out, "{}", crate::controller::copy::PAIR_SCAN)?;
+    write!(out, "Press Enter when the phone has scanned it: the QR code goes and the code shows. ")?;
+    out.flush()?;
+    enter()?;
+    write!(out, "{CLEAR}")?;
+    writeln!(out, "Code for {:?}:  {}\n", meta.name, invite.code)?;
+    write!(out, "Type it on the phone. Press Enter when it is in: the code goes too. ")?;
+    out.flush()?;
+    enter()?;
+    write!(out, "{CLEAR}")?;
+    out.flush()?;
     Ok(())
 }
 

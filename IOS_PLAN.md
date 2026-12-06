@@ -16,9 +16,10 @@ connect, run link tests; see `ios/README.md`). For M2, the trackpad gesture mapp
 (`hidcast_core::trackpad`, exported as `HidcastTrackpad`) is built and tested against the
 driver, and the Control screen has the status card, the trackpad, the keyboard with its key
 bar, the soft keys and the lock lights (`ios/HIDCast/ControlView.swift`, `KeyboardView.swift`).
-M2 is built but has only run in the simulator, with a canned link: its exit criteria (a Windows
-and a macOS target driven from a phone) are still to be checked. After that: the rest of the
-screens (§3), QR scanning and the desktop's pairing screen (§4).
+M2 has driven a Mac from an iPhone 17 Pro through the MDK dongle (6 December 2026: trackpad,
+keyboard, key bar, soft keys, lock lights, the dongle's blue light); a Windows target is still to
+be checked. For M3, the desktop makes invites (**Pair a phone…** and `hidcast receivers share`,
+§2). After that: scanning them on the phone, and the rest of the screens (§3).
 
 ## 1. Architecture
 
@@ -174,17 +175,19 @@ never handle it.
   the **QR first; "Next" hides it and shows the code**. A single screenshot, screen share or CCTV
   frame never holds both.
 
-**Desktop (planned, not built).** `hidcast-app` has no pairing screen, no `share` command and no
-QR dependency yet; only the codec exists, in `hidcast-core::pairing`, so the desktop and the
-phone will share one implementation and one test vector. The plan:
+**Desktop (built; no phone has scanned one yet).** The codec is `hidcast-core::pairing`, so the
+desktop and the phone share one implementation and one test vector.
 
-- Settings → Receiver gets **"Pair a phone…"**, which works without the dongle plugged in. It
-  warns "Anyone with this QR and code can control <target> until you replace the key" and closes
-  itself after 5 minutes. Closing the dialog only takes the invite off the screen: a copy that
-  was photographed or saved stays valid.
-- A CLI command `hidcast receivers share <name>` prints a half-block terminal QR, waits for
-  Enter, clears the screen, then prints the code.
-- QR rendering with the `qrcode` crate.
+- Settings → Receiver has **"Pair a phone…"** (`gui/pairing.rs`), which works without the dongle
+  plugged in. It shows the QR code with "Anyone with this QR code and the code that follows it
+  can control <receiver>, until its receiver is given a new key"; **Next** takes the QR code off
+  the screen and shows the code. It closes itself after 5 minutes. Closing the dialog only takes
+  the invite off the screen: a copy that was photographed or saved stays valid.
+- `hidcast receivers share <name>` prints a half-block QR code, black on white whatever the
+  terminal's colours, waits for Enter, clears the screen and its scrollback, prints the code,
+  and clears again after another Enter. It refuses to run outside a terminal.
+- The QR grid comes from the `qrcode` crate (`qr.rs`); uppercase text keeps it in alphanumeric
+  mode, version 8 at the most.
 
 **Phone:**
 
