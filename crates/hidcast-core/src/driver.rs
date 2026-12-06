@@ -829,6 +829,8 @@ impl Driver {
                     self.advance_jobs(now);
                 }
             }
+            // What the firmware understands: nothing this driver sends yet.
+            DeviceMsg::Features(_) => {}
             DeviceMsg::EnteringBootloader | DeviceMsg::Confirm => {}
         }
     }

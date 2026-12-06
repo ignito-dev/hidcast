@@ -1,7 +1,8 @@
 //! The "receiver on USB" view: a HIDCast dongle plugged into THIS computer
 //! replaces the remote-control window. Set up a new one, update or manage a
 //! known one, keep or replace the key of one from another computer, and
-//! show a setup / update in progress. Calm styling, no amber.
+//! show a setup / update in progress. Calm styling: the only colour is the
+//! cable's, which is the dongle's light (amber, or red with no key of ours).
 //!
 //! No captions: a line of text is here only when it names what is plugged
 //! in, or says something to do. A control shows only when it applies.
@@ -91,7 +92,12 @@ impl HidcastView {
     /// there is something to say, then what can be done.
     pub(super) fn usb_view(&mut self, s: &UiState, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let (t, reduced_motion) = self.motion();
-        let r = Route { mode: RouteMode::Local, flow: 0., t, reduced_motion, link_ok: false };
+        let cable = match usb_view::line(s) {
+            usb_view::Line::Ready => route::Cable::Ready,
+            usb_view::Line::NoKey => route::Cable::NoKey,
+            usb_view::Line::Grey => route::Cable::Grey,
+        };
+        let r = Route { mode: RouteMode::Local, flow: 0., t, reduced_motion, link_ok: false, cable };
         let picture = route::route(r, copy::host_title(s.platform), &usb_view::node(s), "", None, p);
         let heading = usb_view::heading(s).map(|hd| {
             div()

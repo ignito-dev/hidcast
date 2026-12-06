@@ -260,18 +260,24 @@ The window logs to a file, kept at three files of 2 MB each:
 
 ## Dongle light and button
 
-The light breathes in a colour that says what the dongle is doing (firmware 2.5.0 or later):
+The light breathes in a colour that says what the dongle is doing (firmware 2.8.0 or later).
+The line in the window is drawn in the same colours:
 
 | Light | Meaning |
 |---|---|
-| yellow, slow | not set up: no key yet (set it up in the window, or `hidcast flash`) |
-| blue, slow | set up, waiting for the app |
+| red, slow | not set up: no key yet (set it up in the window, or `hidcast flash`) |
+| amber, slow | set up, waiting for the app |
 | cyan, quick | the app is connecting |
 | green, slow | linked to the app |
-| red, slow | Bluetooth did not start (USB only) |
+| blue, slow | the app is controlling the computer the dongle is plugged into |
+| a short flicker | a key press or release arrived from the app |
+| red, quick | Bluetooth did not start (USB only) |
 | pink, quick | the button was pressed: press it again within 3 seconds for update mode |
 | white, fast blink | identify (2 s) |
 | red, fast blink | a connection was refused (wrong key) |
+
+Firmware 2.5.0 to 2.7.0 used other colours: yellow for no key, blue for waiting, green for
+linked whether or not the app was in control.
 
 Every colour is much dimmer while the computer the dongle is plugged into is asleep, off, or
 not a computer (a charger).

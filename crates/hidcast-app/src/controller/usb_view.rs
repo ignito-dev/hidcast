@@ -57,6 +57,29 @@ fn ok(title: impl Into<String>, sentence: Option<&str>) -> Option<UsbHeading> {
     h(title, sentence).map(|h| UsbHeading { ok: true, ..h })
 }
 
+/// The colour of the cable in the picture: what the dongle's own light
+/// shows in that state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Line {
+    /// One of this computer's receivers (also while it is being written): amber.
+    Ready,
+    /// No key yet, or a key this computer doesn't have: red.
+    NoKey,
+    /// Nothing plugged in, or nothing HIDCast can work with.
+    Grey,
+}
+
+pub fn line(s: &UiState) -> Line {
+    if s.local_job.is_some() {
+        return Line::Ready;
+    }
+    match s.local_device.as_ref().map(|d| &d.kind) {
+        Some(LocalKind::Known | LocalKind::BootKnown) => Line::Ready,
+        Some(LocalKind::New(_) | LocalKind::NoKey | LocalKind::UnknownKey | LocalKind::BootOther) => Line::NoKey,
+        Some(LocalKind::UnsupportedBoard | LocalKind::Unreadable(_)) | None => Line::Grey,
+    }
+}
+
 /// Heading by state: a job first, then what is plugged in.
 pub fn heading(s: &UiState) -> Option<UsbHeading> {
     if let Some(j) = &s.local_job {
@@ -185,6 +208,27 @@ mod tests {
         let mut s = state(None);
         s.phase = Phase::Searching;
         assert_eq!(ui_mode(&s), UiMode::Remote, "searching resumes");
+    }
+
+    /// The cable is drawn in the colour of the dongle's own light: amber
+    /// for one of this computer's receivers, red with no key or another
+    /// computer's.
+    #[test]
+    fn line_colours() {
+        assert_eq!(line(&state(None)), Line::Grey, "nothing plugged in");
+        assert_eq!(line(&state(Some(running(2, (0, 2, 0))))), Line::Ready, "one of ours");
+        assert_eq!(line(&state(Some(running(1, (0, 1, 0))))), Line::Ready, "whatever its firmware");
+        assert_eq!(line(&state(Some(running(9, (0, 2, 0))))), Line::NoKey, "another computer's key");
+        assert_eq!(line(&state(Some(boot()))), Line::NoKey, "new dongle");
+        let no_key = Detected::Running {
+            serial: None,
+            info: Ok(FwInfo { dev_id: None, version: (0, 2, 0), flavor: Some(Flavor::Release), board: "nicenano".into(), last_reset: ResetInfo::default() }),
+        };
+        assert_eq!(line(&state(Some(no_key))), Line::NoKey, "firmware, no key");
+        // While it is being written it is this computer's, whatever shows up.
+        let mut s = state(None);
+        s.local_job = Some(job(LocalJobKind::Update, None));
+        assert_eq!(line(&s), Line::Ready);
     }
 
     #[test]
