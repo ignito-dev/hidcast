@@ -16,7 +16,7 @@ use hidcast_proto::keypage::KeyPage;
 use hidcast_proto::usb::{Flavor, LfClock};
 
 use crate::controller::local::{
-    self, BootloaderKind, BundledInfo, Conflict, Detected, Expect, FwInfo, NoBootloader, RestartError, default_receiver_name,
+    self, BootKey, BootloaderKind, BundledInfo, Conflict, Detected, Expect, FwInfo, NoBootloader, RestartError, default_receiver_name,
 };
 use crate::dongle::{self, Target, pick_target, wait_for_bootloader};
 use crate::firmware;
@@ -238,6 +238,16 @@ pub enum ReceiversCmd {
     /// Swap ⌘ and Ctrl in what you type while in control: auto (on for a
     /// Mac controlling a Windows or Linux PC), on or off.
     SetSwap { receiver: String, swap: String },
+    /// Use a receiver that was set up on another computer from this one
+    /// too, keeping its key: with that receiver in update mode on this
+    /// computer's USB (press its button twice quickly), read its key and
+    /// save it here. Afterwards run `hidcast flash --update`, or unplug it
+    /// and plug it in again.
+    Adopt {
+        /// The name to save it under (default: HIDCast, HIDCast 2, …).
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Save every known receiver, key and settings, to one
     /// password-protected backup file. Asks for the password.
     Export {
@@ -376,6 +386,13 @@ fn devices() -> Result<()> {
                 bootloader_desc(p)
             ),
             None => println!("    profile:    UNKNOWN board; not supported yet"),
+        }
+        // Update mode shows the board's flash, its key included. Only the
+        // key's ID is printed.
+        match dongle::boot_key(d) {
+            BootKey::Id(id) => println!("    key:        {} (`hidcast receivers adopt` saves it on this computer)", dev_id_hex(id)),
+            BootKey::Blank => println!("    key:        none"),
+            BootKey::Unknown => {}
         }
     }
     println!("Nordic DFU serial ports:");
@@ -1089,6 +1106,31 @@ fn receivers(cmd: &ReceiversCmd, store: &KeyStore) -> Result<()> {
             let n = crate::backup::export_to(store, file, &password)?;
             println!("Saved {n} receiver(s) to {}.", file.display());
             println!("Anyone with this file and its password can control those computers, until each receiver is given a new key.");
+        }
+        ReceiversCmd::Adopt { name } => {
+            let Some(Target::Uf2(drive)) = pick_target(None)? else {
+                bail!("no receiver in update mode found. Plug it into this computer and press its button twice quickly, then retry.");
+            };
+            let profile = drive.profile.ok_or_else(|| anyhow!("the board in update mode is not one HIDCast knows"))?;
+            let k = flash::read_key_page(&drive.root, profile)?
+                .ok_or_else(|| anyhow!("the board in update mode has no HIDCast key. Set it up with `hidcast flash`."))?;
+            match store.psk(k.dev_id)? {
+                Some(have) if have == k.psk => println!("The key of receiver {} is already saved on this computer.", dev_id_hex(k.dev_id)),
+                Some(_) => bail!(
+                    "this computer has another key saved for receiver {0}. Remove it first (`hidcast receivers forget {0}`), then retry.",
+                    dev_id_hex(k.dev_id)
+                ),
+                None => {
+                    let name = match name {
+                        Some(n) => n.clone(),
+                        None => default_receiver_name(store.list()?.iter().map(|r| r.name.as_str())),
+                    };
+                    let m = store.add(k.dev_id, &k.psk, &name, profile.name)?;
+                    println!("Saved the key of receiver {} as {:?} (key in {}).", m.dev_id, m.name, store.describe());
+                    println!("The computers that already use this receiver keep working.");
+                }
+            }
+            println!("It is still in update mode: run `hidcast flash --update`, or unplug it and plug it in again.");
         }
         ReceiversCmd::Import { file, password_file } => {
             let password = backup_password(password_file.as_deref(), false)?;

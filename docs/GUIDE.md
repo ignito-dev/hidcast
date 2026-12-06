@@ -188,6 +188,16 @@ or `hidcast flash --update`).
   firmware bundled with the app, only the 4 KiB key page is written (16 UF2 blocks); otherwise
   (or over Nordic DFU) the whole image is. `hidcast flash` does the same; `--full` forces the
   whole image.
+- **A receiver from another computer** (one whose key this computer doesn't have) can be used
+  from this one too, without changing its key. Plug it in here and press its button twice
+  quickly: in update mode the window reads which key it holds and offers two things.
+  **Use it on this computer too** copies the key to this computer, updates the receiver's
+  firmware and leaves its key alone, so the computers that already use it keep working.
+  **Set up again…** gives it a new key instead, and every other computer loses it. On the
+  command line: `hidcast receivers adopt`, then `hidcast flash --update`. A receiver of this
+  computer that is in update mode is recognised the same way and gets **Update firmware**.
+  This works with UF2 boards (the MDK dongle), whose update mode shows the key; see
+  [Security](#security-in-short) for what that means.
 
 Only one HIDCast window runs at a time; opening it again brings the window forward.
 
@@ -319,7 +329,10 @@ the measured error.
 - The dongle has no command to change its key; that takes a reflash, which needs physical access.
 - **Physical access = key access.** In its bootloader (two presses of its button), the dongle's flash, key
   included, is readable over USB by whatever it is plugged into. If a dongle is lost, `hidcast
-  receivers forget` it.
+  receivers forget` it. HIDCast uses the same fact openly: "Use it on this computer too" reads
+  the key of a receiver in update mode and saves it. It adds nothing an attacker didn't have:
+  it needs the dongle in hand and its button pressed, and a running release receiver still
+  gives its key to nobody.
 - **Deploy release firmware.** The released apps bundle it, and so does the quick start above
   (`FLAVOR=release ./firmware/build.sh all`). `hidcast flash --firmware
   firmware/dist/release/hidcast-<board>.bin` writes a release image whatever else is built.

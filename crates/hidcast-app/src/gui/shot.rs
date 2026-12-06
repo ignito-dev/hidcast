@@ -99,6 +99,9 @@ pub const PHASES: &[&str] = &[
     "usb-known-update",
     "usb-unknown",
     "usb-unknown-button",
+    "usb-boot-other",
+    "usb-boot-known",
+    "usb-adopted",
     "usb-flashing",
     "usb-done",
     "usb-crash",
@@ -143,7 +146,7 @@ pub const HERO_STATES: &[&str] = &[
 
 /// Receiver-view states whose body (below the intro's hairline) must sit
 /// at the same y.
-pub const USB_STATES: &[&str] = &["usb-known", "usb-known-update", "usb-flashing", "usb-done", "usb-crash", "usb-new", "usb-unknown", "usb-unknown-button"];
+pub const USB_STATES: &[&str] = &["usb-known", "usb-known-update", "usb-flashing", "usb-done", "usb-crash", "usb-new", "usb-unknown", "usb-unknown-button", "usb-boot-other", "usb-boot-known", "usb-adopted"];
 
 /// Receiver-view states: also rendered tall (`<phase>-tall-<tag>.png`) so
 /// the whole body shows.

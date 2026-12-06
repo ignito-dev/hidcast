@@ -608,6 +608,9 @@ pub enum UiCommand {
     /// Local receiver: provision a new key with this name and layout (a new
     /// dongle, "Set up again on this computer", "Replace key").
     SetUpLocal { name: String, layout: Layout },
+    /// Local receiver from another computer, in update mode: keep its key
+    /// and save it here under this name ([`LocalJobKind::Adopt`]).
+    AdoptLocal { name: String, layout: Layout },
     /// Local receiver: firmware update, key kept.
     UpdateLocal,
     IdentifyLocal,
@@ -1589,7 +1592,7 @@ impl Core {
             Job::LocalDone(id, r) => {
                 if self.local_task.as_ref().is_some_and(|t| t.0 == id) {
                     let task_dev_id = self.local_task.take().and_then(|t| t.1);
-                    let set_up = r.is_ok() && self.s.local_job.as_ref().is_some_and(|j| j.kind == LocalJobKind::SetUp);
+                    let set_up = r.is_ok() && self.s.local_job.as_ref().is_some_and(|j| j.kind != LocalJobKind::Update);
                     let before: HashSet<u64> = self.receivers.iter().map(|r| r.dev_id).collect();
                     match &r {
                         Ok(m) => self.notice(format!("[receiver] {m}")),
@@ -1606,8 +1609,11 @@ impl Core {
                     // A receiver just set up (or given a new key) is the one
                     // to use next: its key is known from the start, a new
                     // one's is the entry the setup added.
-                    let written = task_dev_id.or_else(|| only_new(&before, &self.receivers));
-                    if set_up && let Some(id) = written.filter(|id| self.receivers.iter().any(|r| r.dev_id == *id)) {
+                    // (In update mode the ID it had is known too, and is
+                    // gone from the list once it has a new key.)
+                    let saved = |id: &u64| self.receivers.iter().any(|r| r.dev_id == *id);
+                    let written = task_dev_id.filter(saved).or_else(|| only_new(&before, &self.receivers));
+                    if set_up && let Some(id) = written.filter(saved) {
                         self.connect(id);
                     } else if let Some(id) = self.selected {
                         if self.receivers.iter().any(|r| r.dev_id == id) {
@@ -1744,6 +1750,7 @@ impl Core {
             UiCommand::DismissConfirm => self.s.confirm_request = None,
             UiCommand::ClearError => self.s.last_error = None,
             UiCommand::SetUpLocal { name, layout } => self.start_local_job(LocalJobKind::SetUp, name, layout),
+            UiCommand::AdoptLocal { name, layout } => self.start_local_job(LocalJobKind::Adopt, name, layout),
             UiCommand::UpdateLocal => self.start_local_job(LocalJobKind::Update, String::new(), Layout::default()),
             UiCommand::IdentifyLocal => {
                 if let Some(d) = self.s.local_device.as_ref().filter(|d| d.is_running()) {
@@ -2215,12 +2222,14 @@ impl Core {
         let id = rand_id();
         let title = match (kind, &dev.kind) {
             (LocalJobKind::Update, _) => "Updating the receiver's firmware",
+            (LocalJobKind::Adopt, _) => "Adding the receiver to this computer",
+            (LocalJobKind::SetUp, LocalKind::BootKnown) => "Replacing the receiver's key",
             (LocalJobKind::SetUp, LocalKind::Known) => "Replacing the receiver's key",
             (LocalJobKind::SetUp, _) => "Setting up the receiver",
         };
         let device = match (&dev.name, kind) {
             (Some(n), _) => Some(n.clone()),
-            (None, LocalJobKind::SetUp) if !name.trim().is_empty() => Some(name.trim().to_string()),
+            (None, LocalJobKind::SetUp | LocalJobKind::Adopt) if !name.trim().is_empty() => Some(name.trim().to_string()),
             _ => None,
         };
         self.s.local_job = Some(LocalJobView {
