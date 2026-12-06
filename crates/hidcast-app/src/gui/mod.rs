@@ -313,14 +313,13 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
         hotkey_text: banner::hotkey_text(hotkey, p),
         hotkey_short: banner::hotkey_short(hotkey, p),
         hotkey_caps: copy::hotkey_caps(hotkey, p),
-        emergency_text: capture_ext::emergency_help(),
         key_store: KeyStoreView {
             backend: Some(KeyBackend::File),
             switchable: true,
             detail: "~/Library/Application Support/hidcast/keys.json, readable only by you".into(),
             ..Default::default()
         },
-        prefs: PrefsView { hotkey: hotkey.to_string(), sounds: true, launch_at_login: Some(false), usage_entries: 0, recording_hotkey: false },
+        prefs: PrefsView { hotkey: hotkey.to_string(), sounds: true, both_shifts: true, launch_at_login: Some(false), usage_entries: 0, recording_hotkey: false },
         macro_library: demo_library(),
         packaged: true,
         ..Default::default()
@@ -356,7 +355,6 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
         "command" => s.phase = Phase::CommandLayer,
         "auto" => s.phase = auto("the link to the receiver was lost"),
         // The other auto-release reasons (shots check the banner text wraps).
-        "auto-emergency" => s.phase = auto("emergency release (both Shift keys held)"),
         "auto-limit" => s.phase = auto("maximum capture time reached"),
         "auto-os" => s.phase = auto("the OS turned input capture off"),
         "auto-forced" => s.phase = auto("released by HIDCast (error or shutdown)"),

@@ -30,7 +30,7 @@ rather not dig out another keyboard.
 - Send keys your own computer keeps for itself, like Ctrl+Alt+Del or Win+L
 - Macros, and typing out your clipboard
 - Detects whether the other computer runs Windows, macOS or Linux, and adapts its shortcuts
-- An emergency release that always works: hold both Shift keys for 3 seconds
+- A second way back that doesn't depend on your shortcut: hold both Shift keys
 
 ## What you need
 

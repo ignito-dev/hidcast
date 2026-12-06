@@ -40,7 +40,7 @@ mod backend;
 
 pub use hotkey::{Chord, FinalKey, HotkeyConfig, HotkeyParseError};
 pub use keymap::{chord_hold_ms, parse_chord, parse_key_name, HidKey, OsKey, CAPS_LOCK_MIN_HOLD_MS};
-pub use router::{Command, Mode, MouseHandle, Output, ReleaseReason, Router, RouterConfig};
+pub use router::{BOTH_SHIFTS_HOLD, Command, Mode, MouseHandle, Output, ReleaseReason, Router, RouterConfig};
 
 #[cfg(target_os = "macos")]
 pub use backend::macos::{MacPermissions, check_permissions as mac_permissions, request_permissions as mac_request_permissions};

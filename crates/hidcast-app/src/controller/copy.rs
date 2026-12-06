@@ -235,7 +235,6 @@ pub fn auto_release_text(reason: &str, p: KeyPlatform) -> String {
         "the OS turned input capture off" => {
             if p == KeyPlatform::Mac { "macOS turned input capture off".into() } else { "The system turned input capture off".into() }
         }
-        r if r.starts_with("emergency release") => "Emergency release (both Shift keys held)".to_string(),
         r if r.starts_with("released by HIDCast") => "HIDCast stopped control (an error, or quitting)".into(),
         // Control never left this computer in these two.
         capture_ext::PENDING_TIMEOUT => {

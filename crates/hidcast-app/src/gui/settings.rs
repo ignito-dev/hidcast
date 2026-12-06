@@ -134,6 +134,22 @@ impl HidcastView {
 
         // --- Taking control.
         col = col.child(section("Take or return control")).child(self.hotkey_rows(&s, p, window, cx));
+        let cmd = self.cmd.clone();
+        let view = cx.entity().downgrade();
+        col = col.child(row(
+            "Holding both Shift keys returns control",
+            Switch::new("both-shifts")
+                .checked(s.prefs.both_shifts)
+                .accessibility_label("Holding both Shift keys returns control")
+                .on_click(move |on, _, cx| {
+                    cmd.send(UiCommand::SetBothShifts(*on));
+                    let _ = view.update(cx, |this, cx| {
+                        this.state.prefs.both_shifts = *on;
+                        cx.notify();
+                    });
+                })
+                .into_any_element(),
+        ));
 
         // --- This computer.
         let cmd = self.cmd.clone();

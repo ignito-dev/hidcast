@@ -207,11 +207,13 @@ pub struct Prefs {
     /// The grab toggle (`HotkeyConfig` syntax); `None` = the default.
     pub hotkey: Option<String>,
     pub sounds: bool,
+    /// Holding both Shift keys returns control too.
+    pub both_shifts: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { hotkey: None, sounds: true }
+        Prefs { hotkey: None, sounds: true, both_shifts: true }
     }
 }
 
@@ -368,7 +370,7 @@ pub enum Phase {
     Captured,
     /// Captured, and the next key is a command.
     CommandLayer,
-    /// The grab ended on its own (link loss, emergency, …); shown until `until`.
+    /// The grab ended on its own (link loss, the time limit, …); shown until `until`.
     AutoReleased { reason: String, until: Instant },
 }
 
@@ -467,7 +469,6 @@ pub struct UiState {
     /// "double-tap Right ⌥".
     pub hotkey_short: String,
     /// "hold both Shift keys 3 s".
-    pub emergency_text: String,
     /// The grab toggle as keycaps (see [`copy::hotkey_caps`]).
     pub hotkey_caps: copy::HotkeyCaps,
     /// The link actor gave up (fatal rejection); a new selection restarts it.
@@ -511,6 +512,8 @@ pub struct PrefsView {
     /// The active hotkey (`HotkeyConfig` syntax).
     pub hotkey: String,
     pub sounds: bool,
+    /// Holding both Shift keys returns control too.
+    pub both_shifts: bool,
     /// `None`: not available on this system / build.
     pub launch_at_login: Option<bool>,
     /// Soft-key uses remembered (for "Reset").
@@ -576,6 +579,8 @@ pub enum UiCommand {
     /// The settings sheet is recording a shortcut: the hotkey is off.
     RecordingHotkey(bool),
     SetSounds(bool),
+    /// Holding both Shift keys returns control (a second way, next to the hotkey).
+    SetBothShifts(bool),
     SetLaunchAtLogin(bool),
     /// Forget which soft keys were used.
     ResetUsage,
@@ -701,6 +706,9 @@ impl Controller {
     pub fn spawn(mut cfg: ControllerConfig, deps: Deps) -> std::io::Result<ControllerHandle> {
         // The saved hotkey, unless the command line chose one.
         let prefs = deps.app.load_prefs();
+        if !prefs.both_shifts {
+            cfg.router.both_shifts_release = None;
+        }
         if !cfg.hotkey_from_args
             && let Some(saved) = prefs.hotkey.as_deref()
         {
@@ -736,7 +744,6 @@ impl Controller {
             hotkey_text: banner::hotkey_text(&cfg.router.hotkey, cfg.platform),
             hotkey_short: banner::hotkey_short(&cfg.router.hotkey, cfg.platform),
             hotkey_caps: copy::hotkey_caps(&cfg.router.hotkey, cfg.platform),
-            emergency_text: capture_ext::emergency_help(),
             capture: CaptureView { backend: backend_name, ..Default::default() },
             packaged: cfg.packaged,
             ..Default::default()
@@ -1103,6 +1110,7 @@ impl Core {
         self.s.prefs = PrefsView {
             hotkey: self.hotkey.to_string(),
             sounds: self.prefs.sounds,
+            both_shifts: self.prefs.both_shifts,
             launch_at_login: self.app.launch_at_login(),
             usage_entries: self.usage.entries.len(),
             recording_hotkey: false,
@@ -1365,8 +1373,9 @@ impl Core {
                     self.auto_released = Some((why.clone(), Instant::now() + self.cfg.auto_release_banner));
                 }
                 self.notice(format!("== RELEASED ({why}): input stays on this computer =="));
+                // Both Shift keys stop everything, as every automatic release does.
                 if let Some(j) = &self.job
-                    && (auto || j.while_captured)
+                    && (auto || j.while_captured || r == ReleaseReason::BothShifts)
                 {
                     self.notice(format!("[macro] {}: cancelled by the release", j.name));
                     self.cancel_job();
@@ -1671,6 +1680,12 @@ impl Core {
                 self.s.prefs.sounds = on;
                 self.save_prefs();
             }
+            UiCommand::SetBothShifts(on) => {
+                self.prefs.both_shifts = on;
+                self.s.prefs.both_shifts = on;
+                self.router.set_both_shifts_release(on.then_some(hidcast_capture::BOTH_SHIFTS_HOLD));
+                self.save_prefs();
+            }
             UiCommand::SetLaunchAtLogin(on) => {
                 if let Err(e) = self.app.set_launch_at_login(on) {
                     self.warn(format!("Could not change “Open at login”: {e}"));
@@ -1861,8 +1876,8 @@ impl Core {
     /// then holds again what the user holds (captured input). A
     /// release-all from here would make the link forget those keys, and a
     /// modifier held down across the cancel would be up on the target.
-    /// Releases that must let go of everything (the hotkey, the emergency
-    /// release, a lost link) are the router's, and reach the link directly.
+    /// Releases that must let go of everything (the hotkey, both Shift
+    /// keys, a lost link) are the router's, and reach the link directly.
     fn cancel_job(&mut self) {
         if let Some(j) = &self.job {
             j.cancel.cancel();
