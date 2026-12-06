@@ -320,7 +320,7 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             backend: Some(KeyBackend::File),
             switchable: true,
             detail: "~/Library/Application Support/hidcast/keys.json, readable only by you".into(),
-            busy: false,
+            ..Default::default()
         },
         prefs: PrefsView { hotkey: hotkey.to_string(), sounds: true, launch_at_login: Some(false), usage_entries: 0, recording_hotkey: false },
         macro_library: demo_library(),
@@ -445,6 +445,7 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             with_os(&mut s, Some(TargetOs::Linux), None, SwapSetting::On);
             s.phase = Phase::Captured;
         }
+        "settings-backup" => s.key_store.backup_result = Some(Ok("Added 2 receivers. 1 receiver was already saved here.".into())),
         "settings-target" => with_os(&mut s, Some(TargetOs::Windows), None, SwapSetting::Auto),
         // Saved receivers that are long gone, one with a name too long for its row.
         "receivers" => {

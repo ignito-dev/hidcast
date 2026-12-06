@@ -30,6 +30,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "signal", "
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 keyring = "4.2.0"
+rpassword = "7.5.5"
 directories = "6.0.0"
 getrandom = "0.4.3"
 serde = { version = "1", features = ["derive"] }

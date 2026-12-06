@@ -275,6 +275,12 @@ impl SecretStore for MigratingSecrets {
     }
 }
 
+/// Write a file with secrets in it at a path the user chose (a key backup):
+/// owner-only, in one step. Its directory is the user's and is left alone.
+pub fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
+    write_atomic(path, data, Access::Private { own_dir: false })
+}
+
 /// Who may read a file [`write_atomic`] writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Access {
@@ -637,6 +643,36 @@ impl KeyStore {
             swap_cmd_ctrl: None,
             typing: None,
         };
+        m.receivers.push(meta.clone());
+        if let Err(e) = self.save(&m) {
+            let _ = self.secrets.delete(dev_id);
+            return Err(e);
+        }
+        Ok(meta)
+    }
+
+    /// Record a receiver that comes from a key backup, settings and all.
+    /// Its name gets a number when another receiver here already has it
+    /// ("Press" becomes "Press 2"). Secret first, as in [`Self::add`].
+    pub fn add_imported(&self, mut meta: ReceiverMeta, psk: &Psk) -> Result<ReceiverMeta> {
+        let mut m = self.load()?;
+        let dev_id = meta.dev_id()?;
+        meta.dev_id = dev_id_hex(dev_id);
+        if m.receivers.iter().any(|r| r.dev_id == meta.dev_id) {
+            bail!("receiver {} is already in the key store", meta.dev_id);
+        }
+        let base = match meta.name.trim() {
+            "" => "HIDCast".to_owned(),
+            n => n.to_owned(),
+        };
+        let taken = |n: &str| m.receivers.iter().any(|r| r.name == n);
+        meta.name = base.clone();
+        let mut i = 2;
+        while taken(&meta.name) {
+            meta.name = format!("{base} {i}");
+            i += 1;
+        }
+        self.secrets.set(dev_id, psk)?;
         m.receivers.push(meta.clone());
         if let Err(e) = self.save(&m) {
             let _ = self.secrets.delete(dev_id);
