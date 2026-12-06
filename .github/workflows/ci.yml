@@ -1,12 +1,13 @@
 name: CI
 
-# Every change reaches main through a pull request (CLAUDE.md, "Git
-# workflow"), so CI runs there and once more on main after the merge. Running
-# on every push as well built each pull request twice.
+# Every CI run costs money, so CI does not run on pull requests or on main:
+# the owner decided that on 6 December 2026. Between releases a change is
+# tested on the computer it is written on (CLAUDE.md, "Test locally"). CI runs
+# for a release (a v* tag, next to the Release workflow) and when someone
+# starts it by hand ("Run workflow").
 on:
   push:
-    branches: [main]
-  pull_request:
+    tags: ["v*"]
   workflow_dispatch:
 
 env:
