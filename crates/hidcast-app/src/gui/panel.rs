@@ -41,6 +41,31 @@ fn note(icon: IconName, color: Hsla, text: impl Into<SharedString>, p: &Palette)
         .child(div().flex_1().min_w_0().text_color(p.text).child(text.into()))
 }
 
+/// Something to do by hand before anything else here works: a raised card
+/// with its own title, so it isn't read as one more line of details.
+fn callout(title: &'static str, text: impl Into<SharedString>, p: &Palette) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(12.))
+        .p(px(14.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(p.cap_edge)
+        .bg(p.raised)
+        .child(div().pt(px(2.)).child(Icon::new(IconName::CircleAlert).size(px(18.)).text_color(p.text)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_color(p.muted).child(text.into())),
+        )
+}
+
 /// The receiver view's fixed intro (px): illustration, heading, sentence.
 /// The same height in every state, so the body never moves.
 pub mod intro {
@@ -242,11 +267,17 @@ impl HidcastView {
                 let other = d.kind == LocalKind::UnknownKey;
                 let manual = d.update_path == UpdatePath::Manual;
                 let label = if other { format!("Set up again on {host}") } else { "Set up receiver".into() };
+                col = col.when(no_fw, |c| c.child(fw_missing()));
+                // The form can't be used until the receiver is in update
+                // mode, and comes back then (`LocalKind::New`): until then
+                // the one thing to do stands alone.
+                col = if manual {
+                    col.child(callout(local::BUTTON_TITLE, local::BUTTON_THEN_SET_UP, p))
+                } else {
+                    col.child(self.setup_form(d, label, other, d.can_write(), window, cx))
+                };
                 col = col
-                    .when(no_fw, |c| c.child(fw_missing()))
-                    .when(manual, |c| c.child(note(IconName::Info, p.muted, local::MANUAL_BOOTLOADER, p)))
-                    .child(self.setup_form(d, label, other, d.can_write() && !manual, window, cx))
-                    .when(other, |c| c.child(div().text_size(px(size::SMALL)).text_color(p.muted).child(local::REPLACE_KEY_WARNING)))
+                    .when(other, |c| c.child(div().text_size(px(size::SMALL)).text_color(p.muted).child(local::SET_UP_AGAIN_WARNING)))
                     .child(self.fw_rows(d, p));
             }
             LocalKind::UnsupportedBoard | LocalKind::Unreadable(_) => {
@@ -320,7 +351,7 @@ impl HidcastView {
         });
         let settings = d.dev_id().map(|id| TargetSettings::stored(&self.cmd, id, d.os_override, d.swap, s.platform));
         let name_row = div().flex().items_center().gap(px(6.)).child(div().truncate().min_w_0().child(name.clone())).child(rename);
-        col.when(manual, |c| c.child(note(IconName::Info, p.muted, local::MANUAL_BOOTLOADER, p)))
+        col.when(manual, |c| c.child(callout(local::BUTTON_TITLE, local::BUTTON_THEN_UPDATE, p)))
             .child(div().flex().flex_wrap().items_center().gap(px(10.)).child(update).child(identify))
             .child(self.fw_rows(d, p))
             .child(
