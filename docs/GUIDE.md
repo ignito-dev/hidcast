@@ -372,7 +372,8 @@ moves weekly).
 - Cross-checking Windows from macOS: `cargo check --target x86_64-pc-windows-msvc` runs
   `embed-resource` (GPUI's manifest and the app icon), which needs `llvm-rc` on `PATH`
   (`brew install llvm`, then add `$(brew --prefix llvm)/bin`). A Linux cross-check from macOS
-  needs the packages above for the target (pkg-config), so it is done in CI instead.
+  needs the packages above for the target (pkg-config), so Linux is checked on a Linux computer,
+  or by CI at a release.
 
 ## How changes get in
 
@@ -382,12 +383,21 @@ Every change goes through a branch and a pull request; `main` only changes by me
 git config core.hooksPath .githooks     # once per clone: refuses commits on main and pushes to it
 git switch main && git pull --ff-only
 git switch -c short-name-for-the-change
-# ...edit, commit...
+# ...edit...
+cargo test --workspace --locked         # test on this computer: no CI runs on a pull request
+cargo clippy --workspace --all-targets --locked -- -D warnings
+# ...commit...
 git push -u origin HEAD
-gh pr create --fill                     # CI runs on the pull request
-gh pr merge --rebase                    # when CI is green; GitHub deletes the branch
+gh pr create --fill
+gh pr merge --rebase                    # GitHub deletes the branch
 git switch main && git pull --ff-only
 ```
+
+Every CI run costs money, so CI runs only for a release (a `v*` tag) and when started by hand
+(Actions → CI → Run workflow). Between releases each change is tested on the computer it is
+written on; what else to run for firmware, the phone's core and the window is in
+[CLAUDE.md](../CLAUDE.md) ("Test locally"). Windows, Linux and macOS are all built and tested
+again at the next release, so a pull request says which OS it was tested on.
 
 Merging is not releasing: a release is a `v<version>` tag on `main` (below). The rules Claude
 follows for this are in [CLAUDE.md](../CLAUDE.md).
@@ -397,6 +407,10 @@ follows for this are in [CLAUDE.md](../CLAUDE.md).
 `.github/workflows/release.yml` builds everything on a `v*` tag and makes a **draft** GitHub
 Release with SHA-256 sums. Run it by hand (Actions → Release → Run workflow) to build without
 releasing.
+
+The same tag starts CI (`.github/workflows/ci.yml`): the tests and the linter on Windows, Linux
+and macOS, the phone's core, and the firmware for every board. That is the only time the three
+systems are all tested, so publish the draft only once that run is green.
 
 **Version numbers.** Bump them before tagging, and with every change that warrants it:
 

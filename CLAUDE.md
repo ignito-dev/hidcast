@@ -39,14 +39,15 @@ have to ask for each step. So for any change to this repository, do all of this 
    Never commit on `main`.
 2. **One topic per branch.** A second, unrelated change gets its own branch and pull request,
    started from `main` again. Small pull requests are the point: easy to read, easy to undo.
-3. **Commit** with the version bump the rules above ask for, then **push the branch**
+3. **Test locally** ("Test locally" below), on the computer you are working on. Fix what fails
+   before going on. A change is not ready for a pull request while a local test is red.
+4. **Commit** with the version bump the rules above ask for, then **push the branch**
    (`git push -u origin HEAD`) and **open a pull request** against `main`. The description says
-   what changed, what was tested and what was not.
-4. **Wait for CI.** Fix failures on the same branch. A pull request is not done while a check
-   is red.
-5. **Merge when CI is green**, unless the owner asked to hold it (for example to test a build on
-   hardware first). Use a rebase merge, which keeps each commit; squash instead if the branch
-   has fix-up commits that mean nothing on their own. Merging is not releasing.
+   what changed, what was tested (the commands and the OS) and what was not.
+5. **Merge once the local tests pass**, unless the owner asked to hold it (for example to test a
+   build on hardware first). No CI runs on a pull request, so there is no check to wait for.
+   Use a rebase merge, which keeps each commit; squash instead if the branch has fix-up commits
+   that mean nothing on their own. Merging is not releasing.
 6. **Tidy up.** GitHub deletes the branch on merge. Locally: `git switch main`,
    `git pull --ff-only`, `git branch -D <short-topic>`.
 7. **Say what happened**: the pull request link, that it is merged, and anything still untested.
@@ -63,7 +64,8 @@ What keeps this in place:
 - On GitHub, merged branches are deleted automatically and merge commits are off (history stays
   linear). Branch protection is not available: the repository is private on the free plan. So
   nothing on GitHub's side stops a push to `main`; the hooks and these rules do.
-- CI runs on pull requests and on `main`. A branch without a pull request gets no CI.
+- CI does not run on pull requests or on `main` (the owner's decision, 6 December 2026): the
+  local tests below are the check before a merge.
 
 ## Test locally (before every pull request)
 
@@ -89,8 +91,10 @@ The pull request says which commands were run and on which OS. Local tests cover
 so plainly when a change touches code that only another OS builds (a capture backend, for
 example), and test it on that OS when there is one to hand.
 
-Do not push extra commits or open extra pull requests just to see what CI says, and do not
-start CI by hand unless the owner asks.
+CI still exists (`.github/workflows/ci.yml`): it runs for a `v*` tag, next to the release
+build, and by hand (Actions → CI → Run workflow). That is where Windows, Linux and macOS are
+all built and tested, so a release is not published while its CI run is red. Do not start CI
+by hand unless the owner asks.
 
 ## Commit messages and pull requests
 
