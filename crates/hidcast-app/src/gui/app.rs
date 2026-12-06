@@ -563,20 +563,16 @@ impl HidcastView {
             .when(tone == copy::Tone::Problem, |d| d.child(Icon::new(IconName::TriangleAlert).size(px(20.)).flex_none().text_color(theme::red())))
             .child(div().min_w_0().truncate().child(title));
 
-        // The one primary action.
+        // The one primary action. While in control it can't be clicked (the
+        // mouse is on the other computer), so it is greyed out and keeps its
+        // label: the shortcut under it is the way back.
         let cmd = self.cmd.clone();
         // Waiting for keys to be let go: the button takes the request back.
         let pending = s.phase == Phase::Pending;
         let can_take = s.capture.running && s.link_up && !captured && s.control_blocked.is_none();
-        let label = if captured {
-            copy::RETURN_CONTROL
-        } else if pending {
-            copy::CANCEL
-        } else {
-            copy::TAKE_CONTROL
-        };
-        let enabled = captured || pending || can_take;
-        let disabled_why: Option<String> = if enabled {
+        let label = if pending { copy::CANCEL } else { copy::TAKE_CONTROL };
+        let enabled = pending || can_take;
+        let disabled_why: Option<String> = if enabled || captured {
             None
         } else if !s.capture.running {
             Some("Input capture is off on this computer.".into())
@@ -595,8 +591,8 @@ impl HidcastView {
             .text_size(px(size::HEADING))
             .disabled(!enabled)
             .when_some(disabled_why, |b, why| b.tooltip(why))
-            .on_click(move |_, _, _| cmd.send(if captured || pending { UiCommand::Release } else { UiCommand::Capture }));
-        let button_slot = div().flex().flex_none().items_center().h(px(hero::BUTTON)).mt(px(hero::BUTTON_GAP)).child(btn);
+            .on_click(move |_, _, _| cmd.send(if pending { UiCommand::Release } else { UiCommand::Capture }));
+        let button_slot = div().flex().flex_none().items_center().justify_center().h(px(hero::BUTTON)).mt(px(hero::BUTTON_GAP)).child(btn);
 
         // The shortcut that does the same, in small under the button.
         let mut caps = s.hotkey_caps.keys.clone();
@@ -604,6 +600,8 @@ impl HidcastView {
             caps = vec![s.hotkey_short.clone()];
         }
         let in_control = s.phase == Phase::Captured;
+        let does = if captured { copy::RETURN_CONTROL } else { label };
+        let usable = captured || enabled;
         let keys = div()
             .flex()
             .flex_none()
@@ -613,10 +611,10 @@ impl HidcastView {
             .mt(px(hero::KEYS_GAP))
             .text_size(px(size::SMALL))
             .text_color(p.muted)
-            .when(!enabled, |d| d.opacity(0.5))
+            .when(!usable, |d| d.opacity(0.5))
             // The command layer's own keys are in the box above.
             .when(s.phase != Phase::CommandLayer, |d| {
-                d.child(format!("{label}:"))
+                d.child(format!("{does}:"))
                     .child(keycaps(&caps, CapSize::Small, CapOn::Surface, p))
                     .when(in_control, |d| d.child("then").child(keycap("Esc", CapSize::Small, CapOn::Surface, p)))
             });
