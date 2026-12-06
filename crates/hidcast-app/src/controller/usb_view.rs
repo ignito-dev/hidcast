@@ -40,32 +40,39 @@ pub struct UsbHeading {
     pub sentence: Option<String>,
     /// It reports a failure (shown in red).
     pub problem: bool,
+    /// It reports that all is well (a green tick next to the title).
+    pub ok: bool,
 }
 
 const MOVE_IT: &str = "Unplug it and plug it into the computer you want to control.";
 const KEEP_IT: &str = "Keep it plugged in until this finishes.";
+const READY: &str = "This receiver is set up. Plug it into the computer you want to control.";
 
 fn h(title: impl Into<String>, sentence: Option<&str>) -> Option<UsbHeading> {
-    Some(UsbHeading { title: title.into(), sentence: sentence.map(str::to_owned), problem: false })
+    Some(UsbHeading { title: title.into(), sentence: sentence.map(str::to_owned), problem: false, ok: false })
 }
 
-/// Heading by state: a job first, then what is plugged in. `None` for one
-/// of this computer's receivers, running: its name is in the picture above,
-/// and its settings follow.
+/// The same, for good news.
+fn ok(title: impl Into<String>, sentence: Option<&str>) -> Option<UsbHeading> {
+    h(title, sentence).map(|h| UsbHeading { ok: true, ..h })
+}
+
+/// Heading by state: a job first, then what is plugged in.
 pub fn heading(s: &UiState) -> Option<UsbHeading> {
     if let Some(j) = &s.local_job {
         return match (&j.outcome, j.kind) {
             (None, LocalJobKind::Update) => h("Updating firmware…", Some(KEEP_IT)),
             (None, LocalJobKind::SetUp) => h("Setting up…", Some(KEEP_IT)),
             (None, LocalJobKind::Adopt) => h("Adding it to this computer…", Some(KEEP_IT)),
-            (Some(Ok(_)), LocalJobKind::SetUp | LocalJobKind::Adopt) => h("Done", Some(MOVE_IT)),
+            (Some(Ok(_)), LocalJobKind::SetUp | LocalJobKind::Adopt) => ok("Done", Some(MOVE_IT)),
             // "Updated to 2.7.0 (release)".
-            (Some(Ok(m)), LocalJobKind::Update) => h(m.trim_end_matches('.'), None),
+            (Some(Ok(m)), LocalJobKind::Update) => ok(m.trim_end_matches('.'), None),
             // What went wrong is below, in full.
             (Some(Err(_)), kind) => Some(UsbHeading {
                 title: if kind == LocalJobKind::Update { "Update didn't finish" } else { "Setup didn't finish" }.into(),
                 sentence: None,
                 problem: true,
+                ok: false,
             }),
         };
     }
@@ -74,7 +81,7 @@ pub fn heading(s: &UiState) -> Option<UsbHeading> {
     };
     match &d.kind {
         LocalKind::New(_) | LocalKind::NoKey => h("Set up this dongle", None),
-        LocalKind::Known => None,
+        LocalKind::Known => ok("Ready to deploy", Some(READY)),
         LocalKind::BootKnown => h("In update mode", None),
         LocalKind::BootOther | LocalKind::UnknownKey => h("Receiver from another computer", None),
         LocalKind::UnsupportedBoard => h("Board not supported", Some("HIDCast has no firmware for this board.")),
@@ -82,6 +89,7 @@ pub fn heading(s: &UiState) -> Option<UsbHeading> {
             title: "Can't read this receiver".into(),
             sentence: Some(format!("{}. Unplug it and plug it in again.", banner::cap_first(e.trim_end_matches('.')))),
             problem: true,
+            ok: false,
         }),
     }
 }
@@ -196,8 +204,9 @@ mod tests {
         // One of this computer's receivers, running: its name is on the
         // picture and its settings follow, so no heading, whatever its
         // firmware or its last restart.
-        assert_eq!(heading(&state(Some(running(2, (0, 2, 0))))), None);
-        assert_eq!(heading(&state(Some(running(2, (0, 1, 0))))), None, "an update is a button");
+        let ready = ok("Ready to deploy", Some("This receiver is set up. Plug it into the computer you want to control."));
+        assert_eq!(heading(&state(Some(running(2, (0, 2, 0))))), ready);
+        assert_eq!(heading(&state(Some(running(2, (0, 1, 0))))), ready, "an update is a button in the firmware section");
 
         // In update mode with a key on it: one of ours, or another computer's.
         let boot_with = |id| {
@@ -224,12 +233,12 @@ mod tests {
         }
         for kind in [LocalJobKind::SetUp, LocalJobKind::Adopt] {
             s.local_job = Some(job(kind, Some(Ok(local::ADOPTED.into()))));
-            assert_eq!(heading(&s), h("Done", Some(MOVE_IT)));
+            assert_eq!(heading(&s), ok("Done", Some(MOVE_IT)));
         }
         s.local_job = Some(job(LocalJobKind::Update, Some(Ok("Updated to 0.2.0 (release).".into()))));
-        assert_eq!(heading(&s), h("Updated to 0.2.0 (release)", None));
+        assert_eq!(heading(&s), ok("Updated to 0.2.0 (release)", None));
         s.local_job = Some(job(LocalJobKind::Update, Some(Err("Writing failed: gone".into()))));
-        assert_eq!(heading(&s), Some(UsbHeading { title: "Update didn't finish".into(), sentence: None, problem: true }));
+        assert_eq!(heading(&s), Some(UsbHeading { title: "Update didn't finish".into(), sentence: None, problem: true, ok: false }));
         s.local_job = Some(job(LocalJobKind::Adopt, Some(Err("no".into()))));
         assert_eq!(title(&s), "Setup didn't finish");
 

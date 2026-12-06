@@ -466,10 +466,10 @@ impl HidcastView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(9.))
-            .pl(px(8.))
-            .child(img(assets::mark(p.dark)).size(px(26.)))
-            .child(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("HIDCast"));
+            .gap(px(10.))
+            .pl(px(6.))
+            .child(img(assets::mark(p.dark)).size(px(34.)))
+            .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child("HIDCast"));
 
         div()
             .flex()
@@ -1223,7 +1223,9 @@ impl HidcastView {
     /// The receiver view's footer: the app version, and the receiver's
     /// firmware when known.
     fn usb_footer(&self, s: &UiState, p: &Palette) -> impl IntoElement {
-        let fw = s.local_device.as_ref().and_then(|d| d.fw_text());
+        // One of this computer's receivers has a firmware section in the view.
+        let in_view = s.local_job.is_none() && s.local_device.as_ref().is_some_and(|d| d.kind == crate::controller::local::LocalKind::Known);
+        let fw = s.local_device.as_ref().filter(|_| !in_view).and_then(|d| d.fw_text());
         div()
             .flex()
             .flex_none()
