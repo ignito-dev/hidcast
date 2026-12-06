@@ -1,15 +1,36 @@
 import XCTest
 
-/// Add a receiver by hand, open it, and check the screens say what the link
-/// is doing. In the simulator there is no Bluetooth, so that is what the
-/// status must say; on a phone it searches.
+/// Add a receiver by hand, and check the control screen it lands on says
+/// what the link is doing. In the simulator there is no Bluetooth, so that
+/// is what the status must say; on a phone it searches.
 final class AddReceiverUITests: XCTestCase {
+    /// Open Add a receiver: from the first screen while there is no
+    /// receiver, else from the menu in the control screen's title.
+    private func openAdd(_ app: XCUIApplication) {
+        let first = app.buttons["Add a receiver"]
+        if first.waitForExistence(timeout: 5) {
+            first.tap()
+        } else {
+            app.navigationBars.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Receiver: '")).firstMatch.tap()
+            app.buttons["Add a receiver…"].tap()
+        }
+    }
+
+    /// Forget the receiver in use, from the control screen's More menu.
+    private func forget(_ app: XCUIApplication, _ name: String) {
+        app.navigationBars.buttons["More"].tap()
+        app.buttons["Forget this receiver…"].tap()
+        XCTAssertTrue(app.staticTexts["Forget “\(name)”?"].waitForExistence(timeout: 5))
+        app.buttons["Forget"].tap()
+        XCTAssertFalse(app.navigationBars.buttons["Receiver: \(name)"].waitForExistence(timeout: 2))
+    }
+
     func testAddOpenAndForget() {
         let app = XCUIApplication()
         app.launch()
         let name = "UI test receiver"
 
-        app.navigationBars.buttons["Add a receiver"].firstMatch.tap()
+        openAdd(app)
         // The simulator has no camera to scan with: by hand.
         XCTAssertTrue(app.staticTexts["This device can't scan QR codes"].waitForExistence(timeout: 5))
         app.buttons["Type an ID and key instead"].tap()
@@ -34,9 +55,8 @@ final class AddReceiverUITests: XCTestCase {
         // The key must never be offered to the password manager.
         XCTAssertFalse(app.staticTexts["Save Password?"].waitForExistence(timeout: 2))
 
-        let row = app.staticTexts[name]
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
-        row.tap()
+        // Straight to its control screen, named in the title's menu.
+        XCTAssertTrue(app.navigationBars.buttons["Receiver: \(name)"].waitForExistence(timeout: 5))
         let unavailable = app.staticTexts["Bluetooth isn't available"]
         let searching = app.staticTexts["Searching for \(name)…"]
         XCTAssertTrue(unavailable.waitForExistence(timeout: 10) || searching.exists)
@@ -55,12 +75,8 @@ final class AddReceiverUITests: XCTestCase {
         add(shot)
 
         app.navigationBars.buttons.element(boundBy: 0).tap()
-        XCTAssertTrue(app.navigationBars[name].waitForExistence(timeout: 5))
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
-        row.swipeLeft()
-        app.buttons["Delete"].tap()
-        XCTAssertTrue(app.staticTexts["No receivers yet"].waitForExistence(timeout: 5) || !row.exists)
+        XCTAssertTrue(app.navigationBars.buttons["Receiver: \(name)"].waitForExistence(timeout: 5))
+        forget(app, name)
     }
 
     /// Pairing with an invite: the scanned QR text (handed over at launch,
@@ -72,7 +88,7 @@ final class AddReceiverUITests: XCTestCase {
             "HIDCAST2:103GC1840C10248H248H248H248H248H248H248H248H248H248H248H248H248H1966JVK540SJ0M2C8DQQGA75"
         app.launch()
 
-        app.navigationBars.buttons["Add a receiver"].firstMatch.tap()
+        openAdd(app)
         XCTAssertTrue(app.navigationBars["Name the receiver"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.textFields["Office PC"].value as? String, "Line 3 PLC", "the name the computer gave it")
         let shot = XCTAttachment(screenshot: app.screenshot())
@@ -81,21 +97,18 @@ final class AddReceiverUITests: XCTestCase {
         add(shot)
         app.navigationBars.buttons["Save"].tap()
 
-        let row = app.staticTexts["Line 3 PLC"]
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["0102030405060708"].exists)
-        row.swipeLeft()
-        app.buttons["Delete"].tap()
-        XCTAssertFalse(row.waitForExistence(timeout: 2))
+        // The new receiver is the one in use.
+        XCTAssertTrue(app.navigationBars.buttons["Receiver: Line 3 PLC"].waitForExistence(timeout: 5))
+        forget(app, "Line 3 PLC")
     }
 
     /// The control screen with a canned link (the simulator has no
-    /// Bluetooth): it says the phone is controlling, shows the target's
-    /// lock lights, and offers the keys for the target's system.
+    /// Bluetooth): the app opens on it, it says the phone is controlling,
+    /// shows the target's lock lights, and offers the keys for the target's
+    /// system.
     func testControlScreen() {
         let app = XCUIApplication()
         app.launchEnvironment["HIDCAST_DEMO"] = "active"
-        app.launchEnvironment["HIDCAST_OPEN"] = "control"
         app.launchEnvironment["HIDCAST_ADD_RECEIVER"] = "00000000000000ab:" + String(repeating: "cd", count: 32)
         app.launchEnvironment["HIDCAST_ADD_NAME"] = "Demo PC"
         app.launch()
@@ -105,14 +118,23 @@ final class AddReceiverUITests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["Caps Lock on"].firstMatch.exists)
         XCTAssertTrue(app.buttons["Ctrl+Alt+Del"].isEnabled)
 
+        // The title's menu names the receivers and offers to add one.
+        app.navigationBars.buttons["Receiver: Demo PC"].tap()
+        XCTAssertTrue(app.buttons["Add a receiver…"].waitForExistence(timeout: 5))
+        let menu = XCTAttachment(screenshot: app.screenshot())
+        menu.name = "receiver-menu"
+        menu.lifetime = .keepAlways
+        add(menu)
+        app.buttons["Demo PC"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Controlling Demo PC"].waitForExistence(timeout: 5))
+
         // A swipe to the right moves the pointer: from the screen's edge or
-        // from the middle, it must not go back to the list.
+        // from the middle, it must not leave this screen.
         for from in [0.0, 0.3] {
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: from, dy: 0.5))
             start.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)))
             sleep(1)
-            XCTAssertTrue(app.staticTexts["Controlling Demo PC"].exists, "a swipe from \(from) went back")
-            XCTAssertFalse(app.buttons["Add a receiver"].exists)
+            XCTAssertTrue(app.staticTexts["Controlling Demo PC"].exists, "a swipe from \(from) left the screen")
         }
 
         app.buttons["More keys"].tap()
@@ -144,11 +166,6 @@ final class AddReceiverUITests: XCTestCase {
         app.buttons["Hide the keyboard"].tap()
         XCTAssertTrue(app.buttons["Ctrl+Alt+Del"].waitForExistence(timeout: 5))
 
-        // Back at the list, forget the demo receiver.
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        let row = app.staticTexts["Demo PC"]
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
-        row.swipeLeft()
-        app.buttons["Delete"].tap()
+        forget(app, "Demo PC")
     }
 }

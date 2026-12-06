@@ -59,16 +59,22 @@ extension LinkPhase {
 }
 
 /// The remote: a trackpad, the phone's keyboard and the keys it can't type,
-/// for one receiver. While this screen is up and connected, the phone
-/// controls the target.
+/// for the receiver in use. While this screen is up and connected, the
+/// phone controls the target. It is the app's first screen: the menu in its
+/// title changes receiver.
 struct ControlView: View {
     let receiver: Receiver
+    /// The receiver in use, by its ID in hex.
+    @Binding var selection: String
+    /// Add a receiver is open.
+    @Binding var adding: Bool
     @Environment(ReceiverStore.self) private var store
     @Environment(LinkModel.self) private var link
     @State private var moreKeys = false
     @State private var gestures = false
     /// The phone's keyboard is up, typing on the target.
     @State private var keyboard = false
+    @State private var forgetting = false
     /// A factor on the default pointer speed, the same for every receiver.
     @AppStorage("pointerSpeed") private var pointerSpeed = 1.0
 
@@ -108,6 +114,28 @@ struct ControlView: View {
         .navigationTitle(receiver.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            // The receiver in use, and the way to another one.
+            ToolbarItem(placement: .principal) {
+                Menu {
+                    Picker("Receiver", selection: Binding(get: { receiver.devIdHex }, set: { selection = $0 })) {
+                        ForEach(store.receivers) { r in
+                            Text(r.name).tag(r.devIdHex)
+                        }
+                    }
+                    Button("Add a receiver…", systemImage: "plus") { adding = true }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(receiver.name)
+                            .font(.headline)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .foregroundStyle(.primary)
+                }
+                .accessibilityLabel("Receiver: \(receiver.name)")
+            }
             ToolbarItem(placement: .primaryAction) {
                 Menu("More", systemImage: "ellipsis.circle") {
                     Button("Blink the receiver's light", systemImage: "lightbulb") { link.identify() }
@@ -131,17 +159,26 @@ struct ControlView: View {
                     NavigationLink(value: Route.diagnostics(receiver)) {
                         Label("Diagnostics", systemImage: "waveform.path.ecg")
                     }
+                    Button("Forget this receiver…", systemImage: "trash", role: .destructive) { forgetting = true }
                 }
             }
         }
         .sheet(isPresented: $moreKeys) { MoreKeysSheet() }
         .sheet(isPresented: $gestures) { GesturesSheet() }
-        // A swipe to the right moves the pointer here: it must not go back
-        // to the list and drop the connection. The back button still does.
-        .background { BackSwipeBlocker().frame(width: 0, height: 0) }
+        .confirmationDialog("Forget “\(receiver.name)”?", isPresented: $forgetting, titleVisibility: .visible) {
+            Button("Forget", role: .destructive) { store.forget(receiver) }
+        } message: {
+            Text("Its key is removed from this phone. To use it again, pair it again from the computer.")
+        }
         .onChange(of: pointerSpeed) { _, speed in link.setPointerSpeed(speed) }
+        // Another receiver chosen, or this one saved again (maybe with a
+        // new key): connect to what is saved now.
+        .onChange(of: [receiver.devId, UInt64(store.saves)]) { _, _ in
+            keyboard = false
+            connect()
+        }
         .onAppear {
-            if link.receiver != receiver || !link.isRunning {
+            if link.receiver?.devId != receiver.devId || !link.isRunning {
                 connect()
             }
             link.setPointerSpeed(pointerSpeed)
@@ -381,7 +418,7 @@ private struct TrackpadSurface: UIViewRepresentable {
         }
 
         /// A touch that starts on the trackpad stays the trackpad's: no pan
-        /// of a view above it (going back, most of all) takes it over.
+        /// of a view above it (a swipe back, most of all) takes it over.
         override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
             !(g is UIPanGestureRecognizer) || g.view === self
         }
@@ -390,33 +427,6 @@ private struct TrackpadSurface: UIViewRepresentable {
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { report(touches, .moved) }
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { report(touches, .ended) }
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { report(touches, .cancelled) }
-    }
-}
-
-/// Turns off going back by a swipe while the screen it is on is shown.
-private struct BackSwipeBlocker: UIViewControllerRepresentable {
-    func makeUIViewController(context: Context) -> Blocker { Blocker() }
-    func updateUIViewController(_ c: Blocker, context: Context) {}
-
-    final class Blocker: UIViewController {
-        override func viewDidAppear(_ animated: Bool) {
-            super.viewDidAppear(animated)
-            setBackSwipe(false)
-        }
-
-        override func viewWillDisappear(_ animated: Bool) {
-            super.viewWillDisappear(animated)
-            setBackSwipe(true)
-        }
-
-        private func setBackSwipe(_ on: Bool) {
-            guard let nav = navigationController else { return }
-            // From the screen's edge, and (iOS 26) from anywhere on it.
-            nav.interactivePopGestureRecognizer?.isEnabled = on
-            if #available(iOS 26.0, *) {
-                nav.interactiveContentPopGestureRecognizer?.isEnabled = on
-            }
-        }
     }
 }
 

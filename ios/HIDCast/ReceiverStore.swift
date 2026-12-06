@@ -88,6 +88,8 @@ extension Data {
 @Observable
 final class ReceiverStore {
     private(set) var receivers: [Receiver] = []
+    /// Counts the saves: a receiver in use may just have got another key.
+    private(set) var saves = 0
 
     private static let service = "hidcast.psk"
     private let fileURL: URL
@@ -128,6 +130,7 @@ final class ReceiverStore {
         } else {
             receivers.append(r)
         }
+        saves += 1
         persist()
     }
 
