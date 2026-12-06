@@ -46,9 +46,11 @@ pub mod hero {
     pub const DETAIL_GAP: f32 = 4.;
     /// One sentence (two lines at most), or the command layer's keys.
     pub const DETAIL: f32 = 40.;
-    pub const BUTTON_GAP: f32 = 14.;
+    /// With the detail's free second line (the sentence is one line as a
+    /// rule) the button has the same space above it as below.
+    pub const BUTTON_GAP: f32 = KEYS_GAP - DETAIL / 2.;
     pub const BUTTON: f32 = 44.;
-    pub const KEYS_GAP: f32 = 10.;
+    pub const KEYS_GAP: f32 = 26.;
     /// The shortcut that does what the button does, in small.
     pub const KEYS: f32 = 22.;
     pub const BOTTOM: f32 = 4.;
