@@ -2,8 +2,8 @@
 
 SwiftUI app for iPhone and iPad. The plan, milestones and progress are in
 [IOS_PLAN.md](../IOS_PLAN.md). Today: add a receiver by its ID and key, then control its target
-computer with a trackpad and the key combinations a phone can't type (milestone 2, without the
-keyboard yet). The link tests of milestone 1 are under **More → Diagnostics**.
+computer with a trackpad, the phone's keyboard and the keys a phone can't type (milestone 2). The
+link tests of milestone 1 are under **More → Diagnostics**.
 
 ## Build and run (on a Mac with Xcode and XcodeGen)
 
@@ -24,7 +24,8 @@ real device.
 
 To look at the control screen without a receiver, debug builds take a canned link at launch:
 `HIDCAST_DEMO` = `active`, `mac`, `asleep`, `held`, `notice` or `searching`, and `HIDCAST_OPEN` =
-`control` or `diagnostics` to open that screen for the first receiver. In the simulator:
+`control`, `keyboard` (control with the keyboard up) or `diagnostics` to open that screen for the
+first receiver. In the simulator:
 
 ```
 SIMCTL_CHILD_HIDCAST_DEMO=active SIMCTL_CHILD_HIDCAST_OPEN=control \
@@ -61,5 +62,6 @@ device); names are in Application Support.
 | `HIDCast/ReceiverStore.swift` | receivers list and Keychain keys |
 | `HIDCast/ReceiversView.swift` | the receivers list, adding one |
 | `HIDCast/ControlView.swift` | the remote: status, trackpad, soft keys |
+| `HIDCast/KeyboardView.swift` | the phone's keyboard as the target's, and the key bar |
 | `HIDCast/TestView.swift` | diagnostics: link tests and measurements |
 | `HIDCastCore/` | the Rust core as a local Swift package (generated parts not committed) |

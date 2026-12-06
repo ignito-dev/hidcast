@@ -58,16 +58,20 @@ extension LinkPhase {
     }
 }
 
-/// The remote: a trackpad and the keys a phone can't type, for one receiver.
-/// While this screen is up and connected, the phone controls the target.
+/// The remote: a trackpad, the phone's keyboard and the keys it can't type,
+/// for one receiver. While this screen is up and connected, the phone
+/// controls the target.
 struct ControlView: View {
     let receiver: Receiver
     @Environment(ReceiverStore.self) private var store
     @Environment(LinkModel.self) private var link
     @State private var moreKeys = false
     @State private var gestures = false
+    /// The phone's keyboard is up, typing on the target.
+    @State private var keyboard = false
 
     var body: some View {
+        let layout = store.current(receiver).layout
         VStack(spacing: 12) {
             StatusCard(receiver: receiver, connect: connect)
             if let notice = link.notice {
@@ -77,8 +81,20 @@ struct ControlView: View {
             // The keys depend on the target's system, which is only known
             // once connected.
             if link.isActive {
-                SoftKeyBar(moreKeys: $moreKeys)
+                KeyBar(keyboard: $keyboard)
+                // While typing, the room goes to the trackpad.
+                if !keyboard {
+                    SoftKeyBar(moreKeys: $moreKeys)
+                }
             }
+        }
+        .background {
+            KeyboardCatcher(isOn: $keyboard) { text in
+                link.typed(text, layout: layout)
+            } onBackspace: {
+                link.tapKey(KeyUsage.backspace)
+            }
+            .frame(width: 0, height: 0)
         }
         .padding(.horizontal, 12)
         .padding(.top, 8)
@@ -93,6 +109,14 @@ struct ControlView: View {
                     Button("Blink the receiver's light", systemImage: "lightbulb") { link.identify() }
                         .disabled(!link.isActive)
                     Button("Trackpad gestures", systemImage: "hand.tap") { gestures = true }
+                    // What the phone types depends on the layout the target is set to.
+                    Menu("Target's keyboard layout", systemImage: "keyboard") {
+                        Picker("Target's keyboard layout", selection: Binding(get: { layout }, set: { store.setLayout($0, for: receiver) })) {
+                            ForEach(Receiver.layouts, id: \.self) { l in
+                                Text(Receiver.title(l)).tag(l)
+                            }
+                        }
+                    }
                     NavigationLink(value: Route.diagnostics(receiver)) {
                         Label("Diagnostics", systemImage: "waveform.path.ecg")
                     }
@@ -106,8 +130,21 @@ struct ControlView: View {
                 connect()
             }
             link.setControlling(true)
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["HIDCAST_OPEN"] == "keyboard" {
+                keyboard = true
+            }
+            #endif
         }
-        .onDisappear { link.setControlling(false) }
+        .onDisappear {
+            keyboard = false
+            link.setControlling(false)
+        }
+        .onChange(of: link.isActive) { _, active in
+            if !active {
+                keyboard = false
+            }
+        }
     }
 
     private func connect() {
