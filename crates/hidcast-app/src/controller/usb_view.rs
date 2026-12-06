@@ -2,7 +2,7 @@
 //! computer, the window manages it instead of showing remote control.
 //! Which screen to show, and its words. UI-agnostic.
 
-use super::local::{LocalJobKind, LocalKind};
+use super::local::{LocalJobKind, LocalKind, UpdatePath};
 use super::{UiState, banner, copy};
 
 /// Which screen the window shows.
@@ -66,6 +66,9 @@ pub fn heading(s: &UiState) -> UsbHeading {
     };
     match &d.kind {
         LocalKind::New(_) => h("Set up this dongle", Some("It's in update mode, ready for HIDCast. Name it, then set it up.".into())),
+        LocalKind::NoKey if d.update_path == UpdatePath::Manual => {
+            h("Set up this dongle", Some("It runs HIDCast but has no key yet. Put it in update mode to set it up.".into()))
+        }
         LocalKind::NoKey => h("Set up this dongle", Some("It runs HIDCast but has no key yet. Name it, then set it up.".into())),
         LocalKind::Known => {
             let name = d.name.as_deref().map(copy::target_label).unwrap_or_else(|| "Receiver".into());
@@ -81,6 +84,10 @@ pub fn heading(s: &UiState) -> UsbHeading {
                 h(name, Some(format!("Set up on {host}. {MOVE_IT}")))
             }
         }
+        LocalKind::UnknownKey if d.update_path == UpdatePath::Manual => h(
+            "Receiver from another computer",
+            Some(format!("It was set up on another computer. To use it from {host}, put it in update mode and set it up again.")),
+        ),
         LocalKind::UnknownKey => h(
             "Receiver from another computer",
             Some(format!("It was set up on another computer. Set it up again here to use it from {host}.")),
@@ -237,12 +244,36 @@ mod tests {
         s.local_device = local::resolve(&[running(3, (0, 2, 0))], &[rx(3, "HIDCast 2")], None, &bundled, KeyPlatform::Mac);
         assert_eq!(t(&s), "HIDCast 2 receiver");
 
+        // Release firmware and no key for it here: only its button gets it
+        // into update mode, and the heading says that comes first.
         let unknown = state(Some(running(9, (0, 2, 0))));
+        assert_eq!(unknown.local_device.as_ref().unwrap().update_path, local::UpdatePath::Manual);
         assert_eq!(heading(&unknown), UsbHeading {
+            title: "Receiver from another computer".into(),
+            sentence: Some("It was set up on another computer. To use it from this Mac, put it in update mode and set it up again.".into()),
+            problem: false,
+        });
+        // Development firmware takes the request over USB: set up right away.
+        let mut dev = running(9, (0, 2, 0));
+        if let Detected::Running { info: Ok(i), .. } = &mut dev {
+            i.flavor = Some(Flavor::Dev);
+        }
+        assert_eq!(heading(&state(Some(dev))), UsbHeading {
             title: "Receiver from another computer".into(),
             sentence: Some("It was set up on another computer. Set it up again here to use it from this Mac.".into()),
             problem: false,
         });
+        let no_key = |flavor| {
+            state(Some(Detected::Running {
+                serial: None,
+                info: Ok(FwInfo { dev_id: None, version: (0, 2, 0), flavor, board: "nicenano".into(), last_reset: ResetInfo::default() }),
+            }))
+        };
+        assert_eq!(heading(&no_key(Some(Flavor::Dev))).sentence.unwrap(), "It runs HIDCast but has no key yet. Name it, then set it up.");
+        assert_eq!(
+            heading(&no_key(Some(Flavor::Release))).sentence.unwrap(),
+            "It runs HIDCast but has no key yet. Put it in update mode to set it up."
+        );
 
         let mut s = state(Some(running(2, (0, 1, 0))));
         s.local_job = Some(job(LocalJobKind::Update, None));
