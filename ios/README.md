@@ -3,8 +3,9 @@
 SwiftUI app for iPhone and iPad. The plan, milestones and progress are in
 [IOS_PLAN.md](../IOS_PLAN.md). Today: add a receiver by scanning the QR code the desktop app shows
 (milestone 3), then control its target computer with a trackpad, the phone's keyboard and the
-keys a phone can't type (milestone 2). The
-link tests of milestone 1 are under **More → Diagnostics**.
+keys a phone can't type (milestone 2). The app opens on the control screen of the receiver used
+last and connects; the menu in that screen's title changes receiver or adds one. The link tests
+of milestone 1 are under **More → Diagnostics**.
 
 ## Build and run (on a Mac with Xcode and XcodeGen)
 
@@ -20,16 +21,16 @@ Rebuild the core after changing `crates/hidcast-core` or `crates/hidcast-ffi`, a
 again after adding or removing Swift files.
 
 Tests: `xcodebuild test -scheme HIDCast -destination 'platform=iOS Simulator,name=iPhone 17'`
-runs the unit tests and two UI walkthroughs. The simulator has no Bluetooth, so connecting needs a
+runs the unit tests and three UI walkthroughs. The simulator has no Bluetooth, so connecting needs a
 real device.
 
 To look at the control screen without a receiver, debug builds take a canned link at launch:
 `HIDCAST_DEMO` = `active`, `mac`, `asleep`, `held`, `notice` or `searching`, and `HIDCAST_OPEN` =
-`control`, `keyboard` (control with the keyboard up) or `diagnostics` to open that screen for the
-first receiver. In the simulator:
+`keyboard` (the keyboard up) or `diagnostics` (that screen, for the receiver in use). In the
+simulator:
 
 ```
-SIMCTL_CHILD_HIDCAST_DEMO=active SIMCTL_CHILD_HIDCAST_OPEN=control \
+SIMCTL_CHILD_HIDCAST_DEMO=active \
 SIMCTL_CHILD_HIDCAST_ADD_RECEIVER="<id>:<key>" xcrun simctl launch booted dev.ignito.hidcast
 xcrun simctl io booted screenshot control.png
 ```
@@ -71,8 +72,8 @@ device); names are in Application Support.
 | `HIDCast/ReceiverStore.swift` | receivers list and Keychain keys |
 | `HIDCast/AddReceiverView.swift` | adding a receiver: scan the QR code and name it; or ID and key by hand |
 | `HIDCast/Errors.swift` | the core's errors as sentences |
-| `HIDCast/ReceiversView.swift` | the receivers list, adding one |
-| `HIDCast/ControlView.swift` | the remote: status, trackpad, soft keys |
+| `HIDCast/RootView.swift` | the first screen: the control screen of the receiver used last, or how to add one |
+| `HIDCast/ControlView.swift` | the remote: the receiver menu, status, trackpad, soft keys |
 | `HIDCast/KeyboardView.swift` | the phone's keyboard as the target's, and the key bar |
 | `HIDCast/TestView.swift` | diagnostics: link tests and measurements |
 | `HIDCastCore/` | the Rust core as a local Swift package (generated parts not committed) |

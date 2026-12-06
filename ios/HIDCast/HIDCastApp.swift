@@ -8,7 +8,7 @@ struct HIDCastApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ReceiversView()
+            RootView()
                 .environment(store)
                 .environment(link)
         }

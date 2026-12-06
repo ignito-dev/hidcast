@@ -219,14 +219,18 @@ one implementation and one test vector.
 
 Held mouse buttons, sticky modifiers and running jobs show as chips, each with an ✕ to clear it.
 
-1. **Receivers:** a list showing found/not found and signal strength, an **Identify** button (the
-   LED blinks), and **Scan QR**. If a receiver isn't found: "Is another computer connected to it?
-   The receiver accepts one controller at a time."
-2. **Control** (once the session is active):
+1. **Receivers:** there is no list screen (the owner's decision, 6 December 2026). The app opens
+   on the control screen of the receiver used last, or the only one, and connects. The title of
+   that screen is a menu: the saved receivers, the one in use ticked, and **Add a receiver…**.
+   **Forget this receiver…** is under More. With no receiver yet, the first screen says how to
+   add one. Not built: found/not found and signal strength per receiver in that menu. If a
+   receiver isn't found: "Is another computer connected to it? The receiver accepts one
+   controller at a time."
+2. **Control** (the first screen):
    - **Trackpad:** 1 finger moves; tap = left click; 2-finger tap = right click; 2-finger drag =
      scroll; double-tap-hold = drag. A drag-lock toggle shows as a chip. Pointer speed is a
-     setting (More → Pointer speed, one for all receivers). Going back by a swipe is off on this
-     screen, since a swipe to the right moves the pointer; the back button still goes back.
+     setting (More → Pointer speed, one for all receivers). A touch that starts on the trackpad
+     stays the trackpad's: no swipe from the screen's edge takes it over.
    - **Keyboard:** a hidden text input with autocorrect, smart quotes and smart dashes off. Text is
      typed through the target layout, chosen per receiver (More → Target's keyboard layout): one
      character is one key press (`key_stroke`), anything longer (a paste, dictation, a swiped word)
