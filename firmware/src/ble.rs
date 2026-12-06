@@ -592,8 +592,22 @@ async fn link_quality(stack: &'static BleStack, ctx: &Ctx<'_>) {
     }
 }
 
+/// Dev log: the connection parameters in effect. The central chooses them,
+/// and a phone doesn't show them, so this is where they can be read.
+fn log_conn_params(_when: &str, _interval: Duration, _latency: u16, _timeout: Duration) {
+    crate::dlog!(
+        "ble: conn params {}: interval {} us, latency {}, supervision timeout {} ms",
+        _when,
+        _interval.as_micros(),
+        _latency,
+        _timeout.as_millis()
+    );
+}
+
 /// Ask for a fast, low-latency link. Best effort: the central decides.
 async fn tune_link(stack: &'static BleStack, conn: &Conn) {
+    let p = conn.raw().params();
+    log_conn_params("at connect", p.conn_interval, p.peripheral_latency, p.supervision_timeout);
     Timer::after_millis(50).await;
     let _ = conn.raw().update_data_length(stack, LL_PAYLOAD, LL_TIME_US).await;
     let params = RequestedConnParams {
@@ -606,6 +620,8 @@ async fn tune_link(stack: &'static BleStack, conn: &Conn) {
     let _ = conn.raw().update_connection_params(stack, &params).await;
     Timer::after_secs(1).await;
     crate::dlog!("ble: att mtu {}", conn.raw().att_mtu());
+    let p = conn.raw().params();
+    log_conn_params("after 1 s", p.conn_interval, p.peripheral_latency, p.supervision_timeout);
 }
 
 /// GATT events: TX writes carry frames.
@@ -637,6 +653,9 @@ async fn inbound(ctx: &Ctx<'_>) {
                 if let Ok(r) = event.accept() {
                     r.send().await;
                 }
+            }
+            GattConnectionEvent::ConnectionParamsUpdated { conn_interval, peripheral_latency, supervision_timeout } => {
+                log_conn_params("updated", conn_interval, peripheral_latency, supervision_timeout);
             }
             _ => {}
         }
