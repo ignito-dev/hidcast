@@ -458,7 +458,7 @@ impl HidcastView {
             dialog
                 .w(px(420.))
                 .bg(p.raised)
-                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("Saved receivers"))
+                .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("Receivers saved on this computer"))
                 .child(div().id("receivers-scroll").max_h(room).overflow_y_scroll().child(body))
                 .footer(div().flex().justify_end().child(Button::new("receivers-done").primary().label("Done").on_click(|_, window, cx| window.close_dialog(cx))))
         });
