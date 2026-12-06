@@ -1,23 +1,37 @@
-//! The captured overlay: a small blue pill at the top centre of the main
-//! display, always on top, never focused, click-through where the OS allows
-//! (see `native.rs`). Shown only while captured / command layer.
+//! The overlay: a small pill at the top centre of the main display, always
+//! on top, never focused, click-through where the OS allows (see
+//! `native.rs`).
 //!
-//! "Controlling the HIDCast receiver. Return control: [Right ⌥][Right ⌥] [Esc]"
+//! - Blue while captured / command layer:
+//!   "Controlling the HIDCast receiver. Return control: [Right ⌥][Right ⌥] [Esc]"
+//!   (red, with what is happening, while the link is down).
+//! - An alert for a few seconds, green or red: control returned (and why,
+//!   when nobody asked for it), the connection was lost or is there again.
+//!   Its window is only as wide as the pill: where the window can't be
+//!   click-through, nothing else is covered.
 
 use gpui_kit::*;
 
 use super::app::HidcastView;
 use super::theme::{self, Palette, size};
 use super::widgets::{CapOn, CapSize, keycap, keycaps};
-use crate::controller::{Phase, UiState, copy};
+use crate::controller::copy::{PillAlert, Tone};
+use crate::controller::{Phase, UiState, banner, copy};
 
 pub const W: f32 = 760.;
 pub const H: f32 = 52.;
 
+/// The window width for an alert: the pill fills it. An estimate from the
+/// text's length, on the generous side (the text is centred in the pill,
+/// and cut with an ellipsis should it ever not fit).
+pub fn alert_width(a: &PillAlert) -> f32 {
+    (a.text.chars().count() as f32 * 7. + 56.).clamp(200., W)
+}
+
 pub struct OverlayView {
     main: Option<Entity<HidcastView>>,
     /// Canned state (shots).
-    state: Option<UiState>,
+    state: Option<(UiState, Option<PillAlert>)>,
     _sub: Option<Subscription>,
 }
 
@@ -27,20 +41,20 @@ impl OverlayView {
         OverlayView { main: Some(main), state: None, _sub: Some(sub) }
     }
     #[allow(dead_code)]
-    pub fn canned(state: UiState) -> Self {
-        OverlayView { main: None, state: Some(state), _sub: None }
+    pub fn canned(state: UiState, alert: Option<PillAlert>) -> Self {
+        OverlayView { main: None, state: Some((state, alert)), _sub: None }
     }
 }
 
-/// Open the overlay window for `main`'s state.
-pub fn open(main: Entity<HidcastView>, cx: &mut App) -> Option<WindowHandle<OverlayView>> {
+/// Open the overlay window for `main`'s state, `width` wide.
+pub fn open(main: Entity<HidcastView>, width: f32, cx: &mut App) -> Option<WindowHandle<OverlayView>> {
     let display = cx.primary_display();
     let (full, visible) = display.as_ref().map(|d| (d.bounds(), d.visible_bounds())).unwrap_or_default();
     // Display-local position: centred, just under the menu bar / top edge.
     let top = (visible.origin.y - full.origin.y) + px(8.);
-    let x = (full.size.width - px(W)) / 2.;
+    let x = (full.size.width - px(width)) / 2.;
     let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(x.max(px(0.)), top), size(px(W), px(H))))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(x.max(px(0.)), top), size(px(width), px(H))))),
         titlebar: None,
         focus: false,
         show: true,
@@ -71,27 +85,47 @@ pub fn open(main: Entity<HidcastView>, cx: &mut App) -> Option<WindowHandle<Over
 
 impl Render for OverlayView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let s = match (&self.state, &self.main) {
+        let (s, alert) = match (&self.state, &self.main) {
             (Some(s), _) => s.clone(),
-            (None, Some(m)) => m.read(cx).state.clone(),
-            _ => UiState::default(),
+            (None, Some(m)) => {
+                let m = m.read(cx);
+                (m.state.clone(), m.alert())
+            }
+            _ => Default::default(),
         };
-        div().size_full().flex().items_center().justify_center().child(pill(&s, &Palette::get(cx)))
+        div().size_full().flex().items_center().justify_center().child(pill(&s, alert.as_ref(), &Palette::get(cx)))
     }
 }
 
-pub fn pill(s: &UiState, p: &Palette) -> impl IntoElement {
-    let Some(lead) = copy::overlay_lead(s) else { return div() };
-    let mut d = div()
+/// The pill's shape, in `bg`.
+fn shape(bg: Hsla) -> Div {
+    div()
         .flex()
         .items_center()
         .gap(px(10.))
         .h(px(40.))
         .px(px(16.))
         .rounded_full()
-        .bg(theme::control())
+        .bg(bg)
         .text_color(theme::on_control())
         .text_size(px(size::BODY))
+        .font_weight(FontWeight::SEMIBOLD)
+}
+
+pub fn pill(s: &UiState, alert: Option<&PillAlert>, p: &Palette) -> Div {
+    // In control: the blue pill, whatever was said before.
+    if !banner::is_captured(&s.phase) {
+        let Some(a) = alert else { return div() };
+        let bg = if a.tone == Tone::Problem { theme::red() } else { theme::green() };
+        return shape(bg).w_full().justify_center().child(div().truncate().child(a.text.clone()));
+    }
+    // The link dropped: control is about to come back.
+    if let Some(what) = copy::overlay_problem(s) {
+        return shape(theme::red()).child(what);
+    }
+    let Some(lead) = copy::overlay_lead(s) else { return div() };
+    let mut d = shape(theme::control())
+        .font_weight(FontWeight::NORMAL)
         .child(div().size(px(9.)).rounded(px(2.)).bg(theme::on_control()))
         .child(div().font_weight(FontWeight::SEMIBOLD).child(lead));
     if s.phase == Phase::CommandLayer {

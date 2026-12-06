@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
@@ -132,6 +132,12 @@ pub struct HidcastView {
     reduced_motion: bool,
     overlay: Option<WindowHandle<overlay::OverlayView>>,
     overlay_pending: bool,
+    /// The width the overlay window was opened with.
+    overlay_w: f32,
+    /// What the pill's alerts compared the state with last.
+    alert_view: Option<copy::AlertView>,
+    /// The alert in the pill, and when it goes.
+    alert: Option<(copy::PillAlert, Instant)>,
     /// The macro whose confirmation dialog is open.
     confirming: Option<String>,
     /// Open this dialog on the first frame (shots).
@@ -172,6 +178,9 @@ impl HidcastView {
             reduced_motion: mode == Mode::Shot || cx.reduce_motion(),
             overlay: None,
             overlay_pending: false,
+            overlay_w: 0.,
+            alert_view: None,
+            alert: None,
             confirming: None,
             demo_dialog: None,
             focus: cx.focus_handle(),
@@ -201,6 +210,28 @@ impl HidcastView {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    /// The alert the pill shows now.
+    pub fn alert(&self) -> Option<copy::PillAlert> {
+        self.alert.as_ref().filter(|(_, until)| Instant::now() < *until).map(|(a, _)| a.clone())
+    }
+
+    /// Put `a` in the pill for its few seconds.
+    fn show_alert(&mut self, a: copy::PillAlert, cx: &mut Context<Self>) {
+        let secs = Duration::from_secs_f32(a.secs);
+        self.alert = Some((a, Instant::now() + secs));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(secs + Duration::from_millis(20)).await;
+            // A newer alert has its own timer: only drop what has run out.
+            let _ = this.update(cx, |v, cx| {
+                if v.alert.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
+                    v.alert = None;
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -242,21 +273,41 @@ impl HidcastView {
         }
 
         if self.mode != Mode::Shot {
-            if now_cap && self.overlay.is_none() && !self.overlay_pending {
+            // What changed that someone not looking at this window should
+            // know: said in the pill for a few seconds.
+            let view = copy::AlertView::of(&self.state);
+            if self.alert_view.as_ref() != Some(&view) {
+                if let Some(a) = self.alert_view.as_ref().and_then(|was| copy::pill_alert(was, &view)) {
+                    self.show_alert(a, cx);
+                }
+                self.alert_view = Some(view);
+            }
+            if now_cap || self.alert.as_ref().is_some_and(|(_, until)| Instant::now() >= *until) {
+                self.alert = None;
+            }
+            // The pill's window: full width for the blue pill, as wide as
+            // the pill for an alert, none otherwise.
+            let want = if now_cap { Some(overlay::W) } else { self.alert.as_ref().map(|(a, _)| overlay::alert_width(a)) };
+            if let Some(h) = self.overlay.take_if(|_| want != Some(self.overlay_w)) {
+                cx.defer(move |cx| {
+                    let _ = h.update(cx, |_, window, _| window.remove_window());
+                });
+            }
+            if let Some(w) = want
+                && self.overlay.is_none()
+                && !self.overlay_pending
+            {
                 self.overlay_pending = true;
+                self.overlay_w = w;
                 let main = cx.entity();
                 cx.defer(move |cx| {
-                    let h = overlay::open(main.clone(), cx);
+                    let h = overlay::open(main.clone(), w, cx);
                     main.update(cx, |v, cx| {
                         v.overlay_pending = false;
                         v.overlay = h;
-                        // Released while it was opening?
+                        // Released, or the alert gone, while it was opening?
                         cx.notify();
                     });
-                });
-            } else if !now_cap && let Some(h) = self.overlay.take() {
-                cx.defer(move |cx| {
-                    let _ = h.update(cx, |_, window, _| window.remove_window());
                 });
             }
         }

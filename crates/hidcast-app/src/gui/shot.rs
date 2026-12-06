@@ -203,6 +203,7 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
     use super::app::{Cmd, HidcastView, Mode};
     use super::overlay::{self, OverlayView};
     use super::theme;
+    use crate::controller::{Phase, copy};
 
     std::fs::create_dir_all(dir)?;
     let ts = gpui_kit::platform::current_platform(true).text_system();
@@ -296,8 +297,27 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
             }
             if crate::controller::banner::is_captured(&state.phase) {
                 let st = state.clone();
-                let w = cx.open_window(size(px(overlay::W), px(overlay::H)), move |_, cx| cx.new(|_| OverlayView::canned(st)))?;
+                let w = cx.open_window(size(px(overlay::W), px(overlay::H)), move |_, cx| cx.new(|_| OverlayView::canned(st, None)))?;
                 shoot(&mut cx, w.into(), format!("overlay-{phase}-{tag}.png"))?;
+            }
+            // The pill's alerts: control returned, and returned on its own.
+            let alerts: &[(&str, Phase, bool)] = match *phase {
+                "released" => &[("returned", Phase::Captured, true)],
+                "auto" => &[("auto", Phase::Captured, false)],
+                "searching" => &[("lost", Phase::Released, true)],
+                _ => &[],
+            };
+            for (name, was_phase, was_up) in alerts {
+                let mut was = state.clone();
+                was.phase = was_phase.clone();
+                was.link_up = *was_up;
+                let Some(alert) = copy::pill_alert(&copy::AlertView::of(&was), &copy::AlertView::of(&state)) else {
+                    anyhow::bail!("no pill alert for {phase}");
+                };
+                let st = state.clone();
+                let width = overlay::alert_width(&alert);
+                let w = cx.open_window(size(px(width), px(overlay::H)), move |_, cx| cx.new(|_| OverlayView::canned(st, Some(alert))))?;
+                shoot(&mut cx, w.into(), format!("overlay-alert-{name}-{tag}.png"))?;
             }
         }
         // Fixed geometry: per window size, every hero state puts "Send
