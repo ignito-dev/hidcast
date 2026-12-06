@@ -755,20 +755,24 @@ impl HidcastView {
         ))
     }
 
-    fn soft_button(&self, id: impl Into<ElementId>, k: &SoftKeyEntry, enabled: bool) -> Button {
+    /// `blocked`: why nothing can be sent now ([`copy::send_blocked`]); the
+    /// button is off and says so.
+    fn soft_button(&self, id: impl Into<ElementId>, k: &SoftKeyEntry, enabled: bool, blocked: Option<&'static str>) -> Button {
         let cmd = self.cmd.clone();
         let keys = k.chord.clone();
         Button::new(id)
             .outline()
             .small()
             .label(k.label.clone())
-            .disabled(!enabled)
-            .when(!k.hint.is_empty(), |b| b.tooltip(k.hint.clone()))
+            .disabled(!enabled || blocked.is_some())
+            .when(blocked.is_none() && !k.hint.is_empty(), |b| b.tooltip(k.hint.clone()))
+            .when_some(blocked, |b, why| b.tooltip(why))
             .on_click(move |_, _, _| cmd.send(UiCommand::SendSoftKey(keys.clone())))
     }
 
     fn send_keys(&self, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let on = s.link_up;
+        let blocked = copy::send_blocked(s).filter(|_| on);
         let os = s.effective_os;
         let soft = soft_keys(os);
         // The user's most-used keys (ranked by the controller), else the defaults.
@@ -779,13 +783,15 @@ impl HidcastView {
             .flex_col()
             .py(px(20.))
             .child(widgets::heading("Send keys", p))
+            // Why every button below is off, where it can't be missed.
+            .when_some(blocked, |d, why| d.child(div().mt(px(6.)).text_color(p.muted).child(why)))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(8.))
                     .mt(px(12.))
-                    .children(primary.iter().map(|k| self.soft_button(SharedString::from(format!("sk-{}", k.label)), k, on))),
+                    .children(primary.iter().map(|k| self.soft_button(SharedString::from(format!("sk-{}", k.label)), k, on, blocked))),
             );
         let open = self.more_keys;
         col = col.child(
@@ -818,7 +824,7 @@ impl HidcastView {
                         .mt(px(14.))
                         .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(title))
                         .child(div().flex().flex_wrap().gap(px(6.)).children(keys.into_iter().map(|k| {
-                            self.soft_button(SharedString::from(format!("sk-{}-{}", k.group, k.label)), k, on)
+                            self.soft_button(SharedString::from(format!("sk-{}-{}", k.group, k.label)), k, on, blocked)
                         }))),
                 );
             }
@@ -887,11 +893,13 @@ impl HidcastView {
                 )
                 .child(Button::new(("cancel", i)).outline().small().label("Cancel").on_click(move |_, _, _| cmd.send(UiCommand::CancelMacro)));
         } else {
-            let tip = match &m.problem {
-                Some(pr) => format!("Can't run on this target: {pr}"),
-                None => m.description.join("\n"),
+            let blocked = copy::send_blocked(s).filter(|_| s.link_up);
+            let tip = match (&m.problem, blocked) {
+                (Some(pr), _) => format!("Can't run on this target: {pr}"),
+                (None, Some(why)) => why.to_string(),
+                (None, None) => m.description.join("\n"),
             };
-            let ok = s.link_up && !busy && m.problem.is_none();
+            let ok = s.link_up && !busy && m.problem.is_none() && blocked.is_none();
             let name = m.name.clone();
             let confirm = m.needs_confirm;
             let view = cx.entity().downgrade();

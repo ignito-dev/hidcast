@@ -193,6 +193,10 @@ pub enum LinkEvent {
     /// "detection unsupported" rather than `Unknown`. A hint, not truth:
     /// let the user override it per receiver.
     TargetOs(TargetOs),
+    /// Whether the receiver can wake the target from sleep
+    /// ([`DeviceMsg::CanWake`]). Firmware before 0.2.9 never sends it:
+    /// no event in a session means it can't.
+    CanWake(bool),
     /// Something worth showing the user that didn't end the session.
     Error(String),
     /// The actor exited (shutdown, or a rejection that retrying can't fix).
@@ -285,6 +289,8 @@ enum Cmd {
     Identify,
     /// The user's keyboard and mouse control the target now, or stopped.
     Controlling(bool),
+    /// Wake the target if it is asleep.
+    Wake,
     /// A chord, typing or macro job starts: it owns the keyboard, consumer and
     /// system reports until `JobEnd`.
     JobBegin,
@@ -332,6 +338,8 @@ impl Link {
             controlling: false,
             controlling_told: None,
             features: 0,
+            can_wake: false,
+            wake: false,
             sync_next: 1,
             sync_unsent: Vec::new(),
             sync_awaiting: Vec::new(),
@@ -420,6 +428,13 @@ impl LinkHandle {
     /// only passed on to firmware that understands it.
     pub fn set_controlling(&self, on: bool) {
         self.cmd(Cmd::Controlling(on));
+    }
+    /// Wake the target if it is asleep, as a key on a USB keyboard would;
+    /// nothing is typed. Only passed on to a receiver that said it can
+    /// ([`LinkEvent::CanWake`]): otherwise, and without a session, this
+    /// does nothing. The target is awake once a [`LinkEvent::Status`] says so.
+    pub fn wake(&self) {
+        self.cmd(Cmd::Wake);
     }
 
     pub fn is_active(&self) -> bool {
@@ -729,6 +744,11 @@ struct Core {
     /// [`feature`] bits the receiver announced in this session (0: older
     /// firmware, which must not be sent the newer messages).
     features: u8,
+    /// The receiver said it can wake the target (firmware 0.2.9 and later;
+    /// older firmware can't decode `Wake`).
+    can_wake: bool,
+    /// A `Wake` is to be sent.
+    wake: bool,
     sync_next: u32,
     sync_unsent: Vec<oneshot::Sender<Result<u32>>>,
     sync_awaiting: Vec<(u32, oneshot::Sender<Result<u32>>)>,
@@ -823,6 +843,8 @@ impl<C: Connector> Actor<C> {
         // nothing about this one.
         core.features = 0;
         core.controlling_told = None;
+        core.can_wake = false;
+        core.wake = false;
         let connected = {
             let connect = timeout(core.cfg.connect_timeout, self.connector.connect());
             tokio::pin!(connect);
@@ -931,6 +953,8 @@ impl Core {
             }
             Cmd::Identify => self.identify = true,
             Cmd::Controlling(on) => self.controlling = on,
+            // Not kept for later: a wake-up is for the moment it was asked.
+            Cmd::Wake => self.wake = online && self.can_wake,
             Cmd::JobBegin => self.job = true,
             Cmd::Job(t) => {
                 if online {
@@ -1186,6 +1210,9 @@ impl Core {
             } else if self.identify {
                 self.identify = false;
                 HostMsg::Identify
+            } else if self.wake {
+                self.wake = false;
+                HostMsg::Wake
             } else if self.features & feature::CONTROLLING != 0 && self.controlling_told != Some(self.controlling) {
                 self.controlling_told = Some(self.controlling);
                 HostMsg::Controlling(self.controlling)
@@ -1235,6 +1262,10 @@ impl Core {
                     Some(DeviceMsg::LinkQuality { rssi }) => self.emit(LinkEvent::LinkQuality(rssi)),
                     Some(DeviceMsg::TargetOs(os)) => self.emit(LinkEvent::TargetOs(os)),
                     Some(DeviceMsg::Features(f)) => self.features = f,
+                    Some(DeviceMsg::CanWake(on)) => {
+                        self.can_wake = on;
+                        self.emit(LinkEvent::CanWake(on));
+                    }
                     Some(DeviceMsg::SyncAck(n)) => {
                         let (done, keep): (Vec<_>, Vec<_>) =
                             self.sync_awaiting.drain(..).partition(|(id, _)| seq_le(*id, n));

@@ -280,18 +280,41 @@ pub fn session_returned(a: Away, p: KeyPlatform) -> String {
 /// receiver last reported about its USB side. `None`: nothing known to be
 /// in the way (also when it has not reported anything).
 ///
-/// The receiver can't wake a sleeping computer, so the user has to.
+/// Short on purpose: these end a one-line notice ("Screenshot was not sent.
+/// The target computer is asleep.").
 pub fn target_unreachable(usb: Option<DeviceStatus>) -> Option<&'static str> {
     let u = usb?;
     if !u.usb_configured {
-        Some(
-            "The receiver isn't connected to a running computer. Check that it is plugged into the computer you want to control, and that the computer is on.",
-        )
+        Some("The receiver is not plugged into a running computer.")
     } else if u.usb_suspended {
-        Some("The target computer is asleep. Wake it with its own keyboard or power button, then try again.")
+        Some("The target computer is asleep.")
     } else {
         None
     }
+}
+
+/// The receiver reported that its target is asleep.
+pub fn asleep(usb: Option<DeviceStatus>) -> bool {
+    usb.is_some_and(|u| u.usb_configured && u.usb_suspended)
+}
+
+/// Why nothing can be sent to the target now, and nothing sent would change
+/// that: [`target_unreachable`], except a sleeping target that the receiver
+/// can wake (a key wakes it, as on its own keyboard). The buttons that send
+/// are off while this says why.
+pub fn send_blocked(s: &UiState) -> Option<&'static str> {
+    if asleep(s.usb) && s.can_wake { None } else { target_unreachable(s.usb) }
+}
+
+/// The target was asked to wake up and did not within the time it gets.
+pub const DID_NOT_WAKE: &str = "The target computer did not wake up.";
+/// Text or a macro for a sleeping target: it is woken, and nothing is sent.
+pub const WAKING: &str = "The target computer was asleep and is waking up.";
+
+/// The target woke up for `keys` (a button's name), but was not taking keys
+/// yet when they followed.
+pub fn just_woke(keys: &str) -> String {
+    format!("The target computer just woke up. Send {keys} again.")
 }
 
 /// A key combination sent from the window, as the user knows it: the name
@@ -318,9 +341,16 @@ pub fn sent_keys_name(keys: &[hidcast_capture::HidKey], os: TargetOs) -> String 
 /// target: the reason if its USB state gives one, else what to do about not
 /// knowing.
 pub fn not_delivered(usb: Option<DeviceStatus>) -> &'static str {
-    target_unreachable(usb).unwrap_or(
-        "The receiver did not confirm that the keys reached the target computer. Check what arrived there before you send it again.",
-    )
+    target_unreachable(usb).unwrap_or("Check what arrived on the target computer before sending again.")
+}
+
+/// The same for one key combination (`keys`: a button's name), short enough
+/// for one line of the window.
+pub fn keys_unconfirmed(keys: &str, usb: Option<DeviceStatus>) -> String {
+    match target_unreachable(usb) {
+        Some(why) => format!("{keys} did not go through. {why}"),
+        None => format!("{keys} may not have arrived. Check before sending it again."),
+    }
 }
 
 /// Window title: "HIDCast", "HIDCast: controlling Line 4", or "HIDCast:

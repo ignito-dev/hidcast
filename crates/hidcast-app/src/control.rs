@@ -863,17 +863,17 @@ mod tests {
         let timeout = || anyhow::Error::from(LinkError::Timeout("receiver did not acknowledge Sync"));
         // Nothing reported about the target: what is known, and what to do.
         let e = send_error(timeout(), &seen).to_string();
-        assert!(e.starts_with("Sending stopped. The receiver did not confirm"), "{e}");
+        assert!(e.starts_with("Sending stopped. Check what arrived on the target computer"), "{e}");
         assert!(!e.contains("timed out"), "{e}");
         seen.lock().unwrap().usb = Some(DeviceStatus { usb_configured: true, boot_protocol: false, usb_suspended: true });
         let e = send_error(timeout(), &seen).to_string();
-        assert!(e.contains("The target computer is asleep. Wake it"), "{e}");
+        assert!(e.contains("The target computer is asleep."), "{e}");
         // A macro reports the same failure wrapped in its own error.
         let e = send_error(hidcast_macros::MacroError::Link(LinkError::Timeout("x")).into(), &seen).to_string();
         assert!(e.contains("The target computer is asleep"), "{e}");
         seen.lock().unwrap().usb = Some(DeviceStatus::default());
         let e = send_error(timeout(), &seen).to_string();
-        assert!(e.contains("isn't connected to a running computer"), "{e}");
+        assert!(e.contains("is not plugged into a running computer"), "{e}");
         // Anything else is passed on as it is.
         let e = send_error(LinkError::NotActive.into(), &seen).to_string();
         assert_eq!(e, "link is not active");

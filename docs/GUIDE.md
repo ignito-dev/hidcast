@@ -157,6 +157,15 @@ sent are released, in the window and in `hidcast send` alike. That takes receive
 sleeping computer looks successful: update such a receiver (**Update firmware** in the window,
 or `hidcast flash --update`).
 
+**A sleeping target.** With receiver firmware 0.2.9 or later, a key wakes a sleeping target
+computer the way its own USB keyboard would, if that computer allows USB devices to wake it
+(most do for a keyboard). While you are in control, the first key or mouse button you press
+wakes it and is not typed; moving the mouse does not. A soft key in the window wakes it first
+and is sent once it is awake. Typed text and macros only wake it and send nothing: run them
+again when the computer is ready for them. When the receiver can't wake the target (older
+firmware, or the target does not allow it), the window says **The target computer is asleep**
+and the buttons that send are switched off until it is awake again.
+
 ## In the window
 
 - **The receiver menu** (the name at the top left): with one receiver saved, HIDCast connects
@@ -185,7 +194,7 @@ or `hidcast flash --update`).
   and a wait after each line. A progress bar with **Stop** shows while it types; Stop ends it at
   once and releases the key it was on, while keys you are holding yourself stay held. If the
   target computer is asleep, or the receiver isn't plugged into a running computer, HIDCast says
-  so and sends nothing.
+  so and sends nothing ("A sleeping target" above).
 - **Replace key** gives a receiver plugged into this computer a new key. If it already runs the
   firmware bundled with the app, only the 4 KiB key page is written (16 UF2 blocks); otherwise
   (or over Nordic DFU) the whole image is. `hidcast flash` does the same; `--full` forces the

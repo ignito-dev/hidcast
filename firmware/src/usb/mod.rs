@@ -21,12 +21,14 @@ pub mod vendor;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
 use embassy_nrf::usb::Driver;
 use embassy_nrf::usb::vbus_detect::HardwareVbusDetect;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
+use embassy_time::Duration;
 #[cfg(feature = "bootloader-anytime")]
-use embassy_time::{Duration, Timer};
+use embassy_time::Timer;
 use embassy_usb::class::hid::{self as usb_hid, HidBootProtocol, HidSubclass, HidWriter};
 use embassy_usb::msos::{self, windows_version};
 use embassy_usb::{Builder, Handler, UsbDevice};
@@ -47,6 +49,15 @@ const EP_SIZE: u16 = 8;
 
 static CONFIGURED: AtomicBool = AtomicBool::new(false);
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
+/// The target allows this device to wake it (SET_FEATURE remote wake-up,
+/// which a computer sends shortly before it suspends the bus).
+static WAKE_ARMED: AtomicBool = AtomicBool::new(false);
+/// Ask [`usb_task`] to wake the target.
+static WAKE_REQUEST: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Longest wait for the peripheral to be ready to signal a wake-up. It
+/// takes a few milliseconds; the limit keeps the USB task from waiting for
+/// good on a bus that went away meanwhile.
+const WAKE_SIGNAL_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Dev builds: the vendor ENTER_BOOTLOADER request (see vendor.rs).
 #[cfg(feature = "bootloader-anytime")]
@@ -69,6 +80,21 @@ pub fn status() -> DeviceStatus {
     }
 }
 
+/// Whether a key press would wake the target now, if it is asleep
+/// (`DeviceMsg::CanWake`).
+pub fn can_wake() -> bool {
+    WAKE_ARMED.load(Ordering::Relaxed)
+}
+
+/// Wake the target if it is asleep and allows it, as a key on a USB
+/// keyboard does (remote wake-up). Does nothing otherwise. What was sent to
+/// do this is not typed: reports for a suspended target are dropped.
+pub fn wake_target() {
+    if SUSPENDED.load(Ordering::Relaxed) && WAKE_ARMED.load(Ordering::Relaxed) {
+        WAKE_REQUEST.signal(());
+    }
+}
+
 /// The bus state changed. The target only takes reports while the device is
 /// configured and not suspended; the command path releases everything when
 /// that stops being the case and drops reports until it is the case again
@@ -88,6 +114,7 @@ impl Handler for DeviceHandler {
             CONFIGURED.store(false, Ordering::Relaxed);
             // Unplugged, not asleep. Whatever comes next starts with a reset.
             SUSPENDED.store(false, Ordering::Relaxed);
+            WAKE_ARMED.store(false, Ordering::Relaxed);
             os::power_removed();
             bus_changed();
         }
@@ -99,6 +126,9 @@ impl Handler for DeviceHandler {
         // this callback only (no `suspended(false)`): a machine that wakes
         // its ports with a reset must not leave us "suspended" for good.
         SUSPENDED.store(false, Ordering::Relaxed);
+        // A reset also takes back the permission to wake (USB 2.0, 9.1.1.6),
+        // again without a callback of its own.
+        WAKE_ARMED.store(false, Ordering::Relaxed);
         os::bus_reset();
         hid::reset_state();
         bus_changed();
@@ -114,6 +144,12 @@ impl Handler for DeviceHandler {
         SUSPENDED.store(suspended, Ordering::Relaxed);
         crate::dlog!("usb suspended={}", suspended);
         bus_changed();
+    }
+
+    fn remote_wakeup_enabled(&mut self, enabled: bool) {
+        WAKE_ARMED.store(enabled, Ordering::Relaxed);
+        crate::dlog!("usb remote wake-up allowed={}", enabled);
+        STATUS_CHANGED.signal(());
     }
 }
 
@@ -153,6 +189,9 @@ pub fn start(spawner: &Spawner, driver: Driver<'static, HardwareVbusDetect>) {
     config.product = Some(ids::PRODUCT);
     config.serial_number = Some(serial_number());
     config.max_power = 100;
+    // A key press wakes a sleeping target, as with any USB keyboard
+    // (`wake_target`). The target decides whether it allows that.
+    config.supports_remote_wakeup = true;
     config.max_packet_size_0 = 64;
     let (major, minor, _) = vendor::FW_VERSION;
     config.device_release = ((major as u16) << 8) | minor as u16;
@@ -258,7 +297,23 @@ pub fn start(spawner: &Spawner, driver: Driver<'static, HardwareVbusDetect>) {
 
 #[embassy_executor::task]
 async fn usb_task(mut usb: UsbDevice<'static, UsbDriver>) -> ! {
-    usb.run().await
+    // `UsbDevice::run`, plus the wake-up request while the bus is suspended.
+    loop {
+        usb.run_until_suspend().await;
+        // A request left over from an earlier suspend is not for this one.
+        WAKE_REQUEST.reset();
+        // `wait_resume` is cancel-safe (embassy-usb), so it may lose the
+        // select to a request.
+        if let Either::Second(()) = select(usb.wait_resume(), WAKE_REQUEST.wait()).await {
+            // An error means the bus is not suspended any more, or the
+            // target took its permission back: nothing to do. Past the time
+            // limit the bus is left as it is, still suspended. Either way
+            // the loop goes back to waiting for a resume or the next
+            // request (`run_until_suspend` returns at once while suspended).
+            let r = embassy_time::with_timeout(WAKE_SIGNAL_TIMEOUT, usb.remote_wakeup()).await;
+            crate::dlog!("usb wake-up requested: {}", matches!(r, Ok(Ok(()))));
+        }
+    }
 }
 
 #[cfg(feature = "bootloader-anytime")]

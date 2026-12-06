@@ -99,6 +99,11 @@ pub enum HostMsg {
     /// only to a receiver that announced [`feature::CONTROLLING`]: older
     /// firmware can't decode it and would end the session.
     Controlling(bool),
+    /// Wake the target if it is asleep, as a key on a USB keyboard does
+    /// (USB remote wake-up). Nothing is typed. Sent only to a receiver that
+    /// said [`DeviceMsg::CanWake`]`(true)`: firmware before 0.2.9 can't
+    /// decode it and would end the session.
+    Wake,
 }
 
 /// What a receiver's firmware understands beyond the first protocol
@@ -138,6 +143,15 @@ pub enum DeviceMsg {
     /// Sent once the session is active (firmware 0.2.8 and later). A host
     /// that doesn't know this message drops it.
     Features(u8),
+    /// Whether the receiver can wake the target from sleep: the target has
+    /// told it that it may (USB remote wake-up), which a computer does
+    /// shortly before it suspends the bus. While it is `true` and the
+    /// target is asleep, [`HostMsg::Wake`] wakes it, and so does any key or
+    /// mouse button that goes down (that press itself is not typed, as
+    /// with a USB keyboard). Sent once the session is active and with every
+    /// [`Status`](Self::Status) after that (firmware 0.2.9 and later). A
+    /// host that doesn't know this message drops it.
+    CanWake(bool),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +241,10 @@ mod tests {
             EnterBootloader,
         }
         assert!(postcard::from_bytes::<OldHostMsg>(&[10, 1]).is_err());
+        // The same goes for `Wake` and firmware before 0.2.9.
+        assert_eq!(postcard::to_slice(&HostMsg::Wake, &mut buf).unwrap(), &[11]);
+        assert_eq!(postcard::to_slice(&DeviceMsg::CanWake(true), &mut buf).unwrap(), &[8, 1]);
+        assert!(postcard::from_bytes::<OldHostMsg>(&[11]).is_err());
         assert!(matches!(postcard::from_bytes::<OldHostMsg>(&[9]), Ok(OldHostMsg::EnterBootloader)));
     }
 }
