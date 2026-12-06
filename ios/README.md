@@ -1,8 +1,9 @@
 # HIDCast for iOS
 
 SwiftUI app for iPhone and iPad. The plan, milestones and progress are in
-[IOS_PLAN.md](../IOS_PLAN.md). Today: add a receiver by its ID and key, then control its target
-computer with a trackpad, the phone's keyboard and the keys a phone can't type (milestone 2). The
+[IOS_PLAN.md](../IOS_PLAN.md). Today: add a receiver by scanning the QR code the desktop app shows
+(milestone 3), then control its target computer with a trackpad, the phone's keyboard and the
+keys a phone can't type (milestone 2). The
 link tests of milestone 1 are under **More → Diagnostics**.
 
 ## Build and run (on a Mac with Xcode and XcodeGen)
@@ -38,9 +39,17 @@ so no receiver is saved.
 
 ## Adding a receiver
 
-The ID and key are in the desktop app's key file (`keys.json`: the ID is an entry's name, the key
-its value). In the app, Add a receiver → **Paste ID and key** takes them copied together as
-`ID:key`. QR pairing (milestone 3) will replace this.
+On the computer that set the receiver up, HIDCast's Settings → **Pair a phone…** (or
+`hidcast receivers share NAME`) shows a QR code. In the app, **Add a receiver** opens the camera
+on it; then the computer shows a code to type, and the phone asks for a name. The camera is only
+used on that screen.
+
+Without the window or a terminal to hand, **Type an ID and key instead** takes both from the
+desktop app's key file (`keys.json`: the ID is an entry's name, the key its value); **Paste ID
+and key** takes them copied together as `ID:key`.
+
+The simulator has no camera: a debug build takes a scanned QR text at launch as `HIDCAST_SCAN`,
+and `HIDCAST_OPEN=add` opens Add a receiver.
 
 Debug builds can also take a receiver at launch from the Mac, which avoids the clipboard:
 
@@ -60,6 +69,8 @@ device); names are in Application Support.
 | `HIDCast/LinkController.swift` | CoreBluetooth and the timer; drives the Rust `HidcastDriver` |
 | `HIDCast/LinkModel.swift` | link state for the screens; release on leaving the foreground |
 | `HIDCast/ReceiverStore.swift` | receivers list and Keychain keys |
+| `HIDCast/AddReceiverView.swift` | adding a receiver: scan the QR code, type the code, name it; or ID and key by hand |
+| `HIDCast/Errors.swift` | the core's errors as sentences |
 | `HIDCast/ReceiversView.swift` | the receivers list, adding one |
 | `HIDCast/ControlView.swift` | the remote: status, trackpad, soft keys |
 | `HIDCast/KeyboardView.swift` | the phone's keyboard as the target's, and the key bar |

@@ -49,6 +49,23 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(driver.pollEvent(), .closeConnection)
     }
 
+    /// The core's fixed pairing vector opens here as it does on the desktop.
+    func testAnInviteOpensWithItsCode() throws {
+        let qr = "HIDCAST1:04H248H248H248H248H248H248H3Q5Z9034GQJGJ4V4MC7M7JNM26WPBGPVW57ND7B4GK249FNNFQZCQA6MFPVGZANWB16PFGHDPS227C3W8M1QJ4HT13T78JB87J8GHV995GMR"
+        XCTAssertTrue(isInvite(qrText: qr))
+        let r = try openInvite(qrText: qr, code: " k7qm 3xra")
+        XCTAssertEqual(r.devId, 0x0102_0304_0506_0708)
+        XCTAssertEqual(r.psk, Data(repeating: 0x11, count: 32))
+        XCTAssertEqual(r.name, "Line 3 PLC")
+        XCTAssertThrowsError(try openInvite(qrText: qr, code: "K7QM-3XRB")) {
+            XCTAssertEqual(errorText($0), "The code doesn't match the QR code. Check it and try again.")
+        }
+        XCTAssertThrowsError(try openInvite(qrText: "https://example.com", code: "K7QM-3XRA")) {
+            XCTAssertEqual(errorText($0), "This QR code isn't a HIDCast pairing code.")
+        }
+        XCTAssertEqual(errorText(HidcastError.Layout(message: "“é” can't be typed")), "“é” can't be typed.")
+    }
+
     func testShortKeysAreRefused() {
         XCTAssertThrowsError(try HidcastDriver(devId: 1, psk: Data(repeating: 7, count: 31)))
         XCTAssertFalse(advertMatches(manufacturerData: Data([0xff, 0xff, 1]), psk: Data(repeating: 7, count: 32)))

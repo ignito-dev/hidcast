@@ -159,7 +159,7 @@ final class LinkController: NSObject, @unchecked Sendable {
             do {
                 self.driver = try HidcastDriver(devId: devId, psk: psk)
             } catch {
-                self.send(.phase(.stopped(reason: "This receiver's key isn't usable: \(error.localizedDescription)")))
+                self.send(.phase(.stopped(reason: "This receiver's key isn't usable. \(errorText(error))")))
                 return
             }
             self.psk = psk
@@ -305,7 +305,7 @@ final class LinkController: NSObject, @unchecked Sendable {
             let id = try driver.sendChord(keys: keys)
             keysSent[id] = (name, woken)
         } catch {
-            send(.notice("\(name) was not sent. \(error.localizedDescription)"))
+            send(.notice("\(name) was not sent. \(errorText(error))"))
         }
         pump()
     }
@@ -359,7 +359,7 @@ final class LinkController: NSObject, @unchecked Sendable {
                 let id = try driver.typeText(text: text, layout: layout, keyDelayMs: nil)
                 self.keysSent[id] = ("What you typed", false)
             } catch {
-                self.send(.notice("Nothing was sent. \(error.localizedDescription)"))
+                self.send(.notice("Nothing was sent. \(errorText(error))"))
             }
             self.pump()
         }
@@ -396,7 +396,7 @@ final class LinkController: NSObject, @unchecked Sendable {
                 let id = try body(driver)
                 self.jobStarted[id] = (name, HidcastClock.nowMs())
             } catch {
-                self.send(.log("\(name): \(error.localizedDescription)"))
+                self.send(.log("\(name): \(errorText(error))"))
             }
             self.pump()
         }
