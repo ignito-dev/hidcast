@@ -6,9 +6,25 @@ import UIKit
 /// blue while this phone controls the target, green when it is only
 /// connected, red for a problem.
 enum Theme {
-    static let control = Color(red: 0x2F / 255.0, green: 0x6F / 255.0, blue: 0xED / 255.0)
+    /// Blue for lights, lines and tints: lighter on a dark screen, so it
+    /// reads without glaring on either.
+    static let controlUI = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.42, green: 0.61, blue: 0.98, alpha: 1)
+            : UIColor(red: 0.18, green: 0.40, blue: 0.85, alpha: 1)
+    }
+    static let control = Color(uiColor: controlUI)
+    /// Blue under white text (a held key).
+    static let controlFill = Color(red: 0.20, green: 0.41, blue: 0.84)
     static let linked = Color(red: 0x2E / 255.0, green: 0x9E / 255.0, blue: 0x6A / 255.0)
-    static let problem = Color(red: 0xD6 / 255.0, green: 0x45 / 255.0, blue: 0x41 / 255.0)
+    static let problem = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.94, green: 0.38, blue: 0.35, alpha: 1)
+            : UIColor(red: 0.80, green: 0.24, blue: 0.22, alpha: 1)
+    })
+    /// The page's side margins, and the corners of its panels.
+    static let margin: CGFloat = 16
+    static let corner: CGFloat = 20
 }
 
 extension LinkPhase {
@@ -82,7 +98,7 @@ struct ControlView: View {
 
     var body: some View {
         let layout = store.current(receiver).layout
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             StatusCard(receiver: receiver, connect: connect)
             if let notice = link.notice {
                 NoticeRow(text: notice) { link.dismissNotice() }
@@ -106,7 +122,7 @@ struct ControlView: View {
             }
             .frame(width: 0, height: 0)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, Theme.margin)
         .padding(.top, 8)
         .padding(.bottom, 8)
         .background(Color(.systemGroupedBackground))
@@ -135,6 +151,7 @@ struct ControlView: View {
                     .foregroundStyle(.primary)
                 }
                 .accessibilityLabel("Receiver: \(receiver.name)")
+                .tint(.primary)
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu("More", systemImage: "ellipsis.circle") {
@@ -161,6 +178,7 @@ struct ControlView: View {
                     }
                     Button("Forget this receiver…", systemImage: "trash", role: .destructive) { forgetting = true }
                 }
+                .tint(.primary)
             }
         }
         .sheet(isPresented: $moreKeys) { MoreKeysSheet() }
@@ -208,8 +226,8 @@ struct ControlView: View {
 
 // MARK: - Status
 
-/// Always says, in words and colour, what the link is doing. Blue: this
-/// phone is controlling the target.
+/// Always says, in words and colour, what the link is doing. A blue light
+/// and a blue cast: this phone is controlling the target.
 private struct StatusCard: View {
     let receiver: Receiver
     let connect: () -> Void
@@ -217,24 +235,30 @@ private struct StatusCard: View {
 
     var body: some View {
         let phase = link.phase
-        let filled = phase == .active || phase.isProblem
+        let tint: Color? = phase == .active ? Theme.control : phase.isProblem ? Theme.problem : nil
+        let shape = RoundedRectangle(cornerRadius: Theme.corner, style: .continuous)
         HStack(alignment: .center, spacing: 12) {
-            if phase.isBusy {
-                ProgressView()
-            } else if phase.isProblem {
-                Image(systemName: "exclamationmark.triangle.fill").font(.title3)
+            Group {
+                if phase.isBusy {
+                    ProgressView()
+                } else if phase.isProblem {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.problem)
+                } else {
+                    StatusLight(on: phase == .active)
+                }
             }
-            VStack(alignment: .leading, spacing: 3) {
+            .frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
                 Text(phase.title(receiver.name, controlling: true))
                     .font(.headline)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                 if let detail = phase.detail {
-                    Text(detail).font(.footnote).opacity(filled ? 0.9 : 0.6)
+                    Text(detail).font(.footnote).foregroundStyle(.secondary)
                 } else if phase == .active {
                     HStack(spacing: 10) {
                         if let target {
-                            Text(target).font(.footnote).opacity(0.9).lineLimit(1)
+                            Text(target).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer(minLength: 0)
                         LockLights(leds: link.leds, os: link.os)
@@ -245,14 +269,23 @@ private struct StatusCard: View {
             if phase == .idle || phase.isProblem, !isBluetoothProblem {
                 Button(phase == .idle ? "Connect" : "Try again", action: connect)
                     .buttonStyle(.bordered)
-                    .tint(filled ? .white : .accentColor)
+                    .buttonBorderShape(.capsule)
             }
         }
-        .foregroundStyle(filled ? Color.white : Color.primary)
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
-        .background(background(phase), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
+        .background {
+            shape.fill(Color(.secondarySystemGroupedBackground))
+            if let tint {
+                shape.fill(tint.opacity(0.14))
+            }
+        }
+        .overlay {
+            if let tint {
+                shape.strokeBorder(tint.opacity(0.3), lineWidth: 1)
+            }
+        }
         .accessibilityElement(children: .contain)
     }
 
@@ -279,22 +312,30 @@ private struct StatusCard: View {
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
+}
 
-    private func background(_ phase: LinkPhase) -> Color {
-        if phase == .active { return Theme.control }
-        if phase.isProblem { return Theme.problem }
-        return Color(.secondarySystemGroupedBackground)
+/// The receiver's light as the phone shows it: lit blue while this phone
+/// controls the target.
+private struct StatusLight: View {
+    let on: Bool
+
+    var body: some View {
+        Circle()
+            .fill(on ? Theme.control : Color(.tertiaryLabel))
+            .frame(width: 10, height: 10)
+            .shadow(color: on ? Theme.control.opacity(0.9) : .clear, radius: 5)
+            .accessibilityHidden(true)
     }
 }
 
-/// The target's lock lights, on the blue status card. A Mac or an iPad has
-/// only Caps Lock.
+/// The target's lock lights, on the status card. A Mac or an iPad has only
+/// Caps Lock.
 private struct LockLights: View {
     let leds: UInt8
     let os: TargetOs
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             light("Caps", 2)
             if os != .macOs, os != .ios {
                 light("Num", 1)
@@ -305,12 +346,12 @@ private struct LockLights: View {
 
     private func light(_ label: String, _ bit: UInt8) -> some View {
         let on = leds & bit != 0
-        return HStack(spacing: 4) {
+        return HStack(spacing: 5) {
             Circle()
-                .fill(Color.white.opacity(on ? 1 : 0.001))
-                .overlay(Circle().strokeBorder(Color.white.opacity(on ? 1 : 0.6), lineWidth: 1))
-                .frame(width: 8, height: 8)
-            Text(label).font(.footnote).opacity(on ? 1 : 0.75)
+                .fill(on ? Color.primary : Color.clear)
+                .overlay(Circle().strokeBorder(on ? Color.primary : Color(.tertiaryLabel), lineWidth: 1))
+                .frame(width: 7, height: 7)
+            Text(label).font(.footnote).foregroundStyle(on ? .primary : .secondary)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(label) Lock \(on ? "on" : "off")")
@@ -332,7 +373,7 @@ private struct NoticeRow: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: Theme.corner, style: .continuous))
         .transition(.opacity)
     }
 }
@@ -340,15 +381,17 @@ private struct NoticeRow: View {
 // MARK: - Trackpad
 
 /// The trackpad: every touch goes to the gesture mapper in the core. Its
-/// edge is blue while touches reach the target.
+/// edge is blue while touches reach the target, and its dots light up
+/// under each finger.
 private struct TrackpadPanel: View {
     @Environment(LinkModel.self) private var link
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let live = link.isActive
-        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
         ZStack(alignment: .bottomLeading) {
-            TrackpadSurface { id, phase, x, y in
+            TrackpadSurface(live: live) { id, phase, x, y in
                 link.touch(id: id, phase: phase, x: x, y: y)
             }
             .allowsHitTesting(live)
@@ -360,16 +403,32 @@ private struct TrackpadPanel: View {
                         .font(.footnote.weight(.medium))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
-                        .background(Theme.control, in: Capsule())
+                        .background(Theme.controlFill, in: Capsule())
                         .foregroundStyle(.white)
                 }
-                .padding(12)
+                .padding(14)
                 .accessibilityHint("Lets go of the button")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.secondarySystemGroupedBackground), in: shape)
-        .overlay(shape.strokeBorder(live ? Theme.control : Color(.separator), lineWidth: live ? 2 : 1))
+        .background {
+            shape.fill(Color(.secondarySystemGroupedBackground))
+            // Light from above, as on a real surface.
+            shape.fill(LinearGradient(colors: [Color.white.opacity(scheme == .dark ? 0.05 : 0), .clear], startPoint: .top, endPoint: .center))
+        }
+        // The light under a finger stops at the edge.
+        .clipShape(shape)
+        .overlay {
+            if live {
+                shape.strokeBorder(
+                    LinearGradient(colors: [Theme.control.opacity(0.9), Theme.control.opacity(0.35)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    lineWidth: 1.5
+                )
+            } else {
+                shape.strokeBorder(Color(.separator), lineWidth: 1)
+            }
+        }
+        .shadow(color: live ? Theme.control.opacity(scheme == .dark ? 0.2 : 0.1) : .clear, radius: 14)
         .opacity(live ? 1 : 0.5)
     }
 
@@ -381,22 +440,54 @@ private struct TrackpadPanel: View {
 }
 
 /// A view that reports raw touches: an id that stays the same for a
-/// touch's life, its phase, and where it is in points.
+/// touch's life, its phase, and where it is in points. It draws the
+/// trackpad's texture, a field of dots, and lights the dots under each
+/// finger.
 private struct TrackpadSurface: UIViewRepresentable {
+    /// Touches reach the target.
+    let live: Bool
     let onTouch: (UInt64, TouchPhase, Float, Float) -> Void
 
     func makeUIView(context: Context) -> TouchView {
         let v = TouchView()
         v.onTouch = onTouch
+        v.live = live
         return v
     }
 
     func updateUIView(_ v: TouchView, context: Context) {
         v.onTouch = onTouch
+        v.live = live
     }
 
     final class TouchView: UIView {
         var onTouch: ((UInt64, TouchPhase, Float, Float) -> Void)?
+        var live = false {
+            didSet {
+                if !live, oldValue {
+                    letGo(Array(marks.keys))
+                }
+                #if DEBUG
+                setNeedsLayout()
+                #endif
+            }
+        }
+
+        /// The dots: their spacing, their size and the least room to the edge.
+        private static let pitch: CGFloat = 16
+        private static let dot: CGFloat = 2
+        private static let inset: CGFloat = 18
+
+        /// The dots at rest.
+        private let dots = CALayer()
+        /// A soft light under each finger.
+        private let glows = CALayer()
+        /// The same dots in blue, seen only through `lit`.
+        private let litDots = CALayer()
+        private let lit = CALayer()
+        /// What follows one finger: its light, and where it lights the dots.
+        private var marks: [ObjectIdentifier: (glow: CALayer, lit: CALayer)] = [:]
+        private var drawn = CGSize.zero
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -405,12 +496,151 @@ private struct TrackpadSurface: UIViewRepresentable {
             isAccessibilityElement = true
             accessibilityLabel = "Trackpad"
             accessibilityTraits = .allowsDirectInteraction
+            for l in [dots, glows, litDots] {
+                layer.addSublayer(l)
+            }
+            litDots.mask = lit
+            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: TouchView, _: UITraitCollection) in
+                view.drawn = .zero
+                view.setNeedsLayout()
+            }
         }
 
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError("not used") }
 
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for l in [dots, glows, litDots, lit] {
+                l.frame = bounds
+            }
+            if bounds.size != drawn, bounds.width > 0, bounds.height > 0 {
+                drawn = bounds.size
+                let scale = traitCollection.displayScale
+                for (l, color) in [(dots, UIColor.label.withAlphaComponent(0.2)), (litDots, Theme.controlUI)] {
+                    l.contents = dotField(color.resolvedColor(with: traitCollection)).cgImage
+                    l.contentsScale = scale
+                }
+            }
+            #if DEBUG
+            showLaunchTouch()
+            #endif
+            CATransaction.commit()
+        }
+
+        /// The field of dots, centred, in one colour.
+        private func dotField(_ color: UIColor) -> UIImage {
+            let (size, pitch, d) = (bounds.size, Self.pitch, Self.dot)
+            let columns = max(Int((size.width - 2 * Self.inset) / pitch), 0) + 1
+            let rows = max(Int((size.height - 2 * Self.inset) / pitch), 0) + 1
+            let x0 = (size.width - CGFloat(columns - 1) * pitch) / 2
+            let y0 = (size.height - CGFloat(rows - 1) * pitch) / 2
+            return UIGraphicsImageRenderer(size: size).image { context in
+                color.setFill()
+                for row in 0..<rows {
+                    for column in 0..<columns {
+                        let at = CGPoint(x: x0 + CGFloat(column) * pitch, y: y0 + CGFloat(row) * pitch)
+                        context.cgContext.fillEllipse(in: CGRect(x: at.x - d / 2, y: at.y - d / 2, width: d, height: d))
+                    }
+                }
+            }
+        }
+
+        /// A round patch that fades to nothing at its rim.
+        private static func patch(radius: CGFloat, _ colors: [UIColor], _ stops: [NSNumber]) -> CALayer {
+            let g = CAGradientLayer()
+            g.type = .radial
+            g.startPoint = CGPoint(x: 0.5, y: 0.5)
+            g.endPoint = CGPoint(x: 1, y: 1)
+            g.colors = colors.map(\.cgColor)
+            g.locations = stops
+            g.bounds = CGRect(x: 0, y: 0, width: 2 * radius, height: 2 * radius)
+            g.opacity = 0
+            return g
+        }
+
+        private static func fade(_ l: CALayer, to opacity: Float, in seconds: CFTimeInterval, then: (() -> Void)? = nil) {
+            let a = CABasicAnimation(keyPath: "opacity")
+            a.fromValue = l.presentation()?.opacity ?? l.opacity
+            a.toValue = opacity
+            a.duration = seconds
+            a.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            CATransaction.setCompletionBlock(then)
+            l.opacity = opacity
+            l.add(a, forKey: "fade")
+            CATransaction.commit()
+        }
+
+        private func letGo(_ ids: [ObjectIdentifier]) {
+            for id in ids {
+                guard let m = marks.removeValue(forKey: id) else { continue }
+                for l in [m.glow, m.lit] {
+                    Self.fade(l, to: 0, in: 0.45) { l.removeFromSuperlayer() }
+                }
+            }
+        }
+
+        /// A finger's light and its lit dots, in place but not yet visible.
+        private func newMark(at p: CGPoint) -> (glow: CALayer, lit: CALayer) {
+            let blue = Theme.controlUI.resolvedColor(with: traitCollection)
+            let m = (
+                glow: Self.patch(radius: 76, [blue.withAlphaComponent(0.2), blue.withAlphaComponent(0.07), blue.withAlphaComponent(0)], [0, 0.45, 1]),
+                lit: Self.patch(radius: 92, [.black, .black, .clear], [0, 0.3, 1])
+            )
+            glows.addSublayer(m.glow)
+            lit.addSublayer(m.lit)
+            m.glow.position = p
+            m.lit.position = p
+            return m
+        }
+
+        #if DEBUG
+        private var launchTouch: (glow: CALayer, lit: CALayer)?
+
+        /// Debug builds only: `HIDCAST_TOUCH` = `x,y`, as fractions of the
+        /// trackpad, shows a finger there (the simulator's screenshots
+        /// can't hold one down).
+        private func showLaunchTouch() {
+            guard live, launchTouch == nil, bounds.width > 0,
+                  let at = ProcessInfo.processInfo.environment["HIDCAST_TOUCH"]?.split(separator: ",").compactMap({ Double($0) }), at.count == 2
+            else { return }
+            let m = newMark(at: CGPoint(x: bounds.width * at[0], y: bounds.height * at[1]))
+            m.glow.opacity = 1
+            m.lit.opacity = 1
+            launchTouch = m
+        }
+        #endif
+
+        /// Show where the fingers are.
+        private func mark(_ touches: Set<UITouch>, _ phase: TouchPhase) {
+            guard live else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for t in touches {
+                let (id, p) = (ObjectIdentifier(t), t.location(in: self))
+                switch phase {
+                case .began:
+                    let m = newMark(at: p)
+                    marks[id] = m
+                    for l in [m.glow, m.lit] {
+                        Self.fade(l, to: 1, in: 0.12)
+                    }
+                case .moved:
+                    marks[id]?.glow.position = p
+                    marks[id]?.lit.position = p
+                case .ended, .cancelled:
+                    letGo([id])
+                }
+            }
+            CATransaction.commit()
+        }
+
         private func report(_ touches: Set<UITouch>, _ phase: TouchPhase) {
+            mark(touches, phase)
             for t in touches {
                 let p = t.location(in: self)
                 onTouch?(UInt64(UInt(bitPattern: ObjectIdentifier(t).hashValue)), phase, Float(p.x), Float(p.y))
@@ -479,12 +709,10 @@ private struct SoftKeyBar: View {
             if let blocked {
                 Text(blocked).font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 4)
             }
-            HStack(spacing: 8) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(Array(softKeys(os: link.os).filter(\.primary).enumerated()), id: \.offset) { _, key in
-                            Button(key.label) { link.send(key) }
-                        }
+            HStack(spacing: 0) {
+                KeyScroller(pinned: .trailing) {
+                    ForEach(Array(softKeys(os: link.os).filter(\.primary).enumerated()), id: \.offset) { _, key in
+                        Button(key.label) { link.send(key) }
                     }
                 }
                 .disabled(blocked != nil)
@@ -492,14 +720,11 @@ private struct SoftKeyBar: View {
                 Button {
                     moreKeys = true
                 } label: {
-                    // As tall as the keys next to it.
-                    Image(systemName: "ellipsis").frame(width: 24, height: 20)
+                    Image(systemName: "ellipsis")
                 }
                 .accessibilityLabel("More keys")
             }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .tint(.primary)
+            .buttonStyle(KeycapStyle())
         }
     }
 }

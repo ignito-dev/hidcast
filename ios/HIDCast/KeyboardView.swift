@@ -109,15 +109,14 @@ struct KeyBar: View {
     @Environment(LinkModel.self) private var link
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 0) {
             Button {
                 keyboard.toggle()
             } label: {
-                Image(systemName: keyboard ? "keyboard.chevron.compact.down" : "keyboard").frame(width: 28, height: 20)
+                Image(systemName: keyboard ? "keyboard.chevron.compact.down" : "keyboard")
             }
             .accessibilityLabel(keyboard ? "Hide the keyboard" : "Keyboard")
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+            KeyScroller(pinned: .leading) {
                     key("Esc", KeyUsage.escape)
                     key("Tab", KeyUsage.tab)
                     ForEach(modifiers, id: \.1) { name, usage in
@@ -135,12 +134,9 @@ struct KeyBar: View {
                     ForEach(0..<12, id: \.self) { i in
                         key("F\(i + 1)", KeyUsage.f1 + UInt8(i))
                     }
-                }
             }
         }
-        .buttonStyle(.bordered)
-        .buttonBorderShape(.capsule)
-        .tint(.primary)
+        .buttonStyle(KeycapStyle())
     }
 
     /// The modifier keys as the target's keyboard names them.
@@ -163,21 +159,84 @@ struct KeyBar: View {
         Button {
             link.tapKey(usage)
         } label: {
-            Image(systemName: symbol).frame(width: 20, height: 20)
+            Image(systemName: symbol)
         }
         .accessibilityLabel(label)
     }
 
     /// Filled blue while it is held down on the target.
-    @ViewBuilder
     private func modifier(_ label: String, _ usage: UInt8) -> some View {
-        if link.heldModifiers.contains(usage) {
-            Button(label) { link.toggleModifier(usage) }
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.control)
-                .accessibilityAddTraits(.isSelected)
-        } else {
-            Button(label) { link.toggleModifier(usage) }
+        let held = link.heldModifiers.contains(usage)
+        return Button(label) { link.toggleModifier(usage) }
+            .buttonStyle(KeycapStyle(held: held))
+            .accessibilityAddTraits(held ? .isSelected : [])
+    }
+}
+
+/// A key as a key: a cap with a lower edge, that goes down under a finger
+/// with a tick. All the keys on the control screen look like this.
+struct KeycapStyle: ButtonStyle {
+    /// Held down on the target: filled blue.
+    var held = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        Keycap(configuration: configuration, held: held)
+    }
+
+    private struct Keycap: View {
+        let configuration: Configuration
+        let held: Bool
+        @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.colorScheme) private var scheme
+
+        private static let face = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.19, alpha: 1) : .white })
+        private static let pressed = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.30, alpha: 1) : UIColor(white: 0.80, alpha: 1) })
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+            let down = configuration.isPressed
+            configuration.label
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+                .padding(.horizontal, 12)
+                .frame(minWidth: 46, minHeight: 42)
+                .foregroundStyle(held ? Color.white : Color.primary)
+                .background(held ? Theme.controlFill.opacity(down ? 0.8 : 1) : down ? Self.pressed : Self.face, in: shape)
+                // The cap's lower edge, as on the phone's own keyboard.
+                .background(shape.fill(Color.black.opacity(scheme == .dark ? 0.5 : 0.22)).offset(y: 1))
+                .opacity(isEnabled ? 1 : 0.4)
+                .contentShape(shape)
+                .sensoryFeedback(.impact(weight: .light), trigger: down) { _, now in now }
         }
+    }
+}
+
+/// A row of keys that scrolls sideways. It fades out at its ends, so a key
+/// the edge cuts reads as "more this way".
+struct KeyScroller<Content: View>: View {
+    /// The side a fixed key stands on: the row keeps a key's gap from it.
+    let pinned: HorizontalEdge
+    @ViewBuilder var content: Content
+
+    private var fade: CGFloat { 14 }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                content
+            }
+            // Room for the fade at rest, and for the caps' lower edge.
+            .padding(.horizontal, fade)
+            .padding(.vertical, 2)
+        }
+        .mask {
+            HStack(spacing: 0) {
+                LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing).frame(width: fade)
+                Color.black
+                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: fade)
+            }
+        }
+        // The row's free end lines up with the page's margin.
+        .padding(pinned == .leading ? .trailing : .leading, -fade)
     }
 }

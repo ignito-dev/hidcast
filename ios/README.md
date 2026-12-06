@@ -26,8 +26,9 @@ real device.
 
 To look at the control screen without a receiver, debug builds take a canned link at launch:
 `HIDCAST_DEMO` = `active`, `mac`, `asleep`, `held`, `notice` or `searching`, and `HIDCAST_OPEN` =
-`keyboard` (the keyboard up) or `diagnostics` (that screen, for the receiver in use). In the
-simulator:
+`keyboard` (the keyboard up) or `diagnostics` (that screen, for the receiver in use).
+`HIDCAST_TOUCH` = `x,y` (fractions of the trackpad) shows a finger on the trackpad, which a
+simulator screenshot can't hold down. In the simulator:
 
 ```
 SIMCTL_CHILD_HIDCAST_DEMO=active \
@@ -73,7 +74,7 @@ device); names are in Application Support.
 | `HIDCast/AddReceiverView.swift` | adding a receiver: scan the QR code and name it; or ID and key by hand |
 | `HIDCast/Errors.swift` | the core's errors as sentences |
 | `HIDCast/RootView.swift` | the first screen: the control screen of the receiver used last, or how to add one |
-| `HIDCast/ControlView.swift` | the remote: the receiver menu, status, trackpad, soft keys |
-| `HIDCast/KeyboardView.swift` | the phone's keyboard as the target's, and the key bar |
+| `HIDCast/ControlView.swift` | the remote: the receiver menu, status, trackpad, soft keys; the colours (`Theme`) |
+| `HIDCast/KeyboardView.swift` | the phone's keyboard as the target's, the key bar, and how a key looks (`KeycapStyle`) |
 | `HIDCast/TestView.swift` | diagnostics: link tests and measurements |
 | `HIDCastCore/` | the Rust core as a local Swift package (generated parts not committed) |
