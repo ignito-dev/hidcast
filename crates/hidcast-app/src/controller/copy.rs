@@ -356,6 +356,84 @@ pub fn overlay_lead(s: &UiState) -> Option<String> {
     }
 }
 
+/// The pill while control is about to come back: the link dropped. `None`:
+/// the ordinary pill.
+pub fn overlay_problem(s: &UiState) -> Option<String> {
+    (banner::is_captured(&s.phase) && !s.link_up).then(|| link_line(s)).flatten()
+}
+
+/// What the pill's alerts go by: the part of the state whose changes are
+/// worth telling someone who is not looking at the window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlertView {
+    phase: Phase,
+    link_up: bool,
+    target: Option<String>,
+    platform: KeyPlatform,
+    /// The receiver view is showing: a dongle is plugged in here, and what
+    /// the link does then is no news.
+    local: bool,
+}
+
+impl AlertView {
+    pub fn of(s: &UiState) -> Self {
+        AlertView {
+            phase: s.phase.clone(),
+            link_up: s.link_up,
+            target: s.target.clone(),
+            platform: s.platform,
+            local: super::usb_view::ui_mode(s) == super::usb_view::UiMode::LocalReceiver,
+        }
+    }
+}
+
+/// A short message in the pill at the top of the screen, gone after `secs`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PillAlert {
+    pub text: String,
+    /// [`Tone::Ok`] (green) or [`Tone::Problem`] (red).
+    pub tone: Tone,
+    pub secs: f32,
+}
+
+/// The longest text the pill shows whole.
+const PILL_CHARS: usize = 80;
+
+/// The alert for the step from `was` to `now`, if it is one: control came
+/// back (and why, when nobody asked for it), the connection to the receiver
+/// was lost, or is there again.
+pub fn pill_alert(was: &AlertView, now: &AlertView) -> Option<PillAlert> {
+    let captured = |v: &AlertView| banner::is_captured(&v.phase);
+    let auto = |v: &AlertView| matches!(v.phase, Phase::AutoReleased { .. });
+    let target = || now.target.as_deref().map(target_phrase).unwrap_or_else(|| "the receiver".into());
+    let alert = |text: String, tone, secs| Some(PillAlert { text, tone, secs });
+    if let (Phase::AutoReleased { reason, .. }, false) = (&now.phase, auto(was)) {
+        // The full sentence where it fits, else what the window's heading says.
+        let full = auto_release_text(reason, now.platform);
+        let text = if full.chars().count() <= PILL_CHARS {
+            full
+        } else if matches!(reason.as_str(), capture_ext::PENDING_TIMEOUT | capture_ext::GRAB_FAILED) {
+            "Control did not start".into()
+        } else {
+            format!("Control returned to {}", host(now.platform))
+        };
+        return alert(text, Tone::Problem, 5.);
+    }
+    if captured(was) && !captured(now) && !auto(now) {
+        return alert(format!("Control returned to {}", host(now.platform)), Tone::Ok, 2.5);
+    }
+    // The link, for the receiver that was already chosen. A drop while in
+    // control is the pill's own red text, then the auto-release above.
+    if was.target != now.target || now.local || captured(now) || auto(now) {
+        return None;
+    }
+    match (was.link_up, now.link_up) {
+        (true, false) => alert(format!("Lost the connection to {}", target()), Tone::Problem, 4.),
+        (false, true) => alert(format!("Connected to {}", target()), Tone::Ok, 2.5),
+        _ => None,
+    }
+}
+
 // ------------------------------------------------------------ key backup ---
 
 /// In the dialog that asks for a new backup's password.
@@ -602,6 +680,70 @@ mod tests {
         cap.phase = Phase::Captured;
         assert_eq!(hero_heading(&c), hero_heading(&cap));
         assert_eq!(link_line(&c), link_line(&cap));
+    }
+
+    #[test]
+    fn pill_alerts() {
+        let view = |phase: Phase, link_up: bool| {
+            let mut s = st(phase, KeyPlatform::Mac);
+            s.link_up = link_up;
+            AlertView::of(&s)
+        };
+        let auto = |reason: &str| Phase::AutoReleased { reason: reason.into(), until: std::time::Instant::now() };
+        let text = |a: Option<PillAlert>| a.map(|a| (a.text, a.tone));
+        let released = view(Phase::Released, true);
+        let captured = view(Phase::Captured, true);
+
+        // Nothing changed that is worth a pill.
+        assert_eq!(pill_alert(&released, &released), None);
+        assert_eq!(pill_alert(&released, &captured), None, "the blue pill says it");
+        assert_eq!(pill_alert(&captured, &view(Phase::CommandLayer, true)), None);
+        assert_eq!(pill_alert(&released, &view(Phase::Pending, true)), None);
+
+        // Control came back because the user said so.
+        let back = pill_alert(&captured, &released).unwrap();
+        assert_eq!((back.text.as_str(), back.tone), ("Control returned to this Mac", Tone::Ok));
+        assert_eq!(text(pill_alert(&view(Phase::CommandLayer, true), &released)).unwrap().0, "Control returned to this Mac");
+
+        // …or on its own: why, in red, and for longer.
+        let lost = pill_alert(&view(Phase::Captured, false), &view(auto("the link to the receiver was lost"), false)).unwrap();
+        assert_eq!((lost.text.as_str(), lost.tone), ("Bluetooth link lost, so control returned to this Mac.", Tone::Problem));
+        assert!(lost.secs > back.secs);
+        // Said once, not again while that state lasts or when it ends.
+        let a = view(auto("the link to the receiver was lost"), false);
+        assert_eq!(pill_alert(&a, &a), None);
+        assert_eq!(pill_alert(&a, &view(Phase::Searching, false)), None);
+        // A sentence too long for the pill: the heading instead.
+        let stuck = pill_alert(&view(Phase::Pending, true), &view(auto(capture_ext::PENDING_TIMEOUT), true)).unwrap();
+        assert_eq!((stuck.text.as_str(), stuck.tone), ("Control did not start", Tone::Problem));
+
+        // The link to the chosen receiver, while not in control.
+        let gone = view(Phase::Searching, false);
+        assert_eq!(text(pill_alert(&released, &gone)).unwrap(), ("Lost the connection to Line 4".to_string(), Tone::Problem));
+        assert_eq!(text(pill_alert(&gone, &released)).unwrap(), ("Connected to Line 4".to_string(), Tone::Ok));
+        // A receiver named like the app reads as "the HIDCast receiver".
+        let mut named = st(Phase::Released, KeyPlatform::Mac);
+        named.link_up = true;
+        named.target = Some("HIDCast".into());
+        let mut down = named.clone();
+        down.phase = Phase::Searching;
+        down.link_up = false;
+        assert_eq!(text(pill_alert(&AlertView::of(&named), &AlertView::of(&down))).unwrap().0, "Lost the connection to the HIDCast receiver");
+        // While in control a drop is the pill's own text, not an alert.
+        assert_eq!(pill_alert(&captured, &view(Phase::Captured, false)), None);
+        let mut s = st(Phase::Captured, KeyPlatform::Mac);
+        assert_eq!(overlay_problem(&s), None);
+        s.link_up = false;
+        assert!(overlay_problem(&s).unwrap().starts_with("Bluetooth link lost."));
+        // Another receiver chosen: its link starting down is no loss.
+        let mut other = st(Phase::Searching, KeyPlatform::Mac);
+        other.link_up = false;
+        other.target = Some("Bench".into());
+        assert_eq!(pill_alert(&released, &AlertView::of(&other)), None);
+        other.phase = Phase::Released;
+        let mut up = other.clone();
+        up.link_up = true;
+        assert_eq!(text(pill_alert(&AlertView::of(&other), &AlertView::of(&up))).unwrap().0, "Connected to Bench");
     }
 
     #[test]
