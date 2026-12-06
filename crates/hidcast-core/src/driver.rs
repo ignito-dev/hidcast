@@ -59,7 +59,7 @@ use hidcast_macros::{Macro, MacroError, Step};
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::frame::{KIND_HANDSHAKE, MAX_FRAME_LEN};
 use hidcast_proto::hid::{KeyboardReport, KeyboardState, MouseAccumulator, Transition, TransitionQueue};
-use hidcast_proto::msg::{DeviceMsg, DeviceStatus, HEARTBEAT_INTERVAL_MS, HostMsg, NONCE_LEN, RejectReason, TargetOs};
+use hidcast_proto::msg::{DeviceMsg, DeviceStatus, HEARTBEAT_INTERVAL_MS, HostMsg, NONCE_LEN, RejectReason, TargetOs, feature};
 use hidcast_proto::session::{HostEndpoint, SessionError};
 
 // ------------------------------------------------------------ public types ---
@@ -205,6 +205,10 @@ pub enum Event {
     LinkQuality(i8),
     /// The receiver's guess at the target's OS.
     TargetOs(TargetOs),
+    /// Whether the receiver can wake the target from sleep
+    /// ([`DeviceMsg::CanWake`]; [`Driver::wake`]). Firmware before 0.2.9
+    /// never sends it: no event in a session means it can't.
+    CanWake(bool),
     /// `done` of `total` (macro steps, or characters for typing).
     JobProgress { job: JobId, done: u32, total: u32 },
     JobDone { job: JobId, outcome: JobOutcome },
@@ -266,6 +270,19 @@ pub struct Driver {
     out: TransitionQueue<QUEUE_LEN>,
     release_all: bool,
     identify: bool,
+    /// The user is controlling the target from this device (the control
+    /// screen is up). Kept across sessions.
+    controlling: bool,
+    /// What the receiver was last told about that, in this session.
+    controlling_told: Option<bool>,
+    /// [`feature`] bits the receiver announced in this session (0: older
+    /// firmware, which must not be sent the newer messages).
+    features: u8,
+    /// The receiver said it can wake the target, in this session (firmware
+    /// 0.2.9 and later; older firmware can't decode `Wake`).
+    can_wake: bool,
+    /// A `Wake` is to be sent.
+    wake: bool,
     /// What the user holds (interactive input): keys, and the consumer and
     /// system usage (0 = none). Tracked at all
     /// times; sent only during a session and while no job runs.
@@ -301,6 +318,11 @@ impl Driver {
             out: TransitionQueue::new(),
             release_all: false,
             identify: false,
+            controlling: false,
+            controlling_told: None,
+            features: 0,
+            can_wake: false,
+            wake: false,
             keys: KeyboardState::new(),
             consumer: 0,
             system: 0,
@@ -369,6 +391,12 @@ impl Driver {
         self.outbox.clear();
         self.end_reason = None;
         self.was_active = false;
+        // What the last session's receiver understood and was told says
+        // nothing about this one.
+        self.features = 0;
+        self.controlling_told = None;
+        self.can_wake = false;
+        self.wake = false;
         if self.run != Run::Started {
             // An attempt that was under way when the user shut down, too far
             // along for the platform to cancel. Completing the handshake
@@ -430,6 +458,8 @@ impl Driver {
         self.out.reset();
         self.release_all = false;
         self.identify = false;
+        self.can_wake = false;
+        self.wake = false;
         if self.run == Run::Stopped {
             // The UI already knows the session is closed. This is the end
             // of an attempt that completed or failed after the shutdown.
@@ -697,6 +727,28 @@ impl Driver {
         self.identify = true;
     }
 
+    /// Say whether the user is controlling the target from this device, so
+    /// the receiver's light can show it (blue instead of green). Kept
+    /// across reconnects, and only passed on to firmware that understands
+    /// it (0.2.8 and later).
+    pub fn set_controlling(&mut self, on: bool) {
+        self.controlling = on;
+    }
+
+    /// Wake the target if it is asleep, as a key on a USB keyboard would;
+    /// nothing is typed. Only passed on to a receiver that said it can
+    /// ([`Event::CanWake`]): otherwise, and without a session, this does
+    /// nothing. The target is awake once an [`Event::Status`] says so.
+    pub fn wake(&mut self) {
+        // Not kept for later: a wake-up is for the moment it was asked.
+        self.wake = self.is_active() && self.can_wake;
+    }
+
+    /// The receiver said, in this session, that it can wake the target.
+    pub fn can_wake(&self) -> bool {
+        self.can_wake
+    }
+
     /// Cancel jobs, send `ReleaseAll`, then ask the platform to close
     /// ([`Event::CloseConnection`]); no reconnect afterwards. Use it when the
     /// app leaves the foreground or the user disconnects.
@@ -829,10 +881,12 @@ impl Driver {
                     self.advance_jobs(now);
                 }
             }
-            // What the firmware understands: nothing this driver sends yet.
-            DeviceMsg::Features(_) => {}
-            // The phone does not wake a target yet.
-            DeviceMsg::CanWake(_) => {}
+            DeviceMsg::Features(f) => self.features = f,
+            DeviceMsg::CanWake(on) => {
+                self.can_wake = on;
+                self.wake &= on;
+                self.events.push_back(Event::CanWake(on));
+            }
             DeviceMsg::EnteringBootloader | DeviceMsg::Confirm => {}
         }
     }
@@ -856,6 +910,12 @@ impl Driver {
         } else if self.identify {
             self.identify = false;
             HostMsg::Identify
+        } else if self.wake {
+            self.wake = false;
+            HostMsg::Wake
+        } else if self.features & feature::CONTROLLING != 0 && self.controlling_told != Some(self.controlling) {
+            self.controlling_told = Some(self.controlling);
+            HostMsg::Controlling(self.controlling)
         } else if let Some(m) = self.mouse.take() {
             HostMsg::Mouse(m)
         } else if now >= self.last_send + self.cfg.heartbeat_ms {

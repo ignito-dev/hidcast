@@ -22,11 +22,14 @@ struct Receiver {
     ack_syncs: bool,
     silent: bool,
     nonce: u8,
+    /// `DeviceMsg::Features` bits announced when a session becomes active
+    /// (`None`: firmware before 0.2.8, which announces nothing).
+    features: Option<u8>,
 }
 
 impl Receiver {
     fn new(key: KeyPage) -> Self {
-        Self { dev: DeviceEndpoint::new(Some(key)), got: vec![], frames: 0, ack_syncs: true, silent: false, nonce: 0 }
+        Self { dev: DeviceEndpoint::new(Some(key)), got: vec![], frames: 0, ack_syncs: true, silent: false, nonce: 0, features: None }
     }
 
     fn deliver(&mut self, frame: &[u8]) -> Vec<Vec<u8>> {
@@ -43,6 +46,9 @@ impl Receiver {
             replies.push(out[..p.reply_len].to_vec());
         }
         if p.became_active {
+            if let Some(f) = self.features {
+                replies.push(self.dev.seal(&DeviceMsg::Features(f), &mut out).unwrap().to_vec());
+            }
             replies.push(self.dev.seal(&DeviceMsg::Leds(2), &mut out).unwrap().to_vec());
         }
         if let Some(m) = p.msg {
@@ -116,6 +122,14 @@ impl Sim {
         }
     }
 
+    /// The receiver sends `msg` (a notification), as it does on its own.
+    fn notify(&mut self, msg: DeviceMsg) {
+        let mut out = [0u8; MAX_FRAME_LEN];
+        let f = self.rx.dev.seal(&msg, &mut out).expect("active").to_vec();
+        self.d.on_notify(&f, self.now);
+        self.step();
+    }
+
     /// Simulate the platform noticing a dropped connection.
     fn drop_link(&mut self) {
         self.connected = false;
@@ -153,6 +167,80 @@ fn handshake_leds_and_heartbeats() {
     s.run(1_000);
     let hb = s.rx.count(|m| *m == HostMsg::Heartbeat);
     assert!((19..=21).contains(&hb), "{hb} heartbeats in 1 s");
+}
+
+/// "Controlling" is only for the receiver's light, and only firmware 0.2.8
+/// and later can decode it: a receiver that announced no features is never
+/// sent it. A newer one is told where it stands, at each change, and again
+/// in the next session.
+#[test]
+fn controlling_is_only_sent_to_firmware_that_announced_it() {
+    let told = |s: &Sim| -> Vec<bool> {
+        s.rx.got.iter().filter_map(|m| if let HostMsg::Controlling(on) = m { Some(*on) } else { None }).collect()
+    };
+    let mut old = Sim::new();
+    old.connect();
+    old.d.set_controlling(true);
+    old.run(200);
+    assert!(old.rx.count(|m| *m == HostMsg::Heartbeat) > 0, "the driver is sending");
+    assert_eq!(told(&old), Vec::<bool>::new(), "older firmware would end the session over it");
+
+    let mut s = Sim::new();
+    s.rx.features = Some(hidcast_proto::msg::feature::CONTROLLING);
+    s.connect();
+    s.run(100);
+    assert_eq!(told(&s), [false], "told once where it stands");
+    s.d.set_controlling(true);
+    s.run(100);
+    s.d.set_controlling(true);
+    s.d.set_controlling(false);
+    s.run(100);
+    assert_eq!(told(&s), [false, true, false], "each change once");
+    // A new session: the receiver starts out not controlled, and is told again.
+    s.d.set_controlling(true);
+    s.run(100);
+    s.rx.got.clear();
+    s.drop_link();
+    s.connect();
+    s.run(100);
+    assert_eq!(told(&s), [true]);
+}
+
+/// `Wake` is only for firmware 0.2.9 and later, which says so with
+/// `CanWake`: a receiver that never said it can wake the target is not sent
+/// it, and neither is one that took it back, or the one of the next session.
+#[test]
+fn wake_is_only_sent_to_a_receiver_that_can() {
+    let wakes = |s: &Sim| s.rx.count(|m| *m == HostMsg::Wake);
+    let mut s = Sim::new();
+    s.connect();
+    s.take_events();
+    s.d.wake();
+    s.run(100);
+    assert_eq!(wakes(&s), 0, "older firmware would end the session over it");
+    assert!(!s.d.can_wake());
+
+    s.notify(DeviceMsg::CanWake(true));
+    assert!(s.take_events().contains(&Event::CanWake(true)));
+    assert!(s.d.can_wake());
+    s.d.wake();
+    s.d.wake();
+    s.run(100);
+    assert_eq!(wakes(&s), 1, "once for the moment it was asked");
+
+    s.notify(DeviceMsg::CanWake(false));
+    s.d.wake();
+    s.run(100);
+    assert_eq!(wakes(&s), 1, "the target took its permission back");
+
+    s.notify(DeviceMsg::CanWake(true));
+    s.drop_link();
+    s.d.wake();
+    s.connect();
+    s.d.wake();
+    s.run(100);
+    assert_eq!(wakes(&s), 1, "a new session starts without it");
+    assert!(!s.d.can_wake());
 }
 
 #[test]
