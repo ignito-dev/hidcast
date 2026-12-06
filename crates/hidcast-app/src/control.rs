@@ -15,7 +15,7 @@ use hidcast_proto::msg::DeviceStatus;
 
 use crate::controller::{
     self, Controller, MacroProvider, ControllerConfig, Deps, PermissionProblem, Permissions, Phase, Radio, ReceiverInfo,
-    ReceiverSource, ScanHit, SwapSetting, TargetOs, UiState, banner,
+    ReceiverSource, ScanHit, TargetOs, UiState, banner,
 };
 use crate::controller::macros::MacroEntry;
 use crate::controller::typing::{Speed, TypeOptions};
@@ -439,7 +439,6 @@ pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
         name: p.name.clone(),
         layout: meta.as_ref().map(layout_for).unwrap_or_default(),
         os_override: meta.as_ref().and_then(crate::store::os_override),
-        swap: SwapSetting::from_stored(meta.as_ref().and_then(|m| m.swap_cmd_ctrl)),
         typing: meta.as_ref().map(typing_for).unwrap_or_default(),
     };
     let backend = default_backend();
@@ -664,9 +663,6 @@ impl ReceiverSource for StoreReceivers {
     fn set_target_os(&self, dev_id: u64, os: Option<TargetOs>) -> Result<(), String> {
         self.with(|s| s.set_target_os(&dev_id_hex(dev_id), os).map(|_| ()))
     }
-    fn set_swap(&self, dev_id: u64, swap: SwapSetting) -> Result<(), String> {
-        self.with(|s| s.set_swap(&dev_id_hex(dev_id), swap.to_stored()).map(|_| ()))
-    }
     fn set_typing(&self, dev_id: u64, opts: TypeOptions) -> Result<(), String> {
         let t = (opts != TypeOptions::default()).then(|| crate::store::TypingMeta {
             speed: (opts.speed != Speed::Normal).then(|| opts.speed.id().to_string()),
@@ -733,7 +729,6 @@ pub fn load_receivers(store: &KeyStore) -> Result<Vec<ReceiverInfo>> {
                 name: m.name.clone(),
                 layout: layout_for(&m),
                 os_override: crate::store::os_override(&m),
-                swap: SwapSetting::from_stored(m.swap_cmd_ctrl),
                 typing: typing_for(&m),
             }),
             None => log::warn!("no key for {:?} ({}); skipping it", m.name, m.dev_id),

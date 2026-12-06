@@ -3894,7 +3894,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hidcast-app"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3933,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "hidcast-capture"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "crossbeam-channel",
  "evdev",
@@ -3947,7 +3947,7 @@ dependencies = [
 
 [[package]]
 name = "hidcast-core"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -3961,7 +3961,7 @@ dependencies = [
 
 [[package]]
 name = "hidcast-ffi"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "hidcast-core",
  "hidcast-macros",
@@ -3970,7 +3970,7 @@ dependencies = [
 
 [[package]]
 name = "hidcast-flash"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "crc32fast",
  "heapless 0.9.4",
@@ -3986,7 +3986,7 @@ dependencies = [
 
 [[package]]
 name = "hidcast-link"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "async-trait",
  "btleplug",
@@ -4002,7 +4002,7 @@ dependencies = [
 
 [[package]]
 name = "hidcast-macros"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "directories",
  "hidcast-capture",
@@ -4018,7 +4018,7 @@ dependencies = [
 
 [[package]]
 name = "hidcast-proto"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "chacha20poly1305",
  "heapless 0.9.4",

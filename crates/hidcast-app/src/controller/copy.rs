@@ -10,7 +10,7 @@ use hidcast_capture::HotkeyConfig;
 use hidcast_proto::msg::DeviceStatus;
 
 use super::session::Away;
-use super::target::{self, SwapSetting, TargetOs};
+use super::target::{self, TargetOs};
 use super::{KeyPlatform, Phase, UiState, banner, capture_ext};
 
 pub const TAKE_CONTROL: &str = "Take control";
@@ -161,24 +161,6 @@ pub fn target_node_tip(s: &UiState) -> Option<String> {
     Some(if s.os_override.is_some() { "Set in settings.".into() } else { "Detected from USB. Change in settings.".into() })
 }
 
-/// "Swap ⌘ and Ctrl" (the setting's name on this computer).
-pub fn swap_title(p: KeyPlatform) -> &'static str {
-    if p == KeyPlatform::Mac { "Swap ⌘ and Ctrl" } else { "Swap Ctrl and ⌘/Win" }
-}
-
-/// The quiet hint while the swap is on: "⌘ acts as Ctrl".
-pub fn swap_hint(s: &UiState) -> Option<&'static str> {
-    if !s.swap_active {
-        return None;
-    }
-    Some(match (s.platform, s.effective_os.is_apple()) {
-        (KeyPlatform::Mac, false) => "⌘ acts as Ctrl",
-        (KeyPlatform::Mac, true) => "⌘ and Ctrl swapped",
-        (KeyPlatform::Other, true) => "Ctrl acts as ⌘",
-        (KeyPlatform::Other, false) => "Ctrl and Win swapped",
-    })
-}
-
 /// A "Target computer" choice: `None` = "Automatic".
 pub fn os_choice(o: Option<TargetOs>) -> &'static str {
     match o {
@@ -196,30 +178,6 @@ pub fn os_choice_note(detected: Option<TargetOs>) -> String {
         Some(TargetOs::Unknown) => "Detected: not sure, so HIDCast uses the Windows keys.".to_string(),
         Some(o) => format!("Detected: {}.", target::os_name(o)),
         None => String::new(),
-    }
-}
-
-pub fn swap_choice(v: SwapSetting) -> &'static str {
-    match v {
-        SwapSetting::Auto => "Automatic",
-        SwapSetting::On => "On",
-        SwapSetting::Off => "Off",
-    }
-}
-
-/// The line under the swap choices.
-pub fn swap_note(s: &UiState) -> String {
-    let what = match s.platform {
-        KeyPlatform::Mac => "⌘C sends Ctrl+C",
-        KeyPlatform::Other => "Ctrl+C sends ⌘C",
-    };
-    let state = if s.swap_active { "On" } else { "Off" };
-    match s.swap_setting {
-        SwapSetting::Auto if s.platform == KeyPlatform::Mac => {
-            format!("{state} now. Automatic is on for a Windows or Linux PC: {what}.")
-        }
-        SwapSetting::Auto => format!("{state} now. Automatic is on only when a Mac controls a PC."),
-        _ => format!("{state}: {what}. Not for the shortcut, soft keys or macros."),
     }
 }
 
@@ -581,14 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn swap_and_command_words() {
-        let mut s = st(Phase::Released, KeyPlatform::Mac);
-        assert_eq!(swap_hint(&s), None);
-        s.swap_active = true;
-        s.effective_os = TargetOs::Windows;
-        assert_eq!(swap_hint(&s), Some("⌘ acts as Ctrl"));
-        assert_eq!(swap_title(KeyPlatform::Mac), "Swap ⌘ and Ctrl");
-        assert!(swap_note(&s).starts_with("On now."));
+    fn command_words() {
         let cmd = |os| {
             let mut c = st(Phase::CommandLayer, KeyPlatform::Mac);
             c.effective_os = os;

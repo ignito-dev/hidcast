@@ -266,13 +266,12 @@ pub struct Driver {
     out: TransitionQueue<QUEUE_LEN>,
     release_all: bool,
     identify: bool,
-    /// What the user holds (interactive input): keys before the ⌘/Ctrl
-    /// swap, and the consumer and system usage (0 = none). Tracked at all
+    /// What the user holds (interactive input): keys, and the consumer and
+    /// system usage (0 = none). Tracked at all
     /// times; sent only during a session and while no job runs.
     keys: KeyboardState,
     consumer: u16,
     system: u8,
-    swap_ctrl_gui: bool,
     /// Motion, and the button changes made after everything in `out`.
     mouse: MouseAccumulator,
     credit: u64,
@@ -305,7 +304,6 @@ impl Driver {
             keys: KeyboardState::new(),
             consumer: 0,
             system: 0,
-            swap_ctrl_gui: false,
             mouse: MouseAccumulator::new(),
             credit: 0,
             last_refill: 0,
@@ -556,16 +554,6 @@ impl Driver {
 
     // ------------------------------------------------------- user input ---
 
-    /// The ⌘/Ctrl (GUI/Ctrl) swap for interactive keys (not for jobs, whose
-    /// keys are spelled out). Keys held at the moment are sent again under
-    /// the new mapping; while a job runs, that happens when it ends.
-    pub fn set_swap_ctrl_gui(&mut self, on: bool) {
-        if self.swap_ctrl_gui != on {
-            self.swap_ctrl_gui = on;
-            self.send_live();
-        }
-    }
-
     /// A key the user pressed (interactive input).
     ///
     /// Every press and release reaches the target, in order, however
@@ -621,8 +609,7 @@ impl Driver {
 
     /// The keyboard report for what the user holds.
     fn live_keyboard(&self) -> KeyboardReport {
-        let r = self.keys.report();
-        if self.swap_ctrl_gui { r.swap_ctrl_gui() } else { r }
+        self.keys.report()
     }
 
     /// Bring the target to what the user holds, unless a job owns the

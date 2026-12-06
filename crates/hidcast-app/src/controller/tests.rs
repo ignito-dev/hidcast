@@ -9,7 +9,7 @@ use hidcast_capture::{CaptureBackend, EventSink, HidKey, OsKey, RawEvent, Router
 use hidcast_link::mock::MockReceiver;
 use hidcast_link::{Connector, Layout};
 use hidcast_proto::crypto::Psk;
-use hidcast_proto::hid::{modifier, usage};
+use hidcast_proto::hid::{KeyboardReport, modifier, usage};
 use hidcast_proto::msg::{DeviceMsg, HostMsg};
 
 use super::session::Away;
@@ -754,11 +754,6 @@ impl ReceiverSource for MemStore {
     fn set_target_os(&self, dev_id: u64, os: Option<TargetOs>) -> Result<(), String> {
         let mut v = self.rx.lock().unwrap();
         v.iter_mut().find(|(r, _)| r.dev_id == dev_id).ok_or("gone")?.0.os_override = os;
-        Ok(())
-    }
-    fn set_swap(&self, dev_id: u64, swap: SwapSetting) -> Result<(), String> {
-        let mut v = self.rx.lock().unwrap();
-        v.iter_mut().find(|(r, _)| r.dev_id == dev_id).ok_or("gone")?.0.swap = swap;
         Ok(())
     }
     fn key_store(&self) -> KeyStoreView {
@@ -1699,7 +1694,7 @@ fn searching_turns_into_not_found() {
     assert_eq!(copy::input_location(&s), "Receiver not found");
 }
 
-// ------------------------------------------------- target OS and the swap ---
+// ---------------------------------------------------------------- target OS ---
 
 /// A Mac controlling a receiver whose target reports `os`.
 fn mac_rig(os: Option<TargetOs>, macros: Vec<MacroEntry>) -> (Rig, Arc<MemStore>) {
@@ -1725,71 +1720,56 @@ fn until_kb(r: &Rig, what: &str, pred: impl Fn(&hidcast_proto::hid::KeyboardRepo
 }
 
 const KEY_C: u8 = 0x06;
-const KEY_D: u8 = 0x07;
 
 #[test]
-fn effective_os_and_swap_default_follow_detection_and_settings() {
+fn effective_os_follows_detection_and_settings() {
     let (r, store) = mac_rig(Some(TargetOs::Windows), vec![]);
     let s = wait(&r.h, "Windows detected", |s| s.target_os == Some(TargetOs::Windows));
     assert_eq!(s.effective_os, TargetOs::Windows);
-    assert!(s.swap_active, "Mac → Windows: on by default");
-    assert_eq!(s.swap_setting, SwapSetting::Auto);
-    // Override to Mac: the automatic swap goes off.
+    // Set to Mac by the user: that wins over what was detected.
     r.h.send(UiCommand::SetTargetOs { dev_id: ID, os: Some(TargetOs::MacOs) });
     let s = wait(&r.h, "override", |s| s.effective_os == TargetOs::MacOs);
-    assert_eq!((s.os_override, s.target_os, s.swap_active), (Some(TargetOs::MacOs), Some(TargetOs::Windows), false));
+    assert_eq!((s.os_override, s.target_os), (Some(TargetOs::MacOs), Some(TargetOs::Windows)));
     assert_eq!(store.get("bench-1").unwrap().os_override, Some(TargetOs::MacOs));
-    // Forced on, then back to automatic.
-    r.h.send(UiCommand::SetSwap { dev_id: ID, swap: SwapSetting::On });
-    wait(&r.h, "forced on", |s| s.swap_active && s.swap_setting == SwapSetting::On);
+    // Back to automatic.
     r.h.send(UiCommand::SetTargetOs { dev_id: ID, os: None });
-    r.h.send(UiCommand::SetSwap { dev_id: ID, swap: SwapSetting::Auto });
-    wait(&r.h, "auto again", |s| s.effective_os == TargetOs::Windows && s.swap_active && s.swap_setting == SwapSetting::Auto);
-    // A disconnect forgets the detected OS (and with it the automatic swap).
+    wait(&r.h, "auto again", |s| s.os_override.is_none() && s.effective_os == TargetOs::Windows);
+    // A disconnect forgets the detected OS.
     r.mock.fail_next_connects(1000);
     r.mock.drop_link();
     let s = wait(&r.h, "disconnected", |s| !s.link_up);
-    assert_eq!((s.target_os, s.effective_os, s.swap_active), (None, TargetOs::Unknown, false));
+    assert_eq!((s.target_os, s.effective_os), (None, TargetOs::Unknown));
 }
 
 #[test]
-fn old_firmware_or_unknown_os_means_no_swap_and_windows_keys() {
+fn old_firmware_or_unknown_os_means_windows_keys() {
     let (r, _) = mac_rig(None, vec![]);
     let s = wait(&r.h, "released", |s| s.phase == Phase::Released);
-    assert_eq!((s.target_os, s.effective_os, s.swap_active), (None, TargetOs::Unknown, false));
-    let pc = rig();
-    let s = wait(&pc.h, "released", |s| s.phase == Phase::Released);
-    assert!(!s.swap_active, "a PC host never swaps by default");
+    assert_eq!((s.target_os, s.effective_os), (None, TargetOs::Unknown));
 }
 
+/// Keys go to the target as they are pressed, whatever the two computers
+/// are: ⌘ on a Mac is the Windows key on a PC, and Ctrl is Ctrl.
 #[test]
-fn swap_applies_to_typed_keys_only() {
-    let (r, _) = mac_rig(Some(TargetOs::Windows), vec![MacroEntry::test("m", Some(1), false, &["Win+E"], 0)]);
-    wait(&r.h, "swap on", |s| s.link_up && s.swap_active);
-    // A soft key is already in the target's terms: Win+R stays Win+R.
-    r.mock.clear_log();
-    r.h.send(UiCommand::SendSoftKey(parse_chord("Win+R").unwrap()));
-    until_kb(&r, "Win+R", |k| k.modifiers == modifier::LEFT_GUI && k.keys[0] == 0x15);
-    assert!(keyboards(&r.mock).iter().all(|k| k.modifiers & modifier::LEFT_CTRL == 0));
-    // So is a macro.
-    r.mock.clear_log();
-    r.h.send(UiCommand::RunMacro("m".into()));
-    until_kb(&r, "macro Win+E", |k| k.modifiers == modifier::LEFT_GUI && k.keys[0] == 0x08);
-    wait(&r.h, "macro done", |s| s.macro_progress.is_none());
-
-    // Typed while in control: ⌘C arrives as Ctrl+C.
+fn typed_keys_reach_the_target_unchanged() {
+    let (r, _) = mac_rig(Some(TargetOs::Windows), vec![]);
+    wait(&r.h, "connected", |s| s.link_up && s.effective_os == TargetOs::Windows);
     r.be.double_tap_ralt();
     wait(&r.h, "captured", |s| s.phase == Phase::Captured);
     r.mock.clear_log();
     r.be.key(usage::LEFT_GUI, true);
     r.be.key(KEY_C, true);
-    until_kb(&r, "Ctrl+C", |k| k.modifiers == modifier::LEFT_CTRL && k.keys[0] == KEY_C);
-    assert!(keyboards(&r.mock).iter().all(|k| k.modifiers & modifier::LEFT_GUI == 0), "no ⌘ reached the target");
+    until_kb(&r, "⌘C", |k| k.modifiers == modifier::LEFT_GUI && k.keys[0] == KEY_C);
     r.be.key(KEY_C, false);
     r.be.key(usage::LEFT_GUI, false);
     until_kb(&r, "released", |k| k.is_empty());
+    r.be.key(usage::LEFT_CTRL, true);
+    r.be.key(KEY_C, true);
+    until_kb(&r, "Ctrl+C", |k| k.modifiers == modifier::LEFT_CTRL && k.keys[0] == KEY_C);
+    r.be.key(KEY_C, false);
+    r.be.key(usage::LEFT_CTRL, false);
 
-    // The command layer's Del is Ctrl+Alt+Del on Windows, never swapped.
+    // The command layer's Del is Ctrl+Alt+Del on Windows.
     r.mock.clear_log();
     r.be.double_tap_ralt();
     wait(&r.h, "command layer", |s| s.phase == Phase::CommandLayer);
@@ -1797,36 +1777,6 @@ fn swap_applies_to_typed_keys_only() {
     until_kb(&r, "Ctrl+Alt+Del", |k| {
         k.modifiers == modifier::LEFT_CTRL | modifier::LEFT_ALT && k.keys[0] == usage::DELETE
     });
-    assert!(keyboards(&r.mock).iter().all(|k| k.modifiers & modifier::LEFT_GUI == 0));
-}
-
-#[test]
-fn toggling_the_swap_mid_session_releases_first() {
-    let (r, _) = mac_rig(Some(TargetOs::Linux), vec![]);
-    wait(&r.h, "swap on", |s| s.link_up && s.swap_active);
-    r.be.double_tap_ralt();
-    wait(&r.h, "captured", |s| s.phase == Phase::Captured);
-    r.mock.clear_log();
-    // Hold ⌘C (Ctrl+C on the target), then turn the swap off.
-    r.be.key(usage::LEFT_GUI, true);
-    r.be.key(KEY_C, true);
-    until_kb(&r, "Ctrl+C", |k| k.modifiers == modifier::LEFT_CTRL && k.keys[0] == KEY_C);
-    r.h.send(UiCommand::SetSwap { dev_id: ID, swap: SwapSetting::Off });
-    wait(&r.h, "swap off", |s| !s.swap_active);
-    until_kb(&r, "empty snapshot", |k| k.is_empty());
-    // Still captured; the next key uses the new mapping (⌘ is ⌘ again), and
-    // Ctrl was never left held.
-    assert_eq!(r.h.state().phase, Phase::Captured);
-    r.be.key(KEY_D, true);
-    until_kb(&r, "⌘CD", |k| k.modifiers == modifier::LEFT_GUI && k.keys[..2] == [KEY_C, KEY_D]);
-    let kb = keyboards(&r.mock);
-    let empty_at = kb.iter().position(|k| k.is_empty()).unwrap();
-    assert!(kb[..empty_at].iter().all(|k| k.modifiers & modifier::LEFT_GUI == 0), "old mapping before: {kb:?}");
-    assert!(kb[empty_at..].iter().all(|k| k.modifiers & modifier::LEFT_CTRL == 0), "new mapping after: {kb:?}");
-    r.be.key(KEY_D, false);
-    r.be.key(KEY_C, false);
-    r.be.key(usage::LEFT_GUI, false);
-    until_kb(&r, "all up", |k| k.is_empty() && kb.len() < keyboards(&r.mock).len());
 }
 
 #[test]
@@ -1838,7 +1788,6 @@ fn mac_target_command_layer_and_os_scoped_macros() {
     ];
     let (r, _) = mac_rig(Some(TargetOs::MacOs), macros);
     let s = wait(&r.h, "Mac detected", |s| s.effective_os == TargetOs::MacOs && s.link_up);
-    assert!(!s.swap_active, "Mac → Mac: no swap");
     let names = |s: &UiState| s.macros.iter().map(|m| m.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(&s), ["mac-only", "any"]);
     // Not offered, so not runnable by name either.
