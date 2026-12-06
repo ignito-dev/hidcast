@@ -198,7 +198,8 @@ pub(crate) fn seal(
     Ok(format!("{PREFIX}{}", crockford_encode(&env)))
 }
 
-fn derive(code: &[u8], salt: &[u8; SALT_LEN], cost: KdfCost) -> Result<[u8; 32], PairingError> {
+/// Argon2id with one lane and a 32-byte key (also the key backup's KDF).
+pub(crate) fn derive(code: &[u8], salt: &[u8; SALT_LEN], cost: KdfCost) -> Result<[u8; 32], PairingError> {
     let params = Params::new(cost.m_kib, cost.t, 1, Some(32)).map_err(|e| PairingError::Kdf(e.to_string()))?;
     let mut key = [0u8; 32];
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)

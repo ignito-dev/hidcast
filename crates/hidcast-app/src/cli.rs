@@ -238,6 +238,40 @@ pub enum ReceiversCmd {
     /// Swap ⌘ and Ctrl in what you type while in control: auto (on for a
     /// Mac controlling a Windows or Linux PC), on or off.
     SetSwap { receiver: String, swap: String },
+    /// Save every known receiver, key and settings, to one
+    /// password-protected backup file. Asks for the password.
+    Export {
+        /// The backup file to write (e.g. keys.hidcastkeys).
+        file: PathBuf,
+        /// Read the password from the first line of this file instead of
+        /// asking for it.
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+    },
+    /// Add the receivers of a backup file that this computer doesn't have
+    /// yet. Receivers already known here are left as they are.
+    Import {
+        /// A backup file written by `receivers export` or the window.
+        file: PathBuf,
+        /// Read the password from the first line of this file instead of
+        /// asking for it.
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+    },
+}
+
+/// A backup's password: the first line of `file`, or typed at the prompt
+/// (twice when `confirm`, for a new backup).
+fn backup_password(file: Option<&Path>, confirm: bool) -> Result<String> {
+    if let Some(f) = file {
+        let text = std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
+        return Ok(text.lines().next().unwrap_or_default().to_owned());
+    }
+    let password = rpassword::prompt_password("Backup password: ")?;
+    if confirm && rpassword::prompt_password("Again: ")? != password {
+        bail!("the two passwords are different");
+    }
+    Ok(password)
 }
 
 pub fn parse_u32(s: &str) -> Result<u32, String> {
@@ -1049,6 +1083,16 @@ fn receivers(cmd: &ReceiversCmd, store: &KeyStore) -> Result<()> {
         ReceiversCmd::Rename { receiver, new_name } => {
             let r = store.rename(receiver, new_name)?;
             println!("Renamed {} to {:?}", r.dev_id, r.name);
+        }
+        ReceiversCmd::Export { file, password_file } => {
+            let password = backup_password(password_file.as_deref(), true)?;
+            let n = crate::backup::export_to(store, file, &password)?;
+            println!("Saved {n} receiver(s) to {}.", file.display());
+            println!("Anyone with this file and its password can control those computers, until each receiver is given a new key.");
+        }
+        ReceiversCmd::Import { file, password_file } => {
+            let password = backup_password(password_file.as_deref(), false)?;
+            println!("{}", crate::backup::import_from(store, file, &password)?.sentence());
         }
         ReceiversCmd::Forget { receiver } => {
             let r = store.forget(receiver)?;

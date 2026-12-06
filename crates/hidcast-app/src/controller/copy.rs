@@ -378,6 +378,36 @@ pub fn soft_keys_note(s: &UiState) -> String {
     format!("Sends a key combination once, without taking control. {set}.")
 }
 
+// ------------------------------------------------------------ key backup ---
+
+/// Under "Backup of your keys" in the settings.
+pub const BACKUP_WHAT: &str = "One file with the key of every saved receiver, protected by a password. To keep a copy, or to use your receivers from another computer.";
+
+/// In the dialog that asks for a new backup's password.
+pub const BACKUP_WARNING: &str = "Anyone with the file and the password can control those computers, until each receiver is given a new key. A forgotten password can't be recovered.";
+
+/// In the dialog that asks for a backup's password to load it.
+pub const BACKUP_LOAD_WHAT: &str = "Receivers that aren't saved on this computer yet are added. The ones saved here stay as they are.";
+
+/// What a new backup will hold.
+pub fn backup_holds(receivers: usize) -> String {
+    match receivers {
+        1 => "The file will hold the key of your 1 saved receiver.".into(),
+        n => format!("The file will hold the keys of your {n} saved receivers."),
+    }
+}
+
+/// Why the two entries for a new backup's password can't be used, if so.
+pub fn backup_password_problem(password: &str, again: &str) -> Option<&'static str> {
+    if password.chars().count() < hidcast_core::backup::MIN_PASSWORD_CHARS {
+        Some("Use at least 8 characters.")
+    } else if password != again {
+        Some("The two passwords are different.")
+    } else {
+        None
+    }
+}
+
 /// Signal strength 0–4 from a scan RSSI (`None` = unknown).
 // The top bar now uses the live `UiState::signal_bars`; this one is left for
 // scan RSSI (e.g. the receiver picker).
@@ -394,6 +424,17 @@ pub fn signal_bars(rssi: Option<i16>) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_passwords() {
+        assert_eq!(hidcast_core::backup::MIN_PASSWORD_CHARS, 8, "the message below says 8");
+        assert_eq!(backup_password_problem("", ""), Some("Use at least 8 characters."));
+        assert_eq!(backup_password_problem("1234567", "1234567"), Some("Use at least 8 characters."));
+        assert_eq!(backup_password_problem("12345678", "12345679"), Some("The two passwords are different."));
+        assert_eq!(backup_password_problem("12345678", "12345678"), None);
+        assert_eq!(backup_holds(1), "The file will hold the key of your 1 saved receiver.");
+        assert_eq!(backup_holds(3), "The file will hold the keys of your 3 saved receivers.");
+    }
 
     fn st(phase: Phase, p: KeyPlatform) -> UiState {
         UiState { phase, target: Some("Line 4".into()), link_up: true, platform: p, ..UiState::default() }
