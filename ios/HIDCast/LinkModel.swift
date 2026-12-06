@@ -26,6 +26,12 @@ final class LinkModel {
     private(set) var log: [LogLine] = []
     /// The test screen is holding the A key down on the target.
     private(set) var holdingKey = false
+    /// Mouse buttons the trackpad holds (1 left, 2 right, 4 middle).
+    private(set) var pointerHeld: UInt8 = 0
+    /// Drag lock holds the left button with no finger down.
+    private(set) var dragLocked = false
+    /// About the last thing sent: it was not sent, or may not have arrived.
+    private(set) var notice: String?
 
     @ObservationIgnored private let controller = LinkController()
     @ObservationIgnored private var key: Data?
@@ -41,6 +47,14 @@ final class LinkModel {
     }
 
     var isActive: Bool { phase == .active }
+    /// The OS to act on: what the receiver detected, else unknown.
+    var os: TargetOs { effectiveOs(overrideOs: nil, detected: targetOs) }
+    /// Why nothing can be sent to the target now (it is asleep and can't be
+    /// woken, or there is no running computer). The buttons that send are
+    /// off while this says why.
+    var sendBlocked: String? {
+        isActive ? SendCopy.blocked(status, canWake: canWake) : nil
+    }
     /// Connected, connecting, or trying to.
     var isRunning: Bool {
         switch phase {
@@ -56,6 +70,12 @@ final class LinkModel {
         self.key = key
         reset()
         note("Connecting to \(receiver.name)")
+        #if DEBUG
+        if let demo = Self.demo {
+            applyDemo(demo)
+            return
+        }
+        #endif
         controller.start(devId: receiver.devId, psk: key)
     }
 
@@ -68,12 +88,59 @@ final class LinkModel {
     func appBecameInactive() {
         guard isActive else { return }
         holdingKey = false
-        controller.perform { d in
-            d.cancelAll()
-            d.releaseAll()
-        }
+        controller.releaseEverything()
         note("Released everything: the app is no longer in front")
     }
+
+    // MARK: - Control screen
+
+    /// The control screen came up or went away: the receiver's light is
+    /// blue while this phone controls the target.
+    func setControlling(_ on: Bool) {
+        controller.setControlling(on)
+    }
+
+    /// One finger on the trackpad changed (`x`, `y` in points).
+    func touch(id: UInt64, phase: TouchPhase, x: Float, y: Float) {
+        controller.touch(id: id, phase: phase, x: x, y: y)
+    }
+
+    /// Let go of the button drag lock is holding.
+    func releasePointer() {
+        controller.releasePointer()
+    }
+
+    func send(_ key: SoftKey) {
+        notice = nil
+        controller.sendKeys(key.keys, name: key.label)
+    }
+
+    func dismissNotice() {
+        notice = nil
+    }
+
+    #if DEBUG
+    /// Debug builds only: a canned link, to look at the screens where
+    /// there is no Bluetooth (the simulator) or no receiver. Set at launch:
+    /// `HIDCAST_DEMO` = `active`, `mac`, `asleep`, `held`, `notice` or `searching`.
+    static let demo = ProcessInfo.processInfo.environment["HIDCAST_DEMO"]
+
+    private func applyDemo(_ what: String) {
+        phase = what == "searching" ? .searching : .active
+        guard phase == .active else { return }
+        targetOs = what == "mac" ? .macOs : .windows
+        leds = 0b011
+        status = DeviceStatus(usbConfigured: true, bootProtocol: false, usbSuspended: what == "asleep")
+        rssi = -52
+        if what == "held" {
+            pointerHeld = 1
+            dragLocked = true
+        }
+        if what == "notice" {
+            notice = SendCopy.notSent("Ctrl+Alt+Del", SendCopy.didNotWake)
+        }
+    }
+    #endif
 
     func appEnteredBackground() {
         guard isRunning else { return }
@@ -143,6 +210,7 @@ final class LinkModel {
             phase = p
             if p != .active {
                 holdingKey = false
+                notice = nil
             }
             if p == .idle {
                 endBackgroundTask()
@@ -152,6 +220,12 @@ final class LinkModel {
         case let .rssi(r): rssi = r
         case let .targetOs(os): targetOs = os
         case let .canWake(on): canWake = on
+        case let .pointer(held, locked):
+            pointerHeld = held
+            dragLocked = locked
+        case let .notice(text):
+            notice = text
+            note(text)
         case let .stats(s): stats = s
         case let .log(text): note(text)
         }
@@ -165,6 +239,9 @@ final class LinkModel {
         canWake = false
         stats = LinkStats()
         holdingKey = false
+        pointerHeld = 0
+        dragLocked = false
+        notice = nil
     }
 
     private func note(_ text: String) {

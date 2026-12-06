@@ -1,8 +1,8 @@
 import XCTest
 
-/// Add a receiver by hand, open it, and check the screen says what the link
+/// Add a receiver by hand, open it, and check the screens say what the link
 /// is doing. In the simulator there is no Bluetooth, so that is what the
-/// banner must say; on a phone it searches.
+/// status must say; on a phone it searches.
 final class AddReceiverUITests: XCTestCase {
     func testAddOpenAndForget() {
         let app = XCUIApplication()
@@ -37,18 +37,58 @@ final class AddReceiverUITests: XCTestCase {
         let unavailable = app.staticTexts["Bluetooth isn't available"]
         let searching = app.staticTexts["Searching for \(name)…"]
         XCTAssertTrue(unavailable.waitForExistence(timeout: 10) || searching.exists)
-        XCTAssertTrue(app.buttons["Disconnect"].exists)
+        // Nothing to send keys to yet.
+        XCTAssertFalse(app.buttons["More keys"].exists)
+
+        // The link tests are behind the menu, and need a connection.
+        app.navigationBars.buttons["More"].tap()
+        app.buttons["Diagnostics"].tap()
+        XCTAssertTrue(app.buttons["Disconnect"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["Blink the receiver's light"].isEnabled, "tests need a connection")
 
         let shot = XCTAttachment(screenshot: app.screenshot())
-        shot.name = "test-screen"
+        shot.name = "diagnostics"
         shot.lifetime = .keepAlways
         add(shot)
 
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.navigationBars[name].waitForExistence(timeout: 5))
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         row.swipeLeft()
         app.buttons["Delete"].tap()
         XCTAssertTrue(app.staticTexts["No receivers yet"].waitForExistence(timeout: 5) || !row.exists)
+    }
+
+    /// The control screen with a canned link (the simulator has no
+    /// Bluetooth): it says the phone is controlling, shows the target's
+    /// lock lights, and offers the keys for the target's system.
+    func testControlScreen() {
+        let app = XCUIApplication()
+        app.launchEnvironment["HIDCAST_DEMO"] = "active"
+        app.launchEnvironment["HIDCAST_OPEN"] = "control"
+        app.launchEnvironment["HIDCAST_ADD_RECEIVER"] = "00000000000000ab:" + String(repeating: "cd", count: 32)
+        app.launchEnvironment["HIDCAST_ADD_NAME"] = "Demo PC"
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["Controlling Demo PC"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.descendants(matching: .any)["Trackpad"].firstMatch.exists)
+        XCTAssertTrue(app.descendants(matching: .any)["Caps Lock on"].firstMatch.exists)
+        XCTAssertTrue(app.buttons["Ctrl+Alt+Del"].isEnabled)
+
+        app.buttons["More keys"].tap()
+        XCTAssertTrue(app.navigationBars["Send keys"].waitForExistence(timeout: 5))
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "more-keys"
+        shot.lifetime = .keepAlways
+        add(shot)
+        app.navigationBars["Send keys"].buttons["Cancel"].tap()
+
+        // Back at the list, forget the demo receiver.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let row = app.staticTexts["Demo PC"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.swipeLeft()
+        app.buttons["Delete"].tap()
     }
 }

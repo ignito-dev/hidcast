@@ -14,8 +14,9 @@ matching), the Swift package `ios/HIDCastCore` around the generated bindings, an
 `scripts/build-ios-core.sh`, and the M1 test app in `ios/` (add a receiver by ID and key,
 connect, run link tests; see `ios/README.md`). For M2, the trackpad gesture mapper
 (`hidcast_core::trackpad`, exported as `HidcastTrackpad`) is built and tested against the
-driver; the screens that use it are not. The app's real screens (§3), QR scanning and the
-desktop's pairing screen are still to come (§4).
+driver, and the Control screen has the status card, the trackpad, the soft keys and the lock
+lights (`ios/HIDCast/ControlView.swift`). Still to come for M2: the keyboard. After that: the
+rest of the screens (§3), QR scanning and the desktop's pairing screen (§4).
 
 ## 1. Architecture
 
@@ -100,9 +101,15 @@ CoreBluetooth never times out a pending connect, so Swift runs its own timer (ab
 cached peripheral, as the desktop does), calls `cancelPeripheralConnection` and then
 `on_connect_failed`.
 
-The M1 test app is simpler than this allows: it makes a new driver for every connection (so it
+The app is still simpler than this allows: it makes a new driver for every connection (so it
 never needs `start()`), never keeps a peripheral, and scans before every attempt, with its own
 limits of 10 s for the search and 8 s for the setup.
+
+**Soft keys and a sleeping target** follow the desktop: the key is refused with a one-line
+notice when the target can't take it (asleep and the receiver can't wake it, or no running
+computer), a target the receiver can wake is woken first and the key follows once it reports
+awake (up to 6 s), and the buttons are off while nothing can be sent. That logic is in
+`LinkController.sendKeys`, the sentences in `SendCopy`.
 
 ### Threading
 
@@ -201,7 +208,8 @@ phone will share one implementation and one test vector. The plan:
 
 - *Searching*
 - *Connected*
-- **CONTROLLING <target>** (amber, with a pulsing border)
+- **Controlling <target>** (blue, the colour of the receiver's light while it is controlled;
+  the trackpad's edge is blue too)
 - *Released (reason)*: link lost, app left the foreground, or typing stopped
 
 Held mouse buttons, sticky modifiers and running jobs show as chips, each with an ✕ to clear it.

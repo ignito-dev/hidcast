@@ -1,12 +1,22 @@
 import SwiftUI
 
+/// Where the screens under the receivers list lead.
+enum Route: Hashable {
+    /// The remote for a receiver.
+    case control(Receiver)
+    /// Link tests and measurements for the receiver being controlled.
+    case diagnostics(Receiver)
+}
+
 /// The first screen: the receivers this phone holds a key for.
 struct ReceiversView: View {
     @Environment(ReceiverStore.self) private var store
+    @Environment(LinkModel.self) private var link
     @State private var adding = false
+    @State private var path: [Route] = []
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Group {
                 if store.receivers.isEmpty {
                     ContentUnavailableView {
@@ -20,7 +30,7 @@ struct ReceiversView: View {
                 } else {
                     List {
                         ForEach(store.receivers) { r in
-                            NavigationLink(value: r) {
+                            NavigationLink(value: Route.control(r)) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(r.name)
                                     Text(r.devIdHex)
@@ -38,7 +48,12 @@ struct ReceiversView: View {
                 }
             }
             .navigationTitle("Receivers")
-            .navigationDestination(for: Receiver.self) { TestView(receiver: $0) }
+            .navigationDestination(for: Route.self) { route in
+                switch route {
+                case let .control(r): ControlView(receiver: r)
+                case let .diagnostics(r): TestView(receiver: r)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button("Add a receiver", systemImage: "plus") { adding = true }
@@ -46,7 +61,28 @@ struct ReceiversView: View {
             }
             .sheet(isPresented: $adding) { AddReceiverView() }
         }
+        // Back at the list: nothing is being controlled, so let go of the
+        // receiver (it accepts one controller at a time).
+        .onChange(of: path) { _, now in
+            if now.isEmpty {
+                link.disconnect()
+            }
+        }
+        #if DEBUG
+        .onAppear(perform: openFromLaunchEnvironment)
+        #endif
     }
+
+    #if DEBUG
+    /// Debug builds only: `HIDCAST_OPEN` = `control` or `diagnostics` opens
+    /// that screen for the first receiver at launch.
+    private func openFromLaunchEnvironment() {
+        guard path.isEmpty, let r = store.receivers.first,
+              let what = ProcessInfo.processInfo.environment["HIDCAST_OPEN"]
+        else { return }
+        path = what == "diagnostics" ? [.control(r), .diagnostics(r)] : [.control(r)]
+    }
+    #endif
 }
 
 /// Type or paste a receiver's ID and key (until QR pairing exists).

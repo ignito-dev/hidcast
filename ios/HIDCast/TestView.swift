@@ -1,7 +1,8 @@
 import HIDCastCore
 import SwiftUI
 
-/// Milestone 1 test screen: connect to a receiver and check the link.
+/// Link tests and measurements, behind the control screen's menu. The
+/// connection is the control screen's: this screen only uses it.
 struct TestView: View {
     let receiver: Receiver
     @Environment(ReceiverStore.self) private var store
@@ -68,14 +69,8 @@ struct TestView: View {
                 }
             }
         }
-        .navigationTitle(receiver.name)
+        .navigationTitle("Diagnostics")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            if link.receiver != receiver || !link.isRunning {
-                connect()
-            }
-        }
-        .onDisappear { link.disconnect() }
     }
 
     private func connect() {
@@ -102,84 +97,32 @@ struct TestView: View {
     }
 }
 
-/// Always says, in words and colour, what the link is doing.
+/// What the link is doing, in words and colour: green when connected (this
+/// screen does not control the target), red for a problem.
 struct StatusBanner: View {
     let phase: LinkPhase
     let name: String
 
     var body: some View {
+        let filled = phase == .active || phase.isProblem
         HStack(spacing: 12) {
-            if busy {
-                ProgressView().tint(.white)
-            } else {
-                Image(systemName: symbol).font(.title3)
+            if phase.isBusy {
+                ProgressView()
+            } else if filled {
+                Image(systemName: phase.isProblem ? "exclamationmark.triangle.fill" : "checkmark.circle.fill").font(.title3)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline)
-                if let detail {
+                Text(phase.title(name, controlling: false)).font(.headline)
+                if let detail = phase.detail {
                     Text(detail).font(.footnote)
                 }
             }
             Spacer(minLength: 0)
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(filled ? Color.white : Color.primary)
         .padding()
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(colour)
-    }
-
-    private var title: String {
-        switch phase {
-        case .idle: "Not connected"
-        case .bluetoothUnavailable: "Bluetooth isn't available"
-        case .searching: "Searching for \(name)…"
-        case .connecting: "Connecting…"
-        case .securing: "Checking the key…"
-        case .active: "Connected to \(name)"
-        case .waiting: "Not connected. Trying again…"
-        case .stopped: "Can't connect"
-        }
-    }
-
-    private var detail: String? {
-        switch phase {
-        case let .bluetoothUnavailable(why): why
-        case let .waiting(reason): Self.sentence(reason)
-        case let .stopped(reason): Self.sentence(reason)
-        case .searching: "Is it plugged in? It accepts one controller at a time."
-        default: nil
-        }
-    }
-
-    private var busy: Bool {
-        switch phase {
-        case .searching, .connecting, .securing, .waiting: true
-        default: false
-        }
-    }
-
-    private var symbol: String {
-        switch phase {
-        case .active: "checkmark.circle.fill"
-        case .bluetoothUnavailable, .stopped: "exclamationmark.triangle.fill"
-        default: "circle.dashed"
-        }
-    }
-
-    private var colour: Color {
-        switch phase {
-        case .idle: .gray
-        case .active: .green
-        case .bluetoothUnavailable, .stopped: .red
-        case .waiting: .orange
-        case .searching, .connecting, .securing: .blue
-        }
-    }
-
-    private static func sentence(_ s: String) -> String {
-        guard let first = s.first else { return s }
-        let text = first.uppercased() + s.dropFirst()
-        return text.hasSuffix(".") ? text : text + "."
+        .background(phase == .active ? Theme.linked : phase.isProblem ? Theme.problem : Color.clear)
     }
 }
 
@@ -190,7 +133,7 @@ struct LockLight: View {
     var body: some View {
         HStack(spacing: 4) {
             Circle()
-                .fill(on ? Color.green : Color.secondary.opacity(0.3))
+                .fill(on ? Theme.linked : Color.secondary.opacity(0.3))
                 .frame(width: 9, height: 9)
             Text(label).font(.footnote)
         }
