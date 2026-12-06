@@ -1,6 +1,6 @@
 //! The settings sheet: the hotkey (presets or a recorded shortcut), sounds,
-//! opening at login, the selected receiver's keyboard, target computer and
-//! ⌘/Ctrl swap, then everything about keys in one section (the saved
+//! opening at login, the selected receiver's keyboard and target computer,
+//! then everything about keys in one section (the saved
 //! receivers, where keys are kept, a backup of them), the key history, the
 //! log folder.
 //!

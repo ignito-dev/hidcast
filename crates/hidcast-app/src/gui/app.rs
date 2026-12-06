@@ -27,7 +27,7 @@ use crate::controller::macros::{SoftKeyEntry, soft_key_groups, soft_keys};
 use crate::controller::typing::TypeOptions;
 use crate::controller::target::OVERRIDE_CHOICES;
 use crate::controller::{
-    ControllerHandle, KeyBackend, KeyPlatform, MacroView, PermissionProblem, Phase, SwapSetting, TargetOs, UiCommand, UiState, banner,
+    ControllerHandle, KeyBackend, KeyPlatform, MacroView, PermissionProblem, Phase, TargetOs, UiCommand, UiState, banner,
     copy,
     usb_view::{self, UiMode},
 };
@@ -1214,14 +1214,6 @@ impl HidcastView {
                     .children(usb.into_iter().map(|t| div().child(t)))
             })
             .child(div().flex_1())
-            .when_some(copy::swap_hint(s), |d, h| {
-                d.child(
-                    div()
-                        .id("swap-hint")
-                        .child(h)
-                        .tooltip(|window, cx| Tooltip::new("Only for what you type while in control. Change it in settings.").build(window, cx)),
-                )
-            })
             .when(s.target.is_some(), |d| d.child(div().child(s.layout.name().to_string())))
             .child(div().font_features(theme::tabular()).child(format!("HIDCast {}", env!("CARGO_PKG_VERSION"))))
     }
@@ -1252,9 +1244,9 @@ impl HidcastView {
 
 // ------------------------------------------------------- target settings ---
 
-/// "Target computer" and "Swap ⌘ and Ctrl" for one receiver: the settings
-/// popover and the local receiver panel. Owned data, so it can move into
-/// the popover's content closure.
+/// "Target computer" for one receiver: the settings popover and the local
+/// receiver panel. Owned data, so it can move into the popover's content
+/// closure.
 #[derive(Clone)]
 pub struct TargetSettings {
     cmd: Cmd,
@@ -1262,37 +1254,18 @@ pub struct TargetSettings {
     os_override: Option<TargetOs>,
     /// The line under the OS choices.
     os_note: String,
-    swap: SwapSetting,
-    swap_title: &'static str,
-    swap_note: String,
 }
 
 pub fn target_settings(cmd: &Cmd, dev_id: u64, s: &UiState) -> TargetSettings {
-    TargetSettings {
-        cmd: cmd.clone(),
-        dev_id,
-        os_override: s.os_override,
-        os_note: copy::os_choice_note(s.target_os),
-        swap: s.swap_setting,
-        swap_title: copy::swap_title(s.platform),
-        swap_note: copy::swap_note(s),
-    }
+    TargetSettings { cmd: cmd.clone(), dev_id, os_override: s.os_override, os_note: copy::os_choice_note(s.target_os) }
 }
 
 impl TargetSettings {
     /// A receiver plugged in here (the local panel): only its stored
-    /// settings mean anything, since what it detects now is this computer.
-    /// Shown as [`Self::rows`], which have no notes.
-    pub fn stored(cmd: &Cmd, dev_id: u64, os_override: Option<TargetOs>, swap: SwapSetting, platform: KeyPlatform) -> Self {
-        TargetSettings {
-            cmd: cmd.clone(),
-            dev_id,
-            os_override,
-            os_note: String::new(),
-            swap,
-            swap_title: copy::swap_title(platform),
-            swap_note: String::new(),
-        }
+    /// setting means anything, since what it detects now is this computer.
+    /// Shown as [`Self::row`], which has no note.
+    pub fn stored(cmd: &Cmd, dev_id: u64, os_override: Option<TargetOs>) -> Self {
+        TargetSettings { cmd: cmd.clone(), dev_id, os_override, os_note: String::new() }
     }
 
     fn os_group(&self) -> ButtonGroup {
@@ -1310,32 +1283,15 @@ impl TargetSettings {
             })
     }
 
-    fn swap_group(&self) -> ButtonGroup {
-        let (cmd, id) = (self.cmd.clone(), self.dev_id);
-        ButtonGroup::new(("swap", id))
-            .outline()
-            .small()
-            .children(SwapSetting::ALL.iter().enumerate().map(|(i, v)| {
-                Button::new(("swap", i)).label(copy::swap_choice(*v)).selected(self.swap == *v)
-            }))
-            .on_click(move |ix: &Vec<usize>, _, _| {
-                if let Some(&i) = ix.first() {
-                    cmd.send(UiCommand::SetSwap { dev_id: id, swap: SwapSetting::ALL[i] });
-                }
-            })
-    }
-
-    /// Label / control rows (the receiver view): `row(label, value)`. The
+    /// A label / control row (the receiver view): `row(label, value)`. The
     /// choice shown is the whole story there, so no line under it.
-    pub fn rows(&self, row: impl Fn(&str, AnyElement) -> Div) -> [Div; 2] {
-        let cell = |g: ButtonGroup| div().flex().child(g).into_any_element();
-        [row("Target computer", cell(self.os_group())), row(self.swap_title, cell(self.swap_group()))]
+    pub fn row(&self, row: impl Fn(&str, AnyElement) -> Div) -> Div {
+        row("Target computer", div().flex().child(self.os_group()).into_any_element())
     }
 
     pub fn render(&self, p: &Palette) -> Div {
         let note = |t: String| div().text_size(px(size::SMALL)).text_color(p.muted).child(t);
         let os = self.os_group();
-        let swap = self.swap_group();
         let label = |t: &'static str| div().text_color(p.text).child(t);
         div()
             .flex()
@@ -1344,9 +1300,5 @@ impl TargetSettings {
             .child(label("Target computer"))
             .child(div().flex().child(os))
             .when(!self.os_note.is_empty(), |d| d.child(note(self.os_note.clone())))
-            .child(div().h(px(4.)))
-            .child(label(self.swap_title))
-            .child(div().flex().child(swap))
-            .child(note(self.swap_note.clone()))
     }
 }

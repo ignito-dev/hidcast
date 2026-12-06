@@ -506,10 +506,6 @@ pub struct ReceiverMeta {
     /// `TargetOs::id`). `None` = automatic: use what the receiver detects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_os_override: Option<String>,
-    /// "Swap ⌘ and Ctrl": `None` = automatic (on for a Mac controlling a
-    /// Windows or Linux PC), else on / off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swap_cmd_ctrl: Option<bool>,
     /// "Type text" options; absent = the defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typing: Option<TypingMeta>,
@@ -640,7 +636,6 @@ impl KeyStore {
             created,
             layout: None,
             target_os_override: None,
-            swap_cmd_ctrl: None,
             typing: None,
         };
         m.receivers.push(meta.clone());
@@ -735,11 +730,6 @@ impl KeyStore {
     /// Set the "Type text" options (`None` = the defaults).
     pub fn set_typing(&self, sel: &str, t: Option<TypingMeta>) -> Result<ReceiverMeta> {
         self.update(sel, |r| r.typing = t)
-    }
-
-    /// Set the Cmd↔Ctrl swap: `None` = automatic.
-    pub fn set_swap(&self, sel: &str, swap: Option<bool>) -> Result<ReceiverMeta> {
-        self.update(sel, |r| r.swap_cmd_ctrl = swap)
     }
 
     fn update(&self, sel: &str, f: impl FnOnce(&mut ReceiverMeta)) -> Result<ReceiverMeta> {
@@ -850,32 +840,32 @@ mod tests {
     }
 
     #[test]
-    fn target_os_and_swap_settings_round_trip() {
+    fn target_os_setting_round_trips() {
         let (s, dir) = temp_store("os");
         std::fs::create_dir_all(&dir).unwrap();
-        // A file from before these fields: automatic for both.
+        // A file from before the field: automatic. `swap_cmd_ctrl` is a
+        // setting HIDCast had until 2.19: a file that still has it loads.
         std::fs::write(
             dir.join(META_FILE),
-            "[[receiver]]\ndev_id = \"0123456789abcdef\"\nname = \"bench-1\"\nboard = \"nicenano\"\ncreated = 1\nlayout = \"en-GB\"\n",
+            "[[receiver]]\ndev_id = \"0123456789abcdef\"\nname = \"bench-1\"\nboard = \"nicenano\"\ncreated = 1\nlayout = \"en-GB\"\nswap_cmd_ctrl = false\n",
         )
         .unwrap();
         let r = s.find("bench-1").unwrap();
-        assert_eq!((os_override(&r), r.swap_cmd_ctrl), (None, None));
+        assert_eq!(os_override(&r), None);
         let r = s.set_target_os("bench-1", Some(TargetOs::Linux)).unwrap();
         assert_eq!(r.target_os_override.as_deref(), Some("linux"));
-        s.set_swap("bench-1", Some(false)).unwrap();
         let t = TypingMeta { speed: Some("slow".into()), skip_blank_lines: true, line_wait_ms: 200 };
         assert_eq!(s.set_typing("bench-1", Some(t.clone())).unwrap().typing, Some(t.clone()));
         assert_eq!(s.find("bench-1").unwrap().typing, Some(t));
         let text = std::fs::read_to_string(dir.join(META_FILE)).unwrap();
-        assert!(text.contains("target_os_override = \"linux\"") && text.contains("swap_cmd_ctrl = false"), "{text}");
+        assert!(text.contains("target_os_override = \"linux\""), "{text}");
+        assert!(!text.contains("swap_cmd_ctrl"), "the old setting is dropped when the file is written: {text}");
         let r = s.find("bench-1").unwrap();
-        assert_eq!((os_override(&r), r.swap_cmd_ctrl, effective_layout(&r)), (Some(TargetOs::Linux), Some(false), Layout::EnGb));
-        // Back to automatic: the keys disappear again.
+        assert_eq!((os_override(&r), effective_layout(&r)), (Some(TargetOs::Linux), Layout::EnGb));
+        // Back to automatic: the key disappears again.
         s.set_target_os("bench-1", None).unwrap();
-        s.set_swap("bench-1", None).unwrap();
         let text = std::fs::read_to_string(dir.join(META_FILE)).unwrap();
-        assert!(!text.contains("target_os_override") && !text.contains("swap_cmd_ctrl"), "{text}");
+        assert!(!text.contains("target_os_override"), "{text}");
         let junk = ReceiverMeta { target_os_override: Some("beos".into()), ..s.find("bench-1").unwrap() };
         assert_eq!(os_override(&junk), None);
         std::fs::remove_dir_all(&dir).ok();

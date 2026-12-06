@@ -156,21 +156,18 @@ fn handshake_leds_and_heartbeats() {
 }
 
 #[test]
-fn interactive_keys_with_swap() {
+fn interactive_keys() {
     let mut s = Sim::new();
     s.connect();
     s.d.key_down(HidKey::Keyboard(usage::LEFT_GUI));
     s.d.key_down(HidKey::Keyboard(0x06)); // c
     s.run(20);
-    s.d.set_swap_ctrl_gui(true);
-    s.run(20);
     s.d.key_up(HidKey::Keyboard(0x06));
     s.d.key_up(HidKey::Keyboard(usage::LEFT_GUI));
     s.run(20);
-    let kb = s.rx.keyboard();
     // Every transition is its own snapshot, also the ones made between two
-    // frames (⌘ then C; C up then ⌘ up). The swap re-sends ⌘C as Ctrl+C.
-    assert_eq!(kb, [down(0x08, 0), down(0x08, 0x06), down(0x01, 0x06), down(0x01, 0), KeyboardReport::EMPTY]);
+    // frames (⌘ then C; C up then ⌘ up). ⌘ is sent as it is.
+    assert_eq!(s.rx.keyboard(), [down(0x08, 0), down(0x08, 0x06), down(0x08, 0), KeyboardReport::EMPTY]);
 }
 
 /// Only the keyboard and mouse reports, in the order the receiver got them.
@@ -383,22 +380,6 @@ fn held_keys_return_after_cancelled_failed_and_queued_jobs() {
             HostMsg::Consumer(0xE9),
         ]
     );
-}
-
-/// The swap applies to interactive keys only. Toggled while a job runs, it
-/// takes effect on held keys when the job ends.
-#[test]
-fn swap_toggled_during_a_job_applies_when_it_ends() {
-    let mut s = Sim::new();
-    s.connect();
-    s.d.key_down(HidKey::Keyboard(usage::LEFT_GUI));
-    s.run(20);
-    s.rx.got.clear();
-    s.d.type_text("a", Layout::EnUs, None).unwrap();
-    s.run(4);
-    s.d.set_swap_ctrl_gui(true);
-    s.run(500);
-    assert_eq!(s.rx.keyboard(), [down(0, 0x04), KeyboardReport::EMPTY, down(0x01, 0)]);
 }
 
 #[test]

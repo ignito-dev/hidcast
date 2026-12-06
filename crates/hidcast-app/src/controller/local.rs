@@ -546,8 +546,6 @@ pub struct LocalDevice {
     pub layout: Option<Layout>,
     /// Its "Target computer" setting (Known).
     pub os_override: Option<super::TargetOs>,
-    /// Its "Swap ⌘ and Ctrl" setting (Known).
-    pub swap: super::SwapSetting,
     /// It is the receiver selected for control: taking control would loop.
     pub is_target: bool,
     /// One line: what is plugged in.
@@ -664,7 +662,6 @@ pub fn resolve(
                     name: known.map(|k| k.name.clone()),
                     layout: known.map(|k| k.layout),
                     os_override: known.and_then(|k| k.os_override),
-                    swap: known.map(|k| k.swap).unwrap_or_default(),
                     is_target: false,
                     summary: match (boot_key, known) {
                         (Some(_), Some(k)) => format!("{} is plugged into {host}, in update mode.", copy::target_label(&k.name)),
@@ -688,7 +685,6 @@ pub fn resolve(
                     name: None,
                     layout: None,
                     os_override: None,
-                    swap: Default::default(),
                     is_target: false,
                     summary: format!("{label} in update mode is plugged into {host}, but HIDCast doesn't support this board."),
                     bundled: None,
@@ -710,7 +706,6 @@ pub fn resolve(
             name: None,
             layout: None,
             os_override: None,
-            swap: Default::default(),
             is_target: false,
             summary: format!("A HIDCast receiver is plugged into {host}, but it can't be read: {e}"),
             bundled: None,
@@ -746,7 +741,6 @@ pub fn resolve(
                 name: known.map(|k| k.name.clone()),
                 layout: known.map(|k| k.layout),
                 os_override: known.and_then(|k| k.os_override),
-                swap: known.map(|k| k.swap).unwrap_or_default(),
                 is_target: known.is_some() && i.dev_id == selected,
                 summary,
                 bundled: b,
@@ -1092,14 +1086,11 @@ impl Drop for PendingKey {
     }
 }
 
-/// Store `rx`'s layout, and its target OS and swap settings when not automatic.
+/// Store `rx`'s layout, and its target OS and typing settings when not the defaults.
 fn save_prefs(store: &dyn ReceiverSource, rx: &ReceiverInfo) -> Result<(), String> {
     store.set_layout(rx.dev_id, rx.layout)?;
     if rx.os_override.is_some() {
         store.set_target_os(rx.dev_id, rx.os_override)?;
-    }
-    if rx.swap != super::SwapSetting::Auto {
-        store.set_swap(rx.dev_id, rx.swap)?;
     }
     if rx.typing != super::typing::TypeOptions::default() {
         store.set_typing(rx.dev_id, rx.typing)?;
@@ -1208,7 +1199,6 @@ pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
                 name: name.to_string(),
                 layout: req.layout,
                 os_override: old.and_then(|o| o.os_override),
-                swap: old.map(|o| o.swap).unwrap_or_default(),
                 typing: old.map(|o| o.typing).unwrap_or_default(),
             };
             pending = Some(PendingKey::stage(ctx.store.clone(), &rx, &req.board, old)?);
