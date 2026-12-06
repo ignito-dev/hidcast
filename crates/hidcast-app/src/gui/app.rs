@@ -44,7 +44,7 @@ pub mod hero {
     pub const HEADING_GAP: f32 = 18.;
     pub const HEADING: f32 = 28.;
     pub const DETAIL_GAP: f32 = 4.;
-    /// One sentence (two lines at most), or the command layer's keys.
+    /// One sentence (two lines at most).
     pub const DETAIL: f32 = 40.;
     /// With the detail's free second line (the sentence is one line as a
     /// rule) the button has the same space above it as below.
@@ -521,9 +521,9 @@ impl HidcastView {
             .child(self.macros(s, p, window, cx))
     }
 
-    /// The hero: route diagram, heading, the detail box (sub-line and the
-    /// keys or why control came back), the primary button and, in small,
-    /// the shortcut that does the same. Every slot has a fixed height,
+    /// The hero: route diagram, heading, the detail box (one sentence), the
+    /// primary button and, in small, the shortcut that does the same (in
+    /// the command layer: the keys that may follow). Every slot has a fixed height,
     /// so the hero is [`hero::H`] tall in every state and nothing below it
     /// moves when the state changes.
     fn hero(&self, s: &UiState, p: &Palette) -> impl IntoElement {
@@ -603,24 +603,24 @@ impl HidcastView {
             caps = vec![s.hotkey_short.clone()];
         }
         let in_control = s.phase == Phase::Captured;
+        let command = s.phase == Phase::CommandLayer && s.link_up;
         let does = if captured { copy::RETURN_CONTROL } else { label };
         let usable = captured || enabled;
-        let keys = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
-            .h(px(hero::KEYS))
-            .mt(px(hero::KEYS_GAP))
-            .text_size(px(size::SMALL))
-            .text_color(p.muted)
-            .when(!usable, |d| d.opacity(0.5))
-            // The command layer's own keys are in the box above.
-            .when(s.phase != Phase::CommandLayer, |d| {
-                d.child(format!("{does}:"))
-                    .child(keycaps(&caps, CapSize::Small, CapOn::Surface, p))
-                    .when(in_control, |d| d.child("then").child(keycap("Esc", CapSize::Small, CapOn::Surface, p)))
-            });
+        let keys = div().flex().flex_none().items_center().h(px(hero::KEYS)).mt(px(hero::KEYS_GAP)).overflow_hidden().text_size(px(size::SMALL));
+        let keys = if command {
+            // The shortcut was pressed: the one key that may follow, each
+            // with what it does. In the text colour, as it is what to read now.
+            keys.gap(px(14.)).text_color(p.text).children(copy::command_line(s).into_iter().map(|(k, what)| {
+                div().flex().flex_none().items_center().gap(px(6.)).child(keycap(k, CapSize::Small, CapOn::Surface, p)).child(div().whitespace_nowrap().child(what))
+            }))
+        } else {
+            keys.gap(px(6.))
+                .text_color(p.muted)
+                .when(!usable, |d| d.opacity(0.5))
+                .child(format!("{does}:"))
+                .child(keycaps(&caps, CapSize::Small, CapOn::Surface, p))
+                .when(in_control, |d| d.child("then").child(keycap("Esc", CapSize::Small, CapOn::Surface, p)))
+        };
 
         div()
             .id("hero")
@@ -637,16 +637,9 @@ impl HidcastView {
             .child(keys)
     }
 
-    /// The hero's fixed-height box under the heading: one sentence, or the
-    /// command layer's keys.
+    /// The hero's fixed-height box under the heading: one sentence.
     fn detail(&self, s: &UiState, p: &Palette) -> Div {
         let boxed = div().flex().flex_col().flex_none().h(px(hero::DETAIL)).mt(px(hero::DETAIL_GAP)).overflow_hidden();
-        if s.phase == Phase::CommandLayer && s.link_up {
-            // One row of keys, each with what it does next to it.
-            return boxed.child(div().flex().flex_wrap().items_center().gap_x(px(16.)).gap_y(px(4.)).children(copy::command_keys(s).into_iter().map(
-                |(k, what)| div().flex().flex_none().items_center().gap(px(6.)).child(keycap(k, CapSize::Small, CapOn::Surface, p)).child(div().whitespace_nowrap().child(what)),
-            )));
-        }
         // Red: control came back on its own, or is about to.
         let problem = matches!(s.phase, Phase::AutoReleased { .. }) || (banner::is_captured(&s.phase) && !s.link_up);
         boxed.child(
