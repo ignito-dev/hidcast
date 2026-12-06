@@ -87,6 +87,7 @@ pub fn heading(s: &UiState) -> Option<UsbHeading> {
             (None, LocalJobKind::Update) => h("Updating firmware…", Some(KEEP_IT)),
             (None, LocalJobKind::SetUp) => h("Setting up…", Some(KEEP_IT)),
             (None, LocalJobKind::Adopt) => h("Adding it to this computer…", Some(KEEP_IT)),
+            (Some(Ok(_)), LocalJobKind::SetUp) if j.replaces_key => ok("Key replaced", Some(MOVE_IT)),
             (Some(Ok(_)), LocalJobKind::SetUp | LocalJobKind::Adopt) => ok("Done", Some(MOVE_IT)),
             // "Updated to 0.2.7 (release)".
             (Some(Ok(m)), LocalJobKind::Update) => ok(m.trim_end_matches('.'), None),
@@ -175,6 +176,8 @@ mod tests {
             outcome,
             device: Some("Bench".into()),
             seen_after: false,
+            finished: None,
+            replaces_key: false,
         }
     }
 
@@ -279,6 +282,8 @@ mod tests {
             s.local_job = Some(job(kind, Some(Ok(local::ADOPTED.into()))));
             assert_eq!(heading(&s), ok("Done", Some(MOVE_IT)));
         }
+        s.local_job = Some(LocalJobView { replaces_key: true, ..job(LocalJobKind::SetUp, Some(Ok("Done.".into()))) });
+        assert_eq!(heading(&s), ok("Key replaced", Some(MOVE_IT)));
         s.local_job = Some(job(LocalJobKind::Update, Some(Ok("Updated to 0.2.0 (release).".into()))));
         assert_eq!(heading(&s), ok("Updated to 0.2.0 (release)", None));
         s.local_job = Some(job(LocalJobKind::Update, Some(Err("Writing failed: gone".into()))));
