@@ -2,9 +2,12 @@
 //! when normal, colour only for states that need attention), mapped onto the
 //! gpui-component theme so stock components match.
 //!
-//! - Released is normal: neutral greys plus a small green "link OK" dot.
-//! - Amber is used ONLY for captured / command layer.
-//! - Red only briefly, for auto-release or an error.
+//! - The line between the two computers has the colour of the receiver's
+//!   light: green when linked, blue while in control, amber for a receiver
+//!   plugged in here, red for one with no key or another computer's.
+//! - Blue is the captured / command layer colour: the frame round the
+//!   window, the receiver's node, the pill at the top of the screen.
+//! - Red otherwise only for an auto-release or an error.
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
@@ -28,19 +31,29 @@ pub fn hex(v: u32) -> Hsla {
     rgb(v).into()
 }
 
+// The state colours, the same as the receiver's light (firmware `led.rs`):
+// green = linked, blue = controlling, amber = plugged in here and waiting,
+// red = no key, or not this computer's.
 pub const GREEN: u32 = 0x2E9E6A;
+pub const BLUE: u32 = 0x2F6FED;
+pub const ON_BLUE: u32 = 0xFFFFFF;
 pub const AMBER: u32 = 0xF0A202;
-pub const ON_AMBER: u32 = 0x1B1400;
 pub const RED: u32 = 0xD64541;
 
 pub fn green() -> Hsla {
     hex(GREEN)
 }
+/// In control of the other computer: the frame, the line, the receiver's
+/// node, the pill at the top of the screen.
+pub fn control() -> Hsla {
+    hex(BLUE)
+}
+/// Text and marks on [`control`].
+pub fn on_control() -> Hsla {
+    hex(ON_BLUE)
+}
 pub fn amber() -> Hsla {
     hex(AMBER)
-}
-pub fn on_amber() -> Hsla {
-    hex(ON_AMBER)
 }
 pub fn red() -> Hsla {
     hex(RED)

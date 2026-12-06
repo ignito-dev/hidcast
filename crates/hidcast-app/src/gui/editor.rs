@@ -451,7 +451,7 @@ impl HidcastView {
                     .items_center()
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(if focused { theme::amber() } else { p.cap_edge })
+                    .border_color(if focused { theme::control() } else { p.cap_edge })
                     .bg(p.surface)
                     .font_family(mono_font())
                     .text_size(px(size::SMALL))

@@ -94,6 +94,18 @@ pub enum HostMsg {
     /// The bootloader then mounts on whatever the dongle is plugged into, so
     /// hosts only send this when the dongle is on their own USB port.
     EnterBootloader,
+    /// The host's keyboard and mouse are controlling the target now
+    /// (`true`), or stopped (`false`). Only for the receiver's light. Sent
+    /// only to a receiver that announced [`feature::CONTROLLING`]: older
+    /// firmware can't decode it and would end the session.
+    Controlling(bool),
+}
+
+/// What a receiver's firmware understands beyond the first protocol
+/// ([`DeviceMsg::Features`]).
+pub mod feature {
+    /// [`super::HostMsg::Controlling`] (firmware 2.8.0 and later).
+    pub const CONTROLLING: u8 = 1 << 0;
 }
 
 /// Sealed, device → host.
@@ -122,6 +134,10 @@ pub enum DeviceMsg {
     /// (reboot into BIOS, KVM switch). A separate variant rather than a
     /// field in [`DeviceStatus`] so `Status` keeps its encoding.
     TargetOs(TargetOs),
+    /// [`feature`] bits: the newer host messages this firmware understands.
+    /// Sent once the session is active (firmware 2.8.0 and later). A host
+    /// that doesn't know this message drops it.
+    Features(u8),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,5 +208,25 @@ mod tests {
         }
         let m = DeviceMsg::LinkQuality { rssi: -127 };
         assert_eq!(postcard::from_bytes::<DeviceMsg>(postcard::to_slice(&m, &mut buf).unwrap()).unwrap(), m);
+        assert_eq!(postcard::to_slice(&HostMsg::Controlling(true), &mut buf).unwrap(), &[10, 1]);
+        assert_eq!(postcard::to_slice(&DeviceMsg::Features(feature::CONTROLLING), &mut buf).unwrap(), &[7, 1]);
+        // What firmware before 2.8.0 makes of the new host message: nothing
+        // it can decode, which is why it is only sent when announced.
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        enum OldHostMsg {
+            Confirm,
+            Keyboard(KeyboardReport),
+            Mouse(MouseReport),
+            Consumer(u16),
+            System(u8),
+            ReleaseAll,
+            Heartbeat,
+            Sync(u32),
+            Identify,
+            EnterBootloader,
+        }
+        assert!(postcard::from_bytes::<OldHostMsg>(&[10, 1]).is_err());
+        assert!(matches!(postcard::from_bytes::<OldHostMsg>(&[9]), Ok(OldHostMsg::EnterBootloader)));
     }
 }

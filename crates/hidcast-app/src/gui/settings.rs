@@ -306,7 +306,7 @@ impl HidcastView {
                     .p(px(12.))
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(if focused { theme::amber() } else { p.cap_edge })
+                    .border_color(if focused { theme::control() } else { p.cap_edge })
                     .bg(p.surface)
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Press the new shortcut now"))
                     .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(

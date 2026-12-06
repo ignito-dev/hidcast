@@ -85,7 +85,7 @@ pub enum Mode {
     Shot,
 }
 
-/// The amber line's animation (0 = at this Mac, 1 = reaches the target).
+/// The control line's animation (0 = at this Mac, 1 = reaches the target).
 struct Flow {
     from: f32,
     to: f32,
@@ -370,10 +370,10 @@ impl Render for HidcastView {
             .text_color(p.text)
             .text_size(px(size::BODY))
             // A 3 px frame round the whole window, reserved in every state:
-            // amber while captured, the surface colour otherwise, so the
+            // blue while captured, the surface colour otherwise, so the
             // content never moves when it appears.
             .border(px(FRAME))
-            .border_color(if captured { theme::amber() } else { p.surface })
+            .border_color(if captured { theme::control() } else { p.surface })
             .child(self.header(&s, local, &p, cx))
             .child(div().id("body").flex_1().min_h_0().overflow_y_scroll().child(body))
             .child(if local { self.usb_footer(&s, &p).into_any_element() } else { self.footer(&s, &p).into_any_element() })
@@ -537,6 +537,7 @@ impl HidcastView {
             t: self.started.elapsed().as_secs_f32(),
             reduced_motion: self.reduced_motion,
             link_ok: s.link_up,
+            cable: if s.link_refused && !s.link_up { route::Cable::NoKey } else { route::Cable::Grey },
         };
         let target = s.target.clone().unwrap_or_else(|| "Receiver".into());
 

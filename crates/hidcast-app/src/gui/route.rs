@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! Released:  [ This Mac ● ]  - - - - (B) - - - -  [ HIDCast  ]
-//! Captured:  [ This Mac ]  ━━━━━━━ (B) ━━━━━━▶  [■ HIDCast ]   (amber)
+//! Captured:  [ This Mac ]  ━━━━━━━ (B) ━━━━━━▶  [■ HIDCast ]   (blue)
 //! Searching: [ This Mac ● ]  - - pulse (B) - -  [ HIDCast  ]   (dashed outline)
 //!                                                Searching…
 //! Local:     [ This Mac ]  ━━━━━━ (USB) ━━━━━━  [ HIDCast ]    (receiver view:
@@ -12,7 +12,7 @@
 //! The badge on the line says what carries it: the Bluetooth or the USB
 //! symbol (Lucide's icons, like the rest of the app's).
 //!
-//! The one orchestrated motion: the amber line flows toward the target on
+//! The one orchestrated motion: the blue line flows toward the target on
 //! capture and retracts on release (`flow` 0 → 1 → 0, driven by the view).
 //! While captured, faint highlights travel along it; while searching, the
 //! dashes pulse slowly; on the receiver view's cable, soft highlights travel
@@ -31,19 +31,47 @@ pub enum RouteMode {
     Released,
     Captured,
     /// The receiver view: a dongle on this computer's USB. No Bluetooth
-    /// route to show: a grey cable with the USB symbol on it.
+    /// route to show: a cable with the USB symbol on it ([`Cable`]).
     Local,
+}
+
+/// The cable's colour in the receiver view: what the dongle's own light
+/// shows in that state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Cable {
+    /// Nothing to say about it (not readable, no firmware for it).
+    #[default]
+    Grey,
+    /// One of this computer's receivers, waiting to be used: amber.
+    Ready,
+    /// No key, or not this computer's: red. Also over Bluetooth, when the
+    /// receiver refused the connection for that reason.
+    NoKey,
 }
 
 #[derive(Clone, Copy)]
 pub struct Route {
     pub mode: RouteMode,
-    /// Amber line extent, 0 (none) to 1 (reaches the target).
+    /// The control line's extent, 0 (none) to 1 (reaches the target).
     pub flow: f32,
     /// Seconds, for the continuous motions.
     pub t: f32,
     pub reduced_motion: bool,
     pub link_ok: bool,
+    /// The receiver view's cable; over Bluetooth only [`Cable::NoKey`]
+    /// means something.
+    pub cable: Cable,
+}
+
+/// The line's colour when it isn't the control line: green when linked,
+/// the cable's colour in the receiver view, grey with no connection.
+fn rest_color(r: Route, p: &Palette) -> Hsla {
+    match (r.mode, r.cable) {
+        (RouteMode::Local, Cable::Ready) => theme::amber(),
+        (RouteMode::Local | RouteMode::Searching, Cable::NoKey) => theme::red(),
+        (RouteMode::Released, _) if r.link_ok => theme::green(),
+        _ => p.cap_edge,
+    }
 }
 
 pub const NODE_H: f32 = 56.;
@@ -90,11 +118,11 @@ pub fn route(r: Route, host: &str, target: &str, label: &str, tip: Option<String
     });
     let target_node = match r.mode {
         RouteMode::Captured => node(p)
-            .bg(theme::amber())
-            .border_color(theme::amber())
-            .text_color(theme::on_amber())
-            .child(div().flex_none().size(px(9.)).rounded(px(2.)).bg(theme::on_amber()))
-            .child(target_text(target, label, theme::on_amber().opacity(0.72))),
+            .bg(theme::control())
+            .border_color(theme::control())
+            .text_color(theme::on_control())
+            .child(div().flex_none().size(px(9.)).rounded(px(2.)).bg(theme::on_control()))
+            .child(target_text(target, label, theme::on_control().opacity(0.8))),
         RouteMode::Searching => {
             node(p).border_dashed().border_color(p.cap_edge).bg(p.surface).text_color(p.muted).child(target_text(target, label, p.muted))
         }
@@ -110,13 +138,16 @@ pub fn route(r: Route, host: &str, target: &str, label: &str, tip: Option<String
     let p2 = *p;
     let line = canvas(|_, _, _| (), move |b, _, window, _| paint_line(b, r, &p2, window));
     // What carries it, on a badge in the middle of the line: the USB symbol
-    // for a dongle plugged in here, Bluetooth otherwise. Amber with the
-    // line while in control, faint while there is no connection.
+    // for a dongle plugged in here, Bluetooth otherwise. In the line's
+    // colour, faint while there is no connection.
+    let rest = rest_color(r, p);
+    let coloured = rest != p.cap_edge;
     let (icon, edge, ink) = match r.mode {
-        RouteMode::Local => (assets::ICON_USB, p.cap_edge, p.muted),
-        RouteMode::Released => (assets::ICON_BLUETOOTH, p.cap_edge, p.muted),
+        RouteMode::Local => (assets::ICON_USB, rest, if coloured { rest } else { p.muted }),
+        RouteMode::Released => (assets::ICON_BLUETOOTH, rest, if coloured { rest } else { p.muted }),
+        RouteMode::Searching if coloured => (assets::ICON_BLUETOOTH, rest, rest),
         RouteMode::Searching => (assets::ICON_BLUETOOTH, p.hairline, p.muted.opacity(0.6)),
-        RouteMode::Captured => (assets::ICON_BLUETOOTH, theme::amber(), theme::amber()),
+        RouteMode::Captured => (assets::ICON_BLUETOOTH, theme::control(), theme::control()),
     };
     let badge = div()
         .flex()
@@ -168,30 +199,33 @@ fn paint_line(b: Bounds<Pixels>, r: Route, p: &Palette, window: &mut Window) {
     // covers them as they pass).
     if r.mode == RouteMode::Local {
         let (x0, x1) = (x0 - pad, x1 + pad);
-        seg(window, x0, x1, y, 2., p.cap_edge);
+        let color = rest_color(r, p);
+        let coloured = r.cable != Cable::Grey;
+        seg(window, x0, x1, y, 2., if coloured { color.opacity(0.55) } else { color });
         if motion {
             let (step, len) = (34., 10.);
             let mut x = x0 + (r.t * 26.) % step - step;
             while x < x1 {
-                seg(window, x.max(x0), (x + len).min(x1), y, 2., p.muted.opacity(0.55));
+                seg(window, x.max(x0), (x + len).min(x1), y, 2., if coloured { color } else { p.muted.opacity(0.55) });
                 x += step;
             }
         }
         for x in [x0, x1 - 8.] {
-            window.paint_quad(fill(Bounds::new(point(px(x), px(y - 4.)), size(px(8.), px(8.))), p.cap_edge).corner_radii(px(2.)));
+            window.paint_quad(fill(Bounds::new(point(px(x), px(y - 4.)), size(px(8.), px(8.))), color).corner_radii(px(2.)));
         }
         return;
     }
 
-    // Dashed rest line (released / searching), hidden under the amber line.
+    // Dashed rest line (released / searching), hidden under the control line.
     if r.mode != RouteMode::Captured || flow < 1. {
         let (dash, gap) = (6., 6.);
         let (color, phase) = match r.mode {
             RouteMode::Searching => {
                 let a = if motion { 0.45 + 0.55 * (0.5 + 0.5 * (r.t * 2.2).sin()) } else { 1. };
-                (p.muted.opacity(a * 0.8), if motion { (r.t * 10.) % (dash + gap) } else { 0. })
+                let base = if r.cable == Cable::NoKey { theme::red() } else { p.muted };
+                (base.opacity(a * 0.8), if motion { (r.t * 10.) % (dash + gap) } else { 0. })
             }
-            _ => (p.cap_edge, 0.),
+            _ => (rest_color(r, p), 0.),
         };
         let mut x = x0 - (dash + gap) + phase;
         while x < x1 {
@@ -201,12 +235,12 @@ fn paint_line(b: Bounds<Pixels>, r: Route, p: &Palette, window: &mut Window) {
         }
     }
 
-    // Amber line with its arrow head.
+    // The control line with its arrow head.
     if flow > 0. {
-        let amber = theme::amber();
+        let line = theme::control();
         let head = 9.;
         let end = (tip - head + 1.).max(x0);
-        seg(window, x0, end, y, 3., amber);
+        seg(window, x0, end, y, 3., line);
         // Travelling highlights.
         if r.mode == RouteMode::Captured && motion && flow >= 1. {
             let step = 22.;
@@ -225,7 +259,7 @@ fn paint_line(b: Bounds<Pixels>, r: Route, p: &Palette, window: &mut Window) {
             pb.line_to(point(px(tip - head), px(y + 6.)));
             pb.close();
             if let Ok(path) = pb.build() {
-                window.paint_path(path, amber);
+                window.paint_path(path, line);
             }
         }
     }

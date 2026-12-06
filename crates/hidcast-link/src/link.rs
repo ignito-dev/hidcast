@@ -40,7 +40,7 @@ use hidcast_capture::{HidKey, MouseHandle};
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::frame::{KIND_HANDSHAKE, MAX_FRAME_LEN};
 use hidcast_proto::hid::{KeyboardReport, KeyboardState, MouseAccumulator, MouseReport, Transition, TransitionQueue};
-use hidcast_proto::msg::{DeviceMsg, DeviceStatus, HEARTBEAT_INTERVAL_MS, HostMsg, NONCE_LEN, RejectReason, TargetOs};
+use hidcast_proto::msg::{DeviceMsg, DeviceStatus, HEARTBEAT_INTERVAL_MS, HostMsg, NONCE_LEN, RejectReason, TargetOs, feature};
 use hidcast_proto::session::{HostEndpoint, SessionError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -283,6 +283,8 @@ enum Cmd {
     MouseDirty,
     ReleaseAll,
     Identify,
+    /// The user's keyboard and mouse control the target now, or stopped.
+    Controlling(bool),
     /// A chord, typing or macro job starts: it owns the keyboard, consumer and
     /// system reports until `JobEnd`.
     JobBegin,
@@ -327,6 +329,9 @@ impl Link {
             mouse_marked: false,
             release_all: false,
             identify: false,
+            controlling: false,
+            controlling_told: None,
+            features: 0,
             sync_next: 1,
             sync_unsent: Vec::new(),
             sync_awaiting: Vec::new(),
@@ -409,6 +414,12 @@ impl LinkHandle {
     /// Blink the receiver's LED.
     pub fn identify(&self) {
         self.cmd(Cmd::Identify);
+    }
+    /// Say whether the user's keyboard and mouse control the target now,
+    /// so the receiver's light can show it. Kept across reconnects, and
+    /// only passed on to firmware that understands it.
+    pub fn set_controlling(&self, on: bool) {
+        self.cmd(Cmd::Controlling(on));
     }
 
     pub fn is_active(&self) -> bool {
@@ -711,6 +722,13 @@ struct Core {
     mouse_marked: bool,
     release_all: bool,
     identify: bool,
+    /// The user's keyboard and mouse control the target now.
+    controlling: bool,
+    /// What the receiver was last told about that, in this session.
+    controlling_told: Option<bool>,
+    /// [`feature`] bits the receiver announced in this session (0: older
+    /// firmware, which must not be sent the newer messages).
+    features: u8,
     sync_next: u32,
     sync_unsent: Vec<oneshot::Sender<Result<u32>>>,
     sync_awaiting: Vec<(u32, oneshot::Sender<Result<u32>>)>,
@@ -801,6 +819,10 @@ impl<C: Connector> Actor<C> {
     /// whether it reached the active state.
     async fn session(&mut self) -> (DisconnectReason, bool) {
         let core = &mut self.core;
+        // What the last session's receiver understood and was told says
+        // nothing about this one.
+        core.features = 0;
+        core.controlling_told = None;
         let connected = {
             let connect = timeout(core.cfg.connect_timeout, self.connector.connect());
             tokio::pin!(connect);
@@ -908,6 +930,7 @@ impl Core {
                 self.release_target();
             }
             Cmd::Identify => self.identify = true,
+            Cmd::Controlling(on) => self.controlling = on,
             Cmd::JobBegin => self.job = true,
             Cmd::Job(t) => {
                 if online {
@@ -1163,6 +1186,9 @@ impl Core {
             } else if self.identify {
                 self.identify = false;
                 HostMsg::Identify
+            } else if self.features & feature::CONTROLLING != 0 && self.controlling_told != Some(self.controlling) {
+                self.controlling_told = Some(self.controlling);
+                HostMsg::Controlling(self.controlling)
             } else if let Some(m) = self.take_mouse() {
                 self.stats.mouse.fetch_add(1, Ordering::Relaxed);
                 HostMsg::Mouse(m)
@@ -1208,6 +1234,7 @@ impl Core {
                     Some(DeviceMsg::Status(s)) => self.emit(LinkEvent::Status(s)),
                     Some(DeviceMsg::LinkQuality { rssi }) => self.emit(LinkEvent::LinkQuality(rssi)),
                     Some(DeviceMsg::TargetOs(os)) => self.emit(LinkEvent::TargetOs(os)),
+                    Some(DeviceMsg::Features(f)) => self.features = f,
                     Some(DeviceMsg::SyncAck(n)) => {
                         let (done, keep): (Vec<_>, Vec<_>) =
                             self.sync_awaiting.drain(..).partition(|(id, _)| seq_le(*id, n));
