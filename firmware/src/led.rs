@@ -4,15 +4,22 @@
 //!
 //! | Colour, motion              | Meaning                                         |
 //! |-----------------------------|-------------------------------------------------|
-//! | yellow, slow breathing      | not set up (no key)                             |
-//! | blue, slow breathing        | set up, waiting for the app                     |
+//! | red, slow breathing         | not set up (no key)                             |
+//! | amber, slow breathing       | set up, waiting for the app                     |
 //! | cyan, quick breathing       | the app is connecting (no session yet)          |
 //! | green, slow breathing       | linked to the app                               |
-//! | red, slow breathing         | Bluetooth did not start                         |
+//! | blue, slow breathing        | the app is controlling the target computer      |
+//! | a short flicker             | a key press or release arrived from the app     |
+//! |                             | (like the data light on a serial adapter)       |
+//! | red, quick breathing        | Bluetooth did not start                         |
 //! | magenta, quick breathing    | the button was pressed: press it again within   |
 //! |                             | 3 s for update mode (see `board::update_window`)|
 //! | white, fast blink (2 s)     | identify                                        |
 //! | red, fast blink (0.3 s)     | a connection was refused (failed authentication)|
+//!
+//! The app's window draws its line in the same colours: red for a dongle
+//! with no key (or not this computer's), amber for one plugged in and
+//! waiting, green when linked, blue while controlling.
 //!
 //! Every colour is much dimmer while the computer it is plugged into is
 //! asleep or hasn't started USB.
@@ -31,7 +38,7 @@
 //!
 //! The LED loop also feeds the hardware watchdog, so it runs in `main`.
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_nrf::Peri;
@@ -57,6 +64,9 @@ enum Flash {
 static FLASH: Signal<CriticalSectionRawMutex, (Flash, u32)> = Signal::new();
 static STATE_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static LINK: AtomicU8 = AtomicU8::new(Link::Idle as u8);
+/// The app said its keyboard and mouse control the target now
+/// (`HostMsg::Controlling`). Only means something in a session.
+static CONTROLLED: AtomicBool = AtomicBool::new(false);
 
 /// BLE link state shown on the LED (provisioned receivers only).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,7 +102,30 @@ pub fn auth_failure() {
 }
 
 pub fn set_link(l: Link) {
+    // A new session starts out not controlled, whatever the last one was.
+    if l != Link::SessionActive {
+        CONTROLLED.store(false, Ordering::Relaxed);
+    }
     if LINK.swap(l as u8, Ordering::Relaxed) != l as u8 {
+        STATE_CHANGED.signal(());
+    }
+}
+
+/// Frames left of the flicker for a key that arrived ([`key_activity`]).
+static FLICKER: AtomicU8 = AtomicU8::new(0);
+/// How long one key's flicker lasts, in [`FRAME`]s (40 ms).
+const FLICKER_FRAMES: u8 = 2;
+
+/// A key press or release arrived from the app: flicker, like the data
+/// light on a serial adapter. Keys that follow each other closely run into
+/// one flicker.
+pub fn key_activity() {
+    FLICKER.store(FLICKER_FRAMES, Ordering::Relaxed);
+}
+
+/// The app is controlling the target computer (blue), or stopped (green).
+pub fn set_controlled(on: bool) {
+    if CONTROLLED.swap(on, Ordering::Relaxed) != on {
         STATE_CHANGED.signal(());
     }
 }
@@ -181,7 +214,7 @@ pub async fn run(led: Led, wdt: Option<WatchdogHandle>, provisioned: bool, updat
 
 // ---------------------------------------------------------------- RGB ---
 
-const YELLOW: [u8; 3] = [255, 150, 0];
+const AMBER: [u8; 3] = [255, 100, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
 const CYAN: [u8; 3] = [0, 200, 255];
 const GREEN: [u8; 3] = [0, 255, 0];
@@ -226,12 +259,13 @@ fn level(motion: Motion, t_ms: u32) -> u32 {
 
 fn base_look(provisioned: bool) -> ([u8; 3], Motion) {
     if !provisioned {
-        return (YELLOW, SLOW);
+        return (RED, SLOW);
     }
     match Link::from_u8(LINK.load(Ordering::Relaxed)) {
-        Link::Idle => (RED, SLOW),
-        Link::Advertising => (BLUE, SLOW),
+        Link::Idle => (RED, QUICK),
+        Link::Advertising => (AMBER, SLOW),
         Link::Connected => (CYAN, QUICK),
+        Link::SessionActive if CONTROLLED.load(Ordering::Relaxed) => (BLUE, SLOW),
         Link::SessionActive => (GREEN, SLOW),
     }
 }
@@ -271,7 +305,17 @@ async fn run_rgb(mut led: Led, mut wdt: Option<WatchdogHandle>, provisioned: boo
         // Bluetooth takes a moment to start: no red until it had its chance.
         let starting = t_ms < BLE_START_MS && provisioned && LINK.load(Ordering::Relaxed) == Link::Idle as u8;
         let dim = if starting && flash.is_none() && window.is_none() { 0 } else { dim };
-        led.set_rgb(colour, level(motion, t_ms), dim);
+        let mut level = level(motion, t_ms);
+        // A key arrived: for a moment the opposite of where the breath is,
+        // so it shows at the bright end and at the dim end alike.
+        let left = FLICKER.load(Ordering::Relaxed);
+        if left > 0 {
+            FLICKER.store(left - 1, Ordering::Relaxed);
+            if flash.is_none() && window.is_none() {
+                level = if level < 128 { 255 } else { 0 };
+            }
+        }
+        led.set_rgb(colour, level, dim);
         if let Either::Second((kind, ms)) = select(Timer::after(FRAME), FLASH.wait()).await {
             flash = Some((kind, Instant::now() + Duration::from_millis(ms as u64)));
         }

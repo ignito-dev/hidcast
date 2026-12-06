@@ -116,6 +116,8 @@ pub fn hero_heading(s: &UiState) -> (String, Tone) {
     let plain = |t: &str| (t.to_string(), Tone::Plain);
     match &s.phase {
         Phase::NoReceivers => plain("No receiver chosen"),
+        // Found, but it holds no key or another computer's (the red line).
+        Phase::Searching if s.link_refused => ("The receiver has a different key".into(), Tone::Problem),
         Phase::Searching if s.search_long => plain("Receiver not found"),
         Phase::Searching => plain("Looking for the receiver…"),
         Phase::Connecting => plain("Connecting…"),
@@ -208,6 +210,7 @@ pub fn link_line(s: &UiState) -> Option<String> {
         Phase::NoReceivers if s.receivers.is_empty() => return None,
         Phase::NoReceivers => "Choose a receiver to control.".into(),
         // The heading says it; the details are in the node's tooltip.
+        Phase::Searching if s.link_refused => "Plug it into this computer to set it up again.".into(),
         Phase::Searching if s.search_long => "Is it plugged in and nearby?".into(),
         Phase::Searching => return None,
         Phase::Connecting => return None,
@@ -498,6 +501,10 @@ mod tests {
         assert_eq!(hero_heading(&s).0, "Receiver not found");
         assert_eq!(link_line(&s).unwrap(), "Is it plugged in and nearby?");
         assert_eq!(target_node_label(&s), "");
+        // It answered, and refused: no key on it, or another computer's.
+        s.link_refused = true;
+        assert_eq!(hero_heading(&s), ("The receiver has a different key".to_string(), Tone::Problem));
+        assert_eq!(link_line(&s).unwrap(), "Plug it into this computer to set it up again.");
         let r = st(Phase::Released, KeyPlatform::Mac);
         assert_eq!(target_node_label(&r), "");
         assert_eq!(target_node_tip(&r), None);

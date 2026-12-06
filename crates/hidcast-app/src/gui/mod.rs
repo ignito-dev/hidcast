@@ -369,13 +369,17 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             s.receivers[0].name = long.into();
             s.phase = if phase == "long-name" { Phase::Captured } else { auto("the link to the receiver was lost") };
         }
-        "searching" | "searching-long" => {
+        "searching" | "searching-long" | "searching-refused" => {
             s.phase = Phase::Searching;
             s.link_up = false;
             s.leds = None;
             s.rssi = None;
             s.link_detail = Some("receiver not found (is it powered and in range?)".into());
             s.search_long = phase == "searching-long";
+            if phase == "searching-refused" {
+                s.link_detail = Some("receiver rejected the handshake: NotProvisioned".into());
+                s.link_refused = true;
+            }
         }
         "usb-new" => {
             let d = Detected::Bootloader {

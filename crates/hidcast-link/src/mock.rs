@@ -40,6 +40,9 @@ struct State {
     bootloader_requests: u32,
     session_failures: u32,
     target_os: Option<TargetOs>,
+    /// `DeviceMsg::Features` bits announced when a session becomes active
+    /// (`None`: firmware before 2.8.0, which announces nothing).
+    features: Option<u8>,
 }
 
 /// A fake receiver. Clones share state.
@@ -74,6 +77,7 @@ impl MockReceiver {
             bootloader_requests: 0,
             session_failures: 0,
             target_os: None,
+            features: None,
         })))
     }
 
@@ -113,6 +117,13 @@ impl MockReceiver {
         let mut s = self.st();
         s.conn = None;
         s.device.reset();
+    }
+
+    /// Behave like firmware 2.8.0 and later: announce these
+    /// `DeviceMsg::Features` bits when a session becomes active (`None`:
+    /// like older firmware, announce nothing).
+    pub fn set_features(&self, features: Option<u8>) {
+        self.st().features = features;
     }
 
     /// Behave like firmware with OS detection: report `os` right after each
@@ -264,6 +275,9 @@ impl Transport for MockTransport {
                     }
                     if p.became_active {
                         s.sessions += 1;
+                        if let Some(f) = s.features {
+                            replies.push(s.device.seal(&DeviceMsg::Features(f), &mut out).expect("active").to_vec());
+                        }
                         if let Some(os) = s.target_os {
                             replies.push(s.device.seal(&DeviceMsg::TargetOs(os), &mut out).expect("active").to_vec());
                         }

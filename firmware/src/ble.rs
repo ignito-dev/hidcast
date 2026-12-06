@@ -48,7 +48,7 @@ use hidcast_proto::crypto::CryptoError;
 use hidcast_proto::frame::{FrameError, KIND_HANDSHAKE, MAX_FRAME_LEN, MIN_ATT_MTU, encode_handshake};
 use hidcast_proto::msg::{
     DeviceMsg, HandshakeD2H, HostMsg, LINK_QUALITY_DELTA_DB, LINK_QUALITY_REFRESH_MS, LINK_QUALITY_SAMPLE_MS, NONCE_LEN,
-    RejectReason,
+    RejectReason, feature,
 };
 use hidcast_proto::session::{DeviceEndpoint, SessionError};
 use nrf_sdc::mpsl::{self, MultiprotocolServiceLayer};
@@ -758,9 +758,14 @@ async fn handle_msg(ctx: &Ctx<'_>, msg: HostMsg, epoch: u32) {
         // before it have reached the target.
         HostMsg::Sync(n) => cmd::submit_sync(epoch, n).await,
         HostMsg::Identify => led::identify(IDENTIFY_MS),
+        HostMsg::Controlling(on) => led::set_controlled(on),
         HostMsg::EnterBootloader => enter_bootloader(ctx).await,
         m => {
             if let Some(c) = HidCommand::from_host_msg(&m) {
+                // Keys only: a mouse in motion would flicker without end.
+                if matches!(c, HidCommand::Keyboard(_) | HidCommand::Consumer(_) | HidCommand::System(_)) {
+                    led::key_activity();
+                }
                 cmd::submit(epoch, c).await;
             }
         }
@@ -805,6 +810,8 @@ async fn outbound(ctx: &Ctx<'_>) {
             // for it does not hold up this loop.
             Either4::Third(n) => ctx.send(DeviceMsg::SyncAck(n)).await,
             Either4::Fourth(Either::First(())) => {
+                // First, so the app knows what it may send before it does.
+                ctx.send(DeviceMsg::Features(feature::CONTROLLING)).await;
                 ctx.send(DeviceMsg::Status(usb::status())).await;
                 ctx.send(DeviceMsg::TargetOs(usb::os::target_os())).await;
                 ctx.send(DeviceMsg::Leds(usb::hid::KB_LEDS.load(core::sync::atomic::Ordering::Relaxed))).await;

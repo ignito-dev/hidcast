@@ -789,3 +789,48 @@ async fn enter_bootloader_is_acked() {
     until(&mut ev, |e| matches!(e, LinkEvent::Disconnected(_))).await;
     link.shutdown().await;
 }
+
+/// "Controlling" is only for the receiver's light, and only firmware 2.8.0
+/// and later can decode it: an older receiver, which announces no features,
+/// is never sent it. A newer one is told at each change, and again in the
+/// next session.
+#[tokio::test(start_paused = true)]
+async fn controlling_is_only_sent_to_firmware_that_announced_it() {
+    let told = |rx: &MockReceiver| -> Vec<bool> {
+        rx.received().iter().filter_map(|m| if let HostMsg::Controlling(on) = m { Some(*on) } else { None }).collect()
+    };
+    // Older firmware.
+    let old = MockReceiver::new(ID, PSK);
+    let (link, mut ev) = start(&old, cfg(), None);
+    active(&mut ev).await;
+    link.set_controlling(true);
+    link.identify();
+    sleep(Duration::from_millis(100)).await;
+    assert!(old.received().contains(&HostMsg::Identify), "the link is sending");
+    assert_eq!(told(&old), Vec::<bool>::new(), "older firmware would end the session over it");
+    link.shutdown().await;
+
+    // Firmware that announced it.
+    let new = MockReceiver::new(ID, PSK);
+    new.set_features(Some(hidcast_proto::msg::feature::CONTROLLING));
+    let (link, mut ev) = start(&new, cfg(), None);
+    active(&mut ev).await;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(told(&new), [false], "told once where it stands");
+    link.set_controlling(true);
+    sleep(Duration::from_millis(100)).await;
+    link.set_controlling(true);
+    link.set_controlling(false);
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(told(&new), [false, true, false], "each change once");
+    // A new session: the receiver starts out not controlled, and is told again.
+    link.set_controlling(true);
+    sleep(Duration::from_millis(100)).await;
+    new.clear_log();
+    new.drop_link();
+    until(&mut ev, |e| matches!(e, LinkEvent::Disconnected(_))).await;
+    active(&mut ev).await;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(told(&new), [true]);
+    link.shutdown().await;
+}

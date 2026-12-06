@@ -434,6 +434,9 @@ pub struct UiState {
     pub connect_attempt: u32,
     /// Why the link last went down.
     pub link_detail: Option<String>,
+    /// It went down because the receiver holds no key, or not this
+    /// computer's: the line to it is red, like the receiver's own light.
+    pub link_refused: bool,
     /// Live signal strength (dBm) the receiver measures on our packets,
     /// reported over the session. `None` while not connected, and while
     /// connected until the first report (older receiver firmware never
@@ -834,6 +837,8 @@ fn pump_loop(
             Output::ReleaseAll => fwd(&|l| l.release_all()),
             Output::Engaged => match backend.as_mut().map_or(Ok(()), |b| b.set_grab(true)) {
                 Ok(()) => {
+                    // For the receiver's light (blue while controlled).
+                    fwd(&|l| l.set_controlling(true));
                     let _ = ctl.send(Ctl::Engaged);
                 }
                 // Not captured after all: let go and say why, instead of
@@ -847,6 +852,7 @@ fn pump_loop(
                 if let Some(b) = backend.as_mut() {
                     let _ = b.set_grab(false);
                 }
+                fwd(&|l| l.set_controlling(false));
                 let _ = ctl.send(Ctl::Released(r));
             }
             Output::Command(c) => {
@@ -1248,6 +1254,8 @@ impl Core {
         }
         let mouse: Arc<dyn MouseSource> = Arc::new(self.router.mouse());
         let (handle, mut events) = Link::spawn(DynConnector(connector), lc, Some(mouse));
+        // A link started while in control (another receiver chosen, say).
+        handle.set_controlling(self.router.is_grabbed());
         *self.link.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         let g = self.link_gen;
         let tx = self.link_tx.clone();
@@ -1291,6 +1299,7 @@ impl Core {
                 self.router.set_link_up(true);
                 self.s.link_up = true;
                 self.s.link_detail = None;
+                self.s.link_refused = false;
                 self.ever_active = true;
                 self.notice(format!("[link] connected to {name:?}"));
             }
@@ -1300,6 +1309,10 @@ impl Core {
                 self.s.link_up = false;
                 self.clear_session_reports();
                 self.s.link_detail = Some(why.to_string());
+                self.s.link_refused = matches!(
+                    why,
+                    DisconnectReason::Rejected(hidcast_proto::msg::RejectReason::UnknownDevice | hidcast_proto::msg::RejectReason::NotProvisioned)
+                );
                 if was_up || why.is_fatal() {
                     self.notice(format!("[link] disconnected: {why}"));
                 } else {

@@ -15,14 +15,14 @@ pub enum CapSize {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CapOn {
     Surface,
-    Amber,
+    Control,
 }
 
 /// One keycap: `[Right ⌥]`.
 pub fn keycap(label: impl Into<SharedString>, sz: CapSize, on: CapOn, p: &Palette) -> Div {
     let (bg, fg, edge) = match on {
         CapOn::Surface => (p.raised, p.text, p.cap_edge),
-        CapOn::Amber => (hsla(0., 0., 1., 0.42), theme::on_amber(), theme::on_amber().opacity(0.45)),
+        CapOn::Control => (hsla(0., 0., 1., 0.42), theme::on_control(), theme::on_control().opacity(0.45)),
     };
     let (h, text, padx, radius) = match sz {
         CapSize::Small => (px(20.), px(size::SMALL), px(6.), px(5.)),

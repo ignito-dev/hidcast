@@ -1,4 +1,4 @@
-//! The captured overlay: a small amber pill at the top centre of the main
+//! The captured overlay: a small blue pill at the top centre of the main
 //! display, always on top, never focused, click-through where the OS allows
 //! (see `native.rs`). Shown only while captured / command layer.
 //!
@@ -81,17 +81,17 @@ pub fn pill(s: &UiState, p: &Palette) -> impl IntoElement {
         .h(px(40.))
         .px(px(16.))
         .rounded_full()
-        .bg(theme::amber())
-        .text_color(theme::on_amber())
+        .bg(theme::control())
+        .text_color(theme::on_control())
         .text_size(px(size::BODY))
-        .child(div().size(px(9.)).rounded(px(2.)).bg(theme::on_amber()))
+        .child(div().size(px(9.)).rounded(px(2.)).bg(theme::on_control()))
         .child(div().font_weight(FontWeight::SEMIBOLD).child(lead));
     if s.phase == Phase::CommandLayer {
         for (k, what) in copy::command_keys(s) {
-            d = d.child(div().flex().items_center().gap(px(5.)).child(keycap(k, CapSize::Small, CapOn::Amber, p)).child(what));
+            d = d.child(div().flex().items_center().gap(px(5.)).child(keycap(k, CapSize::Small, CapOn::Control, p)).child(what));
         }
     } else {
-        d = d.child(keycaps(&s.hotkey_caps.keys, CapSize::Small, CapOn::Amber, p)).child(keycap("Esc", CapSize::Small, CapOn::Amber, p));
+        d = d.child(keycaps(&s.hotkey_caps.keys, CapSize::Small, CapOn::Control, p)).child(keycap("Esc", CapSize::Small, CapOn::Control, p));
     }
     d
 }
