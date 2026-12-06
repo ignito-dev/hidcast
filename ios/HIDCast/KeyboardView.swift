@@ -113,7 +113,14 @@ struct KeyBar: View {
             Button {
                 keyboard.toggle()
             } label: {
-                Image(systemName: keyboard ? "keyboard.chevron.compact.down" : "keyboard")
+                // Both symbols are always drawn and cross-fade. One that
+                // appears anew (swapped in, or back from fully clear) is
+                // put at its place of rest at once, and so leaves its key
+                // while the key still moves with the keyboard.
+                ZStack {
+                    Image(systemName: "keyboard").opacity(keyboard ? 0.01 : 1)
+                    Image(systemName: "keyboard.chevron.compact.down").opacity(keyboard ? 1 : 0.01)
+                }
             }
             .accessibilityLabel(keyboard ? "Hide the keyboard" : "Keyboard")
             KeyScroller(pinned: .leading) {

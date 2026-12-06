@@ -74,6 +74,12 @@ extension LinkPhase {
     }
 }
 
+extension Animation {
+    /// The motion of the phone's own keyboard, near enough: what moves
+    /// with the keyboard uses it, so the two travel as one.
+    static let keyboard = Animation.interpolatingSpring(mass: 3, stiffness: 1000, damping: 500, initialVelocity: 0)
+}
+
 /// The remote: a trackpad, the phone's keyboard and the keys it can't type,
 /// for the receiver in use. While this screen is up and connected, the
 /// phone controls the target. It is the app's first screen: the menu in its
@@ -111,6 +117,7 @@ struct ControlView: View {
                 // While typing, the room goes to the trackpad.
                 if !keyboard {
                     SoftKeyBar(moreKeys: $moreKeys)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
         }
@@ -127,6 +134,8 @@ struct ControlView: View {
         .padding(.bottom, 8)
         .background(Color(.systemGroupedBackground))
         .animation(.default, value: link.notice)
+        // The soft keys go and come with the phone's keyboard, in step with it.
+        .animation(.keyboard, value: keyboard)
         .navigationTitle(receiver.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -478,16 +487,24 @@ private struct TrackpadSurface: UIViewRepresentable {
         private static let dot: CGFloat = 2
         private static let inset: CGFloat = 18
 
-        /// The dots at rest.
-        private let dots = CALayer()
         /// A soft light under each finger.
         private let glows = CALayer()
+        /// The dots, at rest and lit. They are drawn once for the tallest
+        /// the trackpad has been and stay where they are while it changes
+        /// height (the keyboard coming and going): only `trim` moves.
+        private let field = CALayer()
+        private let dots = CALayer()
         /// The same dots in blue, seen only through `lit`.
         private let litDots = CALayer()
         private let lit = CALayer()
+        /// The rows shown: those that keep their distance from the lower edge.
+        private let trim = CALayer()
+        private var trimming: DispatchWorkItem?
         /// What follows one finger: its light, and where it lights the dots.
         private var marks: [ObjectIdentifier: (glow: CALayer, lit: CALayer)] = [:]
+        /// The size the dots are drawn for, and where their first row is.
         private var drawn = CGSize.zero
+        private var firstRow: CGFloat = 0
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -496,10 +513,14 @@ private struct TrackpadSurface: UIViewRepresentable {
             isAccessibilityElement = true
             accessibilityLabel = "Trackpad"
             accessibilityTraits = .allowsDirectInteraction
-            for l in [dots, glows, litDots] {
-                layer.addSublayer(l)
-            }
+            layer.addSublayer(glows)
+            layer.addSublayer(field)
+            field.addSublayer(dots)
+            field.addSublayer(litDots)
             litDots.mask = lit
+            trim.backgroundColor = UIColor.black.cgColor
+            trim.anchorPoint = .zero
+            field.mask = trim
             registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: TouchView, _: UITraitCollection) in
                 view.drawn = .zero
                 view.setNeedsLayout()
@@ -513,30 +534,62 @@ private struct TrackpadSurface: UIViewRepresentable {
             super.layoutSubviews()
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            for l in [dots, glows, litDots, lit] {
-                l.frame = bounds
-            }
-            if bounds.size != drawn, bounds.width > 0, bounds.height > 0 {
-                drawn = bounds.size
+            glows.frame = bounds
+            let size = bounds.size
+            // Wider or narrower, or taller than ever before: draw again.
+            if size.width > 0, size.height > 0, size.width != drawn.width || size.height > drawn.height {
+                drawn = size
+                let rows = max(floor((size.height - 2 * Self.inset) / Self.pitch), 0)
+                firstRow = (size.height - rows * Self.pitch) / 2
                 let scale = traitCollection.displayScale
                 for (l, color) in [(dots, UIColor.label.withAlphaComponent(0.2)), (litDots, Theme.controlUI)] {
                     l.contents = dotField(color.resolvedColor(with: traitCollection)).cgImage
                     l.contentsScale = scale
                 }
+                for l in [field, dots, litDots, lit] {
+                    l.frame = CGRect(origin: .zero, size: size)
+                }
+                trim.bounds.size.width = size.width
             }
             #if DEBUG
             showLaunchTouch()
             #endif
             CATransaction.commit()
+            settleTrim()
         }
 
-        /// The field of dots, centred, in one colour.
+        /// Show the rows that fit this height. More rows show at once, as
+        /// the trackpad grows over them; fewer only once it has stopped
+        /// shrinking, so none goes while it is still in view.
+        private func settleTrim() {
+            let rows = floor((bounds.height - Self.inset - firstRow) / Self.pitch)
+            let want = rows < 0 ? 0 : firstRow + (rows + 0.5) * Self.pitch
+            trimming?.cancel()
+            trimming = nil
+            if want >= trim.bounds.height {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                trim.bounds.size.height = want
+                CATransaction.commit()
+            } else {
+                let work = DispatchWorkItem { [weak self] in
+                    CATransaction.begin()
+                    CATransaction.setAnimationDuration(0.25)
+                    self?.trim.bounds.size.height = want
+                    CATransaction.commit()
+                }
+                trimming = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+            }
+        }
+
+        /// The field of dots in one colour, for the size in `drawn`.
         private func dotField(_ color: UIColor) -> UIImage {
-            let (size, pitch, d) = (bounds.size, Self.pitch, Self.dot)
+            let (size, pitch, d) = (drawn, Self.pitch, Self.dot)
             let columns = max(Int((size.width - 2 * Self.inset) / pitch), 0) + 1
             let rows = max(Int((size.height - 2 * Self.inset) / pitch), 0) + 1
             let x0 = (size.width - CGFloat(columns - 1) * pitch) / 2
-            let y0 = (size.height - CGFloat(rows - 1) * pitch) / 2
+            let y0 = firstRow
             return UIGraphicsImageRenderer(size: size).image { context in
                 color.setFill()
                 for row in 0..<rows {
