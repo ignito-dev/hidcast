@@ -213,11 +213,18 @@ one implementation and one test vector.
 
 - *Searching*
 - *Connected*
-- **Controlling <target>** (blue, the colour of the receiver's light while it is controlled;
-  the trackpad's edge is blue too)
+- **Controlling <target>** (a lit blue light and a blue cast on the status card, blue being the
+  colour of the receiver's light while it is controlled; the trackpad's edge is blue too)
 - *Released (reason)*: link lost, app left the foreground, or typing stopped
 
 Held mouse buttons, sticky modifiers and running jobs show as chips, each with an ✕ to clear it.
+
+**Look** (the owner's direction, 6 December 2026: more like Apple's own apps, the blue less
+glaring, a trackpad with texture). The blue is a tint and a light, not a filled slab; it is
+lighter on a dark screen. The trackpad is a field of fine dots that light up blue under each
+finger. Keys are keycaps (rounded, with a lower edge, a tick when pressed), a held modifier is
+the one filled blue thing. Key rows fade out where they scroll on. The system's own controls,
+lists and sheets are used everywhere else.
 
 1. **Receivers:** there is no list screen (the owner's decision, 6 December 2026). The app opens
    on the control screen of the receiver used last, or the only one, and connects. The title of

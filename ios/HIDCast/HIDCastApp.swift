@@ -11,6 +11,7 @@ struct HIDCastApp: App {
             RootView()
                 .environment(store)
                 .environment(link)
+                .tint(Theme.control)
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
