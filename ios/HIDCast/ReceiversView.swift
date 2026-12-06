@@ -74,8 +74,9 @@ struct ReceiversView: View {
     }
 
     #if DEBUG
-    /// Debug builds only: `HIDCAST_OPEN` = `control` or `diagnostics` opens
-    /// that screen for the first receiver at launch.
+    /// Debug builds only: `HIDCAST_OPEN` = `control`, `keyboard` (control
+    /// with the keyboard up) or `diagnostics` opens that screen for the
+    /// first receiver at launch.
     private func openFromLaunchEnvironment() {
         guard path.isEmpty, let r = store.receivers.first,
               let what = ProcessInfo.processInfo.environment["HIDCAST_OPEN"]

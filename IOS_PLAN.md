@@ -14,9 +14,11 @@ matching), the Swift package `ios/HIDCastCore` around the generated bindings, an
 `scripts/build-ios-core.sh`, and the M1 test app in `ios/` (add a receiver by ID and key,
 connect, run link tests; see `ios/README.md`). For M2, the trackpad gesture mapper
 (`hidcast_core::trackpad`, exported as `HidcastTrackpad`) is built and tested against the
-driver, and the Control screen has the status card, the trackpad, the soft keys and the lock
-lights (`ios/HIDCast/ControlView.swift`). Still to come for M2: the keyboard. After that: the
-rest of the screens (§3), QR scanning and the desktop's pairing screen (§4).
+driver, and the Control screen has the status card, the trackpad, the keyboard with its key
+bar, the soft keys and the lock lights (`ios/HIDCast/ControlView.swift`, `KeyboardView.swift`).
+M2 is built but has only run in the simulator, with a canned link: its exit criteria (a Windows
+and a macOS target driven from a phone) are still to be checked. After that: the rest of the
+screens (§3), QR scanning and the desktop's pairing screen (§4).
 
 ## 1. Architecture
 
@@ -221,9 +223,13 @@ Held mouse buttons, sticky modifiers and running jobs show as chips, each with a
    - **Trackpad:** 1 finger moves; tap = left click; 2-finger tap = right click; 2-finger drag =
      scroll; double-tap-hold = drag. A drag-lock toggle shows as a chip. Pointer speed is a
      setting.
-   - **Keyboard:** a hidden text field with autocorrect, smart quotes and smart dashes off. Text is
-     typed through the target layout. A special-key bar holds Esc, Tab, arrows, F-keys and sticky
-     Ctrl/Alt/Win/⌘.
+   - **Keyboard:** a hidden text input with autocorrect, smart quotes and smart dashes off. Text is
+     typed through the target layout, chosen per receiver (More → Target's keyboard layout): one
+     character is one key press (`key_stroke`), anything longer (a paste, dictation, a swiped word)
+     is a typing job, and a character the layout doesn't have is refused in words. A key bar holds
+     Esc, Tab, the modifiers named as on the target's keyboard, arrows, navigation keys and
+     F1–F12. A modifier is held down on the target from its tap until the next key, so it also
+     applies to a click; tapping it again lets go.
    - **Soft keys:** from `softkeys::soft_keys(os)`, so Ctrl+Alt+Del, Win+L and the rest.
    - **Macros:** the built-in set plus phone macros. Each shows what it will send and asks for
      confirmation the first time it runs on a target.

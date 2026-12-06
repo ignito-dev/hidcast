@@ -481,6 +481,33 @@ pub fn soft_key_groups(os: TargetOs) -> Vec<String> {
 
 // ------------------------------------------------------------ type text ---
 
+/// One key press: the key, and the modifier keys to hold with it.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct KeyStroke {
+    /// Keyboard page usage of the key.
+    pub usage: u8,
+    /// Keyboard page usages of the modifiers (0xE0–0xE7), e.g. Left Shift
+    /// for a capital letter.
+    pub modifiers: Vec<u8>,
+}
+
+/// The key press that types `character` on the target's layout, for a key
+/// pressed together with modifiers the user holds (Ctrl+C from the phone's
+/// keyboard). `None`: not exactly one character, or the layout can't type it.
+#[uniffi::export]
+pub fn key_stroke(character: String, layout: KeyboardLayout) -> Option<KeyStroke> {
+    let mut chars = character.chars();
+    let (c, None) = (chars.next()?, chars.next()) else { return None };
+    let s = hidcast_core::Layout::from(layout).stroke(c)?;
+    Some(KeyStroke { usage: s.usage, modifiers: (0..8).filter(|b| s.modifiers & (1 << b) != 0).map(|b| 0xE0 + b).collect() })
+}
+
+/// The layout's short name: "en-US", "en-GB", "en-GB-mac".
+#[uniffi::export]
+pub fn layout_name(layout: KeyboardLayout) -> String {
+    hidcast_core::Layout::from(layout).name().into()
+}
+
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TypeSpeed {
     Normal,
@@ -799,6 +826,20 @@ pub fn min_write_length() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_strokes_for_single_characters() {
+        let k = |c: &str, l| key_stroke(c.into(), l);
+        assert_eq!(k("c", KeyboardLayout::EnUs), Some(KeyStroke { usage: 0x06, modifiers: vec![] }));
+        assert_eq!(k("C", KeyboardLayout::EnUs), Some(KeyStroke { usage: 0x06, modifiers: vec![0xE1] }));
+        // The same character sits on a different key on a UK keyboard.
+        assert_eq!(k("@", KeyboardLayout::EnUs), Some(KeyStroke { usage: 0x1F, modifiers: vec![0xE1] }));
+        assert_eq!(k("@", KeyboardLayout::EnGb), Some(KeyStroke { usage: 0x34, modifiers: vec![0xE1] }));
+        assert_eq!(k("", KeyboardLayout::EnUs), None);
+        assert_eq!(k("ab", KeyboardLayout::EnUs), None);
+        assert_eq!(k("∑", KeyboardLayout::EnUs), None);
+        assert_eq!(layout_name(KeyboardLayout::EnGbMac), "en-GB-mac");
+    }
 
     #[test]
     fn invite_roundtrip_through_the_ffi_types() {

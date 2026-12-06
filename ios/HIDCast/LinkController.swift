@@ -52,6 +52,7 @@ enum SendCopy {
     static let asleep = "The target computer is asleep."
     static let notConnected = "The receiver is not plugged into a running computer."
     static let didNotWake = "The target computer did not wake up."
+    static let waking = "The target computer was asleep and is waking up."
 
     /// Why keys sent now would not reach the target, going by what the
     /// receiver last said about its USB side.
@@ -289,6 +290,61 @@ final class LinkController: NSObject, @unchecked Sendable {
             send(.notice("\(name) was not sent. \(error.localizedDescription)"))
         }
         pump()
+    }
+
+    /// A key pressed and let go at once: a key of the key bar, or a
+    /// character typed on the phone's keyboard. `with`: modifiers held for
+    /// this press only (Shift for a capital). `release`: modifiers the user
+    /// armed before it, let go of after it.
+    func tapKey(_ usage: UInt8, with extra: [UInt8] = [], release: [UInt8] = []) {
+        queue.async {
+            guard let driver = self.driver, driver.isActive() else { return }
+            for m in extra { driver.keyDown(key: .keyboard(usage: m)) }
+            driver.keyDown(key: .keyboard(usage: usage))
+            driver.keyUp(key: .keyboard(usage: usage))
+            for m in extra + release { driver.keyUp(key: .keyboard(usage: m)) }
+            self.pump()
+        }
+    }
+
+    /// Hold a key down on the target, or let go of it (a modifier armed in
+    /// the key bar).
+    func setKey(_ usage: UInt8, down: Bool) {
+        queue.async {
+            guard let driver = self.driver, driver.isActive() else { return }
+            if down {
+                driver.keyDown(key: .keyboard(usage: usage))
+            } else {
+                driver.keyUp(key: .keyboard(usage: usage))
+            }
+            self.pump()
+        }
+    }
+
+    /// Type text that is more than one key press (a paste, dictation, a
+    /// word the keyboard completed). Not typed into a target that is asleep:
+    /// one the receiver can wake is only woken.
+    func typeText(_ text: String, layout: KeyboardLayout) {
+        queue.async {
+            guard let driver = self.driver, driver.isActive() else { return }
+            if let why = SendCopy.blocked(self.status, canWake: self.canWake) {
+                self.send(.notice("Nothing was sent. \(why)"))
+                return
+            }
+            if let s = self.status, s.usbSuspended {
+                driver.wake()
+                self.pump()
+                self.send(.notice("Nothing was sent. \(SendCopy.waking)"))
+                return
+            }
+            do {
+                let id = try driver.typeText(text: text, layout: layout, keyDelayMs: nil)
+                self.keysSent[id] = ("What you typed", false)
+            } catch {
+                self.send(.notice("Nothing was sent. \(error.localizedDescription)"))
+            }
+            self.pump()
+        }
     }
 
     /// Keys waiting for the target to wake up: send them once it has,

@@ -1,4 +1,5 @@
 import Foundation
+import HIDCastCore
 import Observation
 import Security
 
@@ -7,8 +8,24 @@ import Security
 struct Receiver: Identifiable, Codable, Hashable {
     var devId: UInt64
     var name: String
+    /// The keyboard layout the target computer is set to, by its short
+    /// name ("en-GB"). `nil`: US English.
+    var layoutName: String?
 
     var id: UInt64 { devId }
+    var layout: KeyboardLayout {
+        Self.layouts.first { HIDCastCore.layoutName(layout: $0) == layoutName } ?? .enUs
+    }
+
+    static let layouts: [KeyboardLayout] = [.enUs, .enGb, .enGbMac]
+
+    static func title(_ layout: KeyboardLayout) -> String {
+        switch layout {
+        case .enUs: "US English"
+        case .enGb: "UK English"
+        case .enGbMac: "UK English (Mac)"
+        }
+    }
     var devIdHex: String { String(format: "%016llx", devId) }
 }
 
@@ -103,12 +120,26 @@ final class ReceiverStore {
     /// Add a receiver, or replace the key and name of one already known.
     func save(_ key: ReceiverKey, name: String) throws {
         try Self.storeKey(key.psk, account: Receiver(devId: key.devId, name: name).devIdHex)
-        let r = Receiver(devId: key.devId, name: name)
+        var r = Receiver(devId: key.devId, name: name)
         if let i = receivers.firstIndex(where: { $0.devId == key.devId }) {
+            // A new key for a receiver already known: its settings stay.
+            r.layoutName = receivers[i].layoutName
             receivers[i] = r
         } else {
             receivers.append(r)
         }
+        persist()
+    }
+
+    /// The receiver as it is saved now (a screen may hold an older copy).
+    func current(_ r: Receiver) -> Receiver {
+        receivers.first { $0.devId == r.devId } ?? r
+    }
+
+    /// The keyboard layout the receiver's target computer is set to.
+    func setLayout(_ layout: KeyboardLayout, for r: Receiver) {
+        guard let i = receivers.firstIndex(where: { $0.devId == r.devId }) else { return }
+        receivers[i].layoutName = HIDCastCore.layoutName(layout: layout)
         persist()
     }
 

@@ -32,6 +32,9 @@ final class LinkModel {
     private(set) var dragLocked = false
     /// About the last thing sent: it was not sent, or may not have arrived.
     private(set) var notice: String?
+    /// Modifier keys armed in the key bar (Keyboard page usages): held
+    /// down on the target until the next key.
+    private(set) var heldModifiers: Set<UInt8> = []
 
     @ObservationIgnored private let controller = LinkController()
     @ObservationIgnored private var key: Data?
@@ -88,6 +91,7 @@ final class LinkModel {
     func appBecameInactive() {
         guard isActive else { return }
         holdingKey = false
+        heldModifiers = []
         controller.releaseEverything()
         note("Released everything: the app is no longer in front")
     }
@@ -97,6 +101,9 @@ final class LinkModel {
     /// The control screen came up or went away: the receiver's light is
     /// blue while this phone controls the target.
     func setControlling(_ on: Bool) {
+        if !on {
+            releaseModifiers()
+        }
         controller.setControlling(on)
     }
 
@@ -117,6 +124,59 @@ final class LinkModel {
 
     func dismissNotice() {
         notice = nil
+    }
+
+    // MARK: - Keyboard
+
+    /// Arm a modifier (it goes down on the target and stays down for the
+    /// next key or click), or take it back.
+    func toggleModifier(_ usage: UInt8) {
+        guard isActive else { return }
+        let down = !heldModifiers.contains(usage)
+        if down {
+            heldModifiers.insert(usage)
+        } else {
+            heldModifiers.remove(usage)
+        }
+        controller.setKey(usage, down: down)
+    }
+
+    /// Press a key of the key bar. Armed modifiers apply to it and are let
+    /// go of after it.
+    func tapKey(_ usage: UInt8) {
+        guard isActive else { return }
+        notice = nil
+        controller.tapKey(usage, release: Array(heldModifiers))
+        heldModifiers = []
+    }
+
+    /// The phone's keyboard produced `text`: one character per key as a
+    /// rule, more for a paste, dictation or a completed word.
+    func typed(_ text: String, layout: KeyboardLayout) {
+        guard isActive else { return }
+        notice = nil
+        if let stroke = keyStroke(character: text, layout: layout) {
+            let extra = Array(stroke.modifiers).filter { !heldModifiers.contains($0) }
+            controller.tapKey(stroke.usage, with: extra, release: Array(heldModifiers))
+            heldModifiers = []
+            return
+        }
+        // Say which characters the target's keyboard doesn't have, rather
+        // than typing the rest without them.
+        let check = checkText(text: text, layout: layout, options: TypeOptions(speed: .normal, skipBlankLines: false, lineWaitMs: 0))
+        guard check.unsupported.isEmpty else {
+            notice = "Nothing was sent. \(check.unsupportedText) can't be typed with the \(Receiver.title(layout)) layout."
+            return
+        }
+        releaseModifiers()
+        controller.typeText(text, layout: layout)
+    }
+
+    private func releaseModifiers() {
+        for m in heldModifiers {
+            controller.setKey(m, down: false)
+        }
+        heldModifiers = []
     }
 
     #if DEBUG
@@ -191,6 +251,7 @@ final class LinkModel {
 
     func releaseAll() {
         holdingKey = false
+        heldModifiers = []
         controller.perform { d in
             d.cancelAll()
             d.releaseAll()
@@ -211,6 +272,8 @@ final class LinkModel {
             if p != .active {
                 holdingKey = false
                 notice = nil
+                // The receiver let go of everything when the session ended.
+                heldModifiers = []
             }
             if p == .idle {
                 endBackgroundTask()
@@ -242,6 +305,7 @@ final class LinkModel {
         pointerHeld = 0
         dragLocked = false
         notice = nil
+        heldModifiers = []
     }
 
     private func note(_ text: String) {
