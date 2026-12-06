@@ -2214,7 +2214,7 @@ fn soft_key_to_a_sleeping_target_says_so() {
     report_status(&r, ASLEEP);
     r.h.send(UiCommand::SendSoftKey(parse_chord("Win+R").unwrap()));
     let s = wait(&r.h, "chord failed", |s| s.last_error.is_some());
-    assert_eq!(s.last_error.unwrap(), format!("Win+R did not go through. {ASLEEP_TEXT}"));
+    assert_eq!(s.last_error.unwrap(), format!("Run did not go through. {ASLEEP_TEXT}"));
 }
 
 /// What a session reported about its target says nothing about the next
