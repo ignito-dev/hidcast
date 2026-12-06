@@ -125,7 +125,7 @@ the key page, so there the app sends the known key again (it needs the key in it
   They only do this for a dongle on the host's own USB (its `dev_id` is read with `GET_INFO`),
   so the bootloader mounts on the host, not on a target PC.
 - Always available: two pin resets (two presses of the reset button, or two shorts of RST to
-  GND). Within 0.5 s the bootloader's own double reset catches them. Firmware 2.5.0 adds an
+  GND). Within 0.5 s the bootloader's own double reset catches them. Firmware 0.2.5 adds an
   **update window**: after a pin reset the firmware marks a word of RAM that it keeps out of its
   linker region (a pin reset clears GPREGRET but not RAM), shows the window on the LED for 3 s
   and then clears the mark; a pin reset that finds the mark goes to the bootloader. Only a pin
@@ -284,7 +284,7 @@ BLE session ──▶ command dispatcher ──▶ outbox: one queue per HID int
 **`Sync` and `SyncAck`.** `Sync(n)` asks whether the reports sent before it have reached the
 target. It travels the same path, which puts it in order with them, and is answered with
 `SyncAck(n)` once they have. Hosts use it to pace chords, typing and macros. The exact contract
-is the doc on `HostMsg::Sync`; in short, for firmware 2.4.0 and later:
+is the doc on `HostMsg::Sync`; in short, for firmware 0.2.4 and later:
 
 - A keyboard report counts once the target has collected it. The USB driver only shows that
   indirectly: an endpoint takes the next packet after the target collected the previous one. So
@@ -299,7 +299,7 @@ is the doc on `HostMsg::Sync`; in short, for firmware 2.4.0 and later:
   suspended or has not configured the receiver, a release dropped it, its queue overflowed),
   the `Sync` is never acknowledged. Hosts wait one second, then fail the step and release
   everything; the receiver stops waiting after about a second too.
-- Firmware before 2.4.0 answered within 100 ms whether or not the reports had gone out.
+- Firmware before 0.2.4 answered within 100 ms whether or not the reports had gone out.
 
 **Releases and failsafes.** The receiver sends the all-released report on every interface, and
 drops what was still queued or held by a writer, on any of:
@@ -516,9 +516,9 @@ What is not finished. Open questions that need a measurement or a decision are i
 - The PCA10059 has never run this firmware, and with it the Nordic DFU flasher has never
   written to a real board.
 - A Linux host.
-- Firmware 2.4.0's delivery tracking (§4) on real targets: BIOS setup screens, targets that
+- Firmware 0.2.4's delivery tracking (§4) on real targets: BIOS setup screens, targets that
   sleep and wake, USB 1.1 hubs and KVM switches.
-- Target-OS detection on a Mac with firmware 2.6.0 (§6a): the fix follows from the classifier
+- Target-OS detection on a Mac with firmware 0.2.6 (§6a): the fix follows from the classifier
   and its tests, and has not been run against a Mac. No iPhone or iPad has been a target.
 - Controlling from a Windows host through the MDK dongle, and the iPhone test app's remaining
   checks (IOS_PLAN.md).
@@ -562,8 +562,8 @@ packet). Strongest signal first:
   from QMK, tell Windows, Linux and macOS apart.
 
 An iPhone or iPad is reported as a Mac. QMK tells the two apart by a 255-byte string read that
-a Mac sends and iOS doesn't, and macOS 27 doesn't send it either: up to firmware 2.5.0 a Mac was
-reported as iOS. Since 2.6.0 that pattern means macOS and nothing is detected as iOS. Both get
+a Mac sends and iOS doesn't, and macOS 27 doesn't send it either: up to firmware 0.2.5 a Mac was
+reported as iOS. Since 0.2.6 that pattern means macOS and nothing is detected as iOS. Both get
 the same keys, so the difference is the name shown and macros limited to `ios`.
 
 The guess has to hold for 250 ms before it is reported: over the sealed session as

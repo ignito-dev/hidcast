@@ -58,7 +58,7 @@ pub enum HostMsg {
     /// answer, should release everything, because it cannot know how far the
     /// reports got. Used to pace typing and macros.
     ///
-    /// "Reached the target" means (receiver firmware 2.4.0 and later):
+    /// "Reached the target" means (receiver firmware 0.2.4 and later):
     ///
     /// - keyboard reports: the target has collected them over USB. A report
     ///   that leaves a key or modifier down only has to be in the USB
@@ -81,7 +81,7 @@ pub enum HostMsg {
     /// is answered at once, with or without a target. The receiver stops
     /// waiting after about a second.
     ///
-    /// Firmware before 2.4.0 answered within 100 ms whether or not the
+    /// Firmware before 0.2.4 answered within 100 ms whether or not the
     /// reports had gone out: from such a receiver a `SyncAck` only means
     /// that it received them.
     Sync(u32),
@@ -104,7 +104,7 @@ pub enum HostMsg {
 /// What a receiver's firmware understands beyond the first protocol
 /// ([`DeviceMsg::Features`]).
 pub mod feature {
-    /// [`super::HostMsg::Controlling`] (firmware 2.8.0 and later).
+    /// [`super::HostMsg::Controlling`] (firmware 0.2.8 and later).
     pub const CONTROLLING: u8 = 1 << 0;
 }
 
@@ -135,7 +135,7 @@ pub enum DeviceMsg {
     /// field in [`DeviceStatus`] so `Status` keeps its encoding.
     TargetOs(TargetOs),
     /// [`feature`] bits: the newer host messages this firmware understands.
-    /// Sent once the session is active (firmware 2.8.0 and later). A host
+    /// Sent once the session is active (firmware 0.2.8 and later). A host
     /// that doesn't know this message drops it.
     Features(u8),
 }
@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(postcard::from_bytes::<DeviceMsg>(postcard::to_slice(&m, &mut buf).unwrap()).unwrap(), m);
         assert_eq!(postcard::to_slice(&HostMsg::Controlling(true), &mut buf).unwrap(), &[10, 1]);
         assert_eq!(postcard::to_slice(&DeviceMsg::Features(feature::CONTROLLING), &mut buf).unwrap(), &[7, 1]);
-        // What firmware before 2.8.0 makes of the new host message: nothing
+        // What firmware before 0.2.8 makes of the new host message: nothing
         // it can decode, which is why it is only sent when announced.
         #[derive(Debug, Deserialize)]
         #[allow(dead_code)]

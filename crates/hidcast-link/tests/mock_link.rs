@@ -790,7 +790,7 @@ async fn enter_bootloader_is_acked() {
     link.shutdown().await;
 }
 
-/// "Controlling" is only for the receiver's light, and only firmware 2.8.0
+/// "Controlling" is only for the receiver's light, and only firmware 0.2.8
 /// and later can decode it: an older receiver, which announces no features,
 /// is never sent it. A newer one is told at each change, and again in the
 /// next session.

@@ -9,12 +9,15 @@ Two version numbers, kept in step:
 - **Receiver firmware:** `version` in `firmware/Cargo.toml` (reported over USB, embedded in the
   app next to the bundled image).
 
-The scheme is **major.minor.patch**, currently **2.x**:
+The scheme is **0.2.N** while HIDCast is pre-release (the owner's decision, 6 December 2026;
+the last release tag is `v0.1.0`). The app and the firmware each count on their own:
 
-- **Minor (2.1.0, 2.2.0, 2.3.0, …):** any user-visible change or new feature, and **any
-  firmware change at all**.
-- **Patch (2.1.1):** a fix that changes nothing else.
-- **Major (3.0.0):** only when the user decides on a big step.
+- **Third number (0.2.25, 0.2.26, …):** up by one for any user-visible change, new feature or
+  fix, and for **any firmware change at all**.
+- **Second number (0.3.0) and 1.0.0:** only when the owner decides.
+- Until 6 December 2026 the same builds were numbered 2.N.0: app 2.25.0 is 0.2.25, firmware
+  2.8.0 is 0.2.8. A receiver that still runs such firmware reports the old number; the app
+  offers it the update, as for any version that differs from the bundled one.
 
 Rules:
 
