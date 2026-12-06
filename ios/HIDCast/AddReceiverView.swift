@@ -4,15 +4,15 @@ import SwiftUI
 import VisionKit
 
 /// Add a receiver: scan the QR code the computer shows (its Settings, Pair
-/// a phone…), type the code that follows it, name it. Typing the ID and key
-/// by hand stays as a second way in.
+/// a phone…) and name it. Typing the ID and key by hand stays as a second
+/// way in.
 struct AddReceiverView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var path: [Step] = []
 
     enum Step: Hashable {
-        /// The scanned QR text.
-        case code(String)
+        /// The scanned QR text of an invite that opens.
+        case invite(String)
         case manual
     }
 
@@ -20,7 +20,7 @@ struct AddReceiverView: View {
         NavigationStack(path: $path) {
             ScanStep(scanning: path.isEmpty) { text in
                 if path.isEmpty {
-                    path = [.code(text)]
+                    path = [.invite(text)]
                 }
             } manual: {
                 path = [.manual]
@@ -34,7 +34,7 @@ struct AddReceiverView: View {
             }
             .navigationDestination(for: Step.self) { step in
                 switch step {
-                case let .code(text): InviteCodeView(qrText: text) { dismiss() }
+                case let .invite(text): InviteNameView(qrText: text) { dismiss() }
                 case .manual: ManualKeyView { dismiss() }
                 }
             }
@@ -51,7 +51,8 @@ private struct ScanStep: View {
 
     private enum Camera { case asking, allowed, denied, none }
     @State private var camera = Camera.asking
-    @State private var notAnInvite = false
+    /// What is wrong with the QR code in view.
+    @State private var problem: String?
 
     var body: some View {
         VStack(spacing: 16) {
@@ -59,16 +60,6 @@ private struct ScanStep: View {
                 switch camera {
                 case .allowed where scanning:
                     QRScanner(onText: scanned)
-                        .overlay(alignment: .bottom) {
-                            if notAnInvite {
-                                Text(HidcastError.NotAnInvite.message)
-                                    .font(.subheadline)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(.regularMaterial, in: Capsule())
-                                    .padding(12)
-                            }
-                        }
                 case .allowed, .asking:
                     Color(.secondarySystemGroupedBackground)
                 case .denied:
@@ -88,6 +79,17 @@ private struct ScanStep: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .bottom) {
+                if let problem {
+                    Text(problem)
+                        .font(.subheadline)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .padding(12)
+                }
+            }
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
             Text("On the computer, open HIDCast's Settings and choose Pair a phone… to show the QR code.")
@@ -122,12 +124,14 @@ private struct ScanStep: View {
 
     private func scanned(_ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isInvite(qrText: text) {
-            notAnInvite = false
+        // Some other QR code in view, or one that can't be used: say so
+        // and keep looking.
+        do {
+            _ = try openInvite(qrText: text)
+            problem = nil
             onInvite(text)
-        } else {
-            // Some other QR code in view: say so and keep looking.
-            notAnInvite = true
+        } catch {
+            problem = errorText(error)
         }
     }
 }
@@ -178,21 +182,16 @@ private struct QRScanner: UIViewControllerRepresentable {
     }
 }
 
-/// The code that follows the QR code, then the receiver's name.
-private struct InviteCodeView: View {
+/// The scanned receiver, to name and save.
+private struct InviteNameView: View {
     let qrText: String
     let done: () -> Void
 
     @Environment(ReceiverStore.self) private var store
-    @State private var code = ""
-    @State private var checking = false
-    @State private var problem: String?
-    /// The invite, opened with the code.
     @State private var opened: ReceiverKey?
     @State private var name = ""
-    @FocusState private var codeFocused: Bool
+    @State private var problem: String?
 
-    private var codeValid: Bool { (try? normaliseCode(code: code)) != nil }
     /// This receiver as this phone has it already.
     private var known: Receiver? {
         guard let opened else { return nil }
@@ -205,31 +204,14 @@ private struct InviteCodeView: View {
 
     var body: some View {
         Form {
-            if opened == nil {
+            Section("Name") {
+                TextField("Office PC", text: $name)
+            }
+            if let known {
                 Section {
-                    TextField("XXXX-XXXX", text: $code)
-                        .font(.title2.monospaced())
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                        .keyboardType(.asciiCapable)
-                        .submitLabel(.continue)
-                        .focused($codeFocused)
-                        .onSubmit(check)
-                        .disabled(checking)
-                        .accessibilityIdentifier("pairing-code")
-                } footer: {
-                    Text("On the computer, choose Next: the QR code goes and the code shows.")
-                }
-            } else {
-                Section("Name") {
-                    TextField("Office PC", text: $name)
-                }
-                if let known {
-                    Section {
-                        Text(keyChanges
-                            ? "This phone has “\(known.name)” with another key. Saving replaces that key."
-                            : "This phone already has this receiver, as “\(known.name)”.")
-                    }
+                    Text(keyChanges
+                        ? "This phone has “\(known.name)” with another key. Saving replaces that key."
+                        : "This phone already has this receiver, as “\(known.name)”.")
                 }
             }
             if let problem {
@@ -239,43 +221,27 @@ private struct InviteCodeView: View {
                 }
             }
         }
-        .navigationTitle(opened == nil ? "Enter the code" : "Name the receiver")
+        .navigationTitle("Name the receiver")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                if checking {
-                    ProgressView()
-                } else if opened == nil {
-                    Button("Continue", action: check)
-                        .disabled(!codeValid)
-                } else {
-                    Button(keyChanges ? "Replace key" : "Save", action: save)
-                }
+                Button(keyChanges ? "Replace key" : "Save", action: save)
+                    .disabled(opened == nil)
             }
         }
-        .onAppear { codeFocused = true }
+        .onAppear(perform: open)
     }
 
-    /// Opening an invite takes a moment (Argon2id): off the main thread.
-    private func check() {
-        guard codeValid, !checking else { return }
-        checking = true
-        problem = nil
-        let (text, typed) = (qrText, code)
-        Task {
-            let result = await Task.detached(priority: .userInitiated) {
-                Result { try openInvite(qrText: text, code: typed) }
-            }.value
-            checking = false
-            switch result {
-            case let .success(shared):
-                let key = ReceiverKey(devId: shared.devId, psk: shared.psk)
-                name = store.receivers.first { $0.devId == key.devId }?.name ?? shared.name
-                opened = key
-            case let .failure(error):
-                problem = errorText(error)
-                codeFocused = true
-            }
+    private func open() {
+        guard opened == nil else { return }
+        do {
+            let shared = try openInvite(qrText: qrText)
+            let key = ReceiverKey(devId: shared.devId, psk: shared.psk)
+            // A receiver this phone has keeps the name it has here.
+            name = store.receivers.first { $0.devId == key.devId }?.name ?? shared.name
+            opened = key
+        } catch {
+            problem = errorText(error)
         }
     }
 

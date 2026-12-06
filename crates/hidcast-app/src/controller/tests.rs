@@ -1731,14 +1731,12 @@ fn pairing_a_phone_makes_an_invite_for_the_saved_key() {
     let r = rig();
     wait(&r.h, "released", |s| s.phase == Phase::Released);
     r.h.send(UiCommand::PairPhone(ID));
-    let s = wait(&r.h, "invite", |s| s.pairing.as_ref().is_some_and(|p| p.invite.is_some()));
+    let s = wait(&r.h, "invite", |s| s.pairing.is_some());
     let p = s.pairing.clone().unwrap();
     assert_eq!((p.dev_id, p.name.as_str()), (ID, "bench-1"));
-    let invite = p.invite.unwrap().unwrap();
-    let got = hidcast_core::pairing::open_invite(&invite.qr_text, &invite.code).unwrap();
+    let got = hidcast_core::pairing::open_invite(&p.invite.0).unwrap();
     assert_eq!((got.dev_id, got.psk, got.name.as_str()), (ID, PSK, "bench-1"));
-    let log = format!("{s:?}");
-    assert!(!log.contains(&invite.code) && !log.contains(&invite.qr_text), "an invite in a log");
+    assert!(!format!("{s:?}").contains(&p.invite.0), "an invite in a log");
     r.h.send(UiCommand::EndPairing);
     wait(&r.h, "gone", |s| s.pairing.is_none());
     // A receiver that isn't saved here: an error, no dialog left waiting.

@@ -24,7 +24,18 @@
 use chacha20poly1305::aead::{Nonce, Tag};
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit};
 
-use crate::pairing::{self, KdfCost};
+use argon2::{Algorithm, Argon2, Params, Version};
+
+/// Argon2id cost. [`KdfCost::STANDARD`] for real backups; tests use less.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KdfCost {
+    pub m_kib: u32,
+    pub t: u32,
+}
+
+impl KdfCost {
+    pub const STANDARD: Self = Self { m_kib: 64 * 1024, t: 3 };
+}
 
 pub const MAGIC: &[u8; 8] = b"HIDCASTK";
 /// File name extension, without the dot.
@@ -124,8 +135,14 @@ pub(crate) fn seal_with(password: &str, contents: &[u8], salt: &[u8; SALT_LEN], 
     Ok(file)
 }
 
+/// Argon2id with one lane and a 32-byte key.
 fn derive(password: &str, salt: &[u8; SALT_LEN], cost: KdfCost) -> Result<[u8; 32], BackupError> {
-    pairing::derive(password.as_bytes(), salt, cost).map_err(|e| BackupError::Kdf(e.to_string()))
+    let params = Params::new(cost.m_kib, cost.t, 1, Some(32)).map_err(|e| BackupError::Kdf(e.to_string()))?;
+    let mut key = [0u8; 32];
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(password.as_bytes(), salt, &mut key)
+        .map_err(|e| BackupError::Kdf(e.to_string()))?;
+    Ok(key)
 }
 
 #[cfg(test)]

@@ -41,8 +41,8 @@ so no receiver is saved.
 
 On the computer that set the receiver up, HIDCast's Settings → **Pair a phone…** (or
 `hidcast receivers share NAME`) shows a QR code. In the app, **Add a receiver** opens the camera
-on it; then the computer shows a code to type, and the phone asks for a name. The camera is only
-used on that screen.
+on it, and the phone asks for a name. The QR code is the receiver's key: anyone who scans or
+photographs it can control that computer. The camera is only used on that screen.
 
 Without the window or a terminal to hand, **Type an ID and key instead** takes both from the
 desktop app's key file (`keys.json`: the ID is an entry's name, the key its value); **Paste ID
@@ -69,7 +69,7 @@ device); names are in Application Support.
 | `HIDCast/LinkController.swift` | CoreBluetooth and the timer; drives the Rust `HidcastDriver` |
 | `HIDCast/LinkModel.swift` | link state for the screens; release on leaving the foreground |
 | `HIDCast/ReceiverStore.swift` | receivers list and Keychain keys |
-| `HIDCast/AddReceiverView.swift` | adding a receiver: scan the QR code, type the code, name it; or ID and key by hand |
+| `HIDCast/AddReceiverView.swift` | adding a receiver: scan the QR code and name it; or ID and key by hand |
 | `HIDCast/Errors.swift` | the core's errors as sentences |
 | `HIDCast/ReceiversView.swift` | the receivers list, adding one |
 | `HIDCast/ControlView.swift` | the remote: status, trackpad, soft keys |

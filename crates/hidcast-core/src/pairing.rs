@@ -1,76 +1,48 @@
 //! Sharing a receiver's key with another controller, such as a phone: a QR
-//! code plus a short code the user types on the phone.
+//! code that the phone scans.
 //!
-//! An invite is a sealed copy of the receiver's current key, the long-lived
-//! one in its key page. Opening one ([`open_invite`]) is a pure function of
-//! the QR text and the code: nothing is redeemed, counted or expired, here
-//! or on the receiver. Whoever keeps a QR together with its code can recover
-//! that key again at any time, until the receiver is given a new key. That
-//! is the only way to make an invite worthless.
+//! An invite is a copy of the receiver's current key, the long-lived one in
+//! its key page, **in the clear**. Whoever scans or photographs the QR code
+//! has that key, until the receiver is given a new one: that is the only
+//! way to make an invite worthless. Nothing is redeemed, counted or
+//! expired, here or on the receiver. So whatever shows an invite says what
+//! it is, and takes it off the screen again.
 //!
-//! This module is the definition of the format, and `STANDARD_VECTOR` in its
-//! tests pins it byte for byte:
+//! There is no code to type next to it (the owner's decision, 6 December
+//! 2026). An earlier format, `HIDCAST1:`, sealed the key under a typed
+//! 8-character code so that a picture of the QR code alone was useless; it
+//! was never released, and [`open_invite`] reports it as another version.
+//!
+//! This module is the definition of the format, and `VECTOR` in its tests
+//! pins it byte for byte:
 //!
 //! ```text
-//! QR text  = "HIDCAST1:" ‖ crockford_base32(envelope)
-//! envelope = ver(1) = 1 ‖ salt(16) ‖ ChaCha20-Poly1305_k(nonce = 0, aad = "hidcast pair v1", body) ‖ tag(16)
-//! body     = dev_id (u64 LE) ‖ psk(32) ‖ name_len(1) ‖ name (UTF-8, ≤ 32 bytes)
-//! k        = Argon2id(code, salt, m = 64 MiB, t = 3, p = 1)
-//! code     = 8 Crockford base32 characters (40 bits), shown as XXXX-XXXX
+//! QR text = "HIDCAST2:" ‖ crockford_base32(body ‖ check)
+//! body    = dev_id (u64 LE) ‖ psk(32) ‖ name_len(1) ‖ name (UTF-8, ≤ 32 bytes)
+//! check   = SHA-256("hidcast pair v2" ‖ body)[..4]
 //! ```
 //!
-//! - **Why a code at all:** a photo, screenshot or screen recording of the
-//!   QR alone is useless. Whatever shows an invite should show the QR first
-//!   and the code only after the QR is hidden, so one picture never holds
-//!   both. (The desktop does: Settings, "Pair a phone…", and
-//!   `hidcast receivers share`.)
-//! - **Why 8 characters:** an attacker with the QR can guess offline. At a
-//!   generous 10⁴ Argon2id guesses per second, 6 digits fall in under two
-//!   minutes; 2⁴⁰ takes years.
-//! - A zero nonce is safe: every invite has a fresh salt, so a fresh key.
-//! - The whole QR is upper case and digits plus `:`, so it fits the QR
-//!   alphanumeric mode (a smaller, easier to scan code).
+//! - The check tells a damaged or cut-off text from a good one. It is not
+//!   a secret and protects nothing.
+//! - The whole QR text is upper case and digits plus `:`, so it fits the QR
+//!   alphanumeric mode (a smaller, easier to scan code): 133 characters at
+//!   the most.
 
-use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::{Nonce, Tag};
-use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit};
 use hidcast_proto::crypto::{PSK_LEN, Psk};
+use sha2::{Digest, Sha256};
 
-/// Prefix of every invite's QR text (the version is in the envelope too).
-pub const PREFIX: &str = "HIDCAST1:";
-/// Characters in a pairing code (without the dash).
-pub const CODE_LEN: usize = 8;
+/// Prefix of every invite's QR text.
+pub const PREFIX: &str = "HIDCAST2:";
 /// Longest receiver name carried, in UTF-8 bytes (longer names are cut).
 pub const MAX_NAME_LEN: usize = 32;
 
-const VERSION: u8 = 1;
-const SALT_LEN: usize = 16;
-const TAG_LEN: usize = 16;
-const AAD: &[u8] = b"hidcast pair v1";
+/// What every version's QR text starts with, before its number.
+const FAMILY: &str = "HIDCAST";
+const CHECK_LEN: usize = 4;
+const CHECK_CONTEXT: &[u8] = b"hidcast pair v2";
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-/// Argon2id cost. [`KdfCost::STANDARD`] for real invites; tests use less.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KdfCost {
-    pub m_kib: u32,
-    pub t: u32,
-}
-
-impl KdfCost {
-    pub const STANDARD: Self = Self { m_kib: 64 * 1024, t: 3 };
-}
-
-/// What the sharing side shows. Both parts together are as good as the
-/// receiver's key, for as long as the receiver keeps that key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Invite {
-    /// Put this in the QR code (alphanumeric mode).
-    pub qr_text: String,
-    /// Show this only after the QR is hidden, as `XXXX-XXXX`.
-    pub code: String,
-}
-
-/// What the phone stores after a successful scan.
+/// What the phone stores after a scan.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SharedReceiver {
     pub dev_id: u64,
@@ -89,127 +61,75 @@ impl std::fmt::Debug for SharedReceiver {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PairingError {
-    #[error("this isn't a HIDCast pairing code")]
+    #[error("this isn't a HIDCast pairing QR code")]
     NotAnInvite,
-    #[error("this pairing code needs a newer version of HIDCast (format {0})")]
+    #[error("this pairing QR code is for another version of HIDCast (format {0})")]
     UnsupportedVersion(u8),
-    #[error("the code should be 8 letters and digits, like K7QM-3XRA")]
-    BadCode,
-    #[error("the code doesn't match this QR code")]
-    WrongCode,
     #[error("the pairing QR code is damaged")]
     Malformed,
-    #[error("random number generator failed: {0}")]
-    Rng(String),
-    #[error("key derivation failed: {0}")]
-    Kdf(String),
 }
 
-/// Make an invite for one receiver.
-pub fn create_invite(dev_id: u64, psk: &Psk, name: &str) -> Result<Invite, PairingError> {
-    let mut code_bytes = [0u8; 5];
-    let mut salt = [0u8; SALT_LEN];
-    fill_random(&mut code_bytes)?;
-    fill_random(&mut salt)?;
-    let code = crockford_encode(&code_bytes);
-    let qr_text = seal(dev_id, psk, name, code.as_bytes(), &salt, KdfCost::STANDARD)?;
-    Ok(Invite { qr_text, code: format!("{}-{}", &code[..4], &code[4..]) })
+/// The QR text of an invite for one receiver (alphanumeric mode). It is
+/// the key: show it only where the user asked to, and never log it.
+pub fn create_invite(dev_id: u64, psk: &Psk, name: &str) -> String {
+    let name = truncate_utf8(name.trim(), MAX_NAME_LEN);
+    let mut body = Vec::with_capacity(8 + PSK_LEN + 1 + name.len() + CHECK_LEN);
+    body.extend_from_slice(&dev_id.to_le_bytes());
+    body.extend_from_slice(psk);
+    body.push(name.len() as u8);
+    body.extend_from_slice(name.as_bytes());
+    let check = check(&body);
+    body.extend_from_slice(&check);
+    let text = format!("{PREFIX}{}", crockford_encode(&body));
+    body.fill(0);
+    text
 }
 
-/// Cheap check for the scanner: is this text a HIDCast invite at all?
+/// Cheap check for the scanner: is this text a HIDCast invite at all, of
+/// any version? ([`open_invite`] then says what is wrong with one.)
 pub fn is_invite(qr_text: &str) -> bool {
-    qr_text.trim().starts_with(PREFIX)
+    version(qr_text.trim()).is_some()
 }
 
-/// Normalise what the user typed: case-insensitive, dashes and spaces
-/// ignored, and the usual Crockford look-alikes (`O`→`0`, `I`/`L`→`1`).
-pub fn normalise_code(code: &str) -> Result<String, PairingError> {
-    let mut out = String::with_capacity(CODE_LEN);
-    for c in code.chars() {
-        let c = match c.to_ascii_uppercase() {
-            ' ' | '-' | '\u{2010}'..='\u{2015}' => continue,
-            'O' => '0',
-            'I' | 'L' => '1',
-            c if c.is_ascii() && CROCKFORD.contains(&(c as u8)) => c,
-            _ => return Err(PairingError::BadCode),
-        };
-        out.push(c);
-    }
-    if out.len() == CODE_LEN { Ok(out) } else { Err(PairingError::BadCode) }
-}
-
-/// Open an invite with the code the user typed. Takes about a third of a
-/// second (Argon2id), so call it off the main thread.
-pub fn open_invite(qr_text: &str, code: &str) -> Result<SharedReceiver, PairingError> {
-    open_with(qr_text, code, KdfCost::STANDARD)
-}
-
-pub(crate) fn open_with(qr_text: &str, code: &str, cost: KdfCost) -> Result<SharedReceiver, PairingError> {
-    let body = qr_text.trim().strip_prefix(PREFIX).ok_or(PairingError::NotAnInvite)?;
-    let code = normalise_code(code)?;
-    let mut env = crockford_decode(body).ok_or(PairingError::Malformed)?;
-    match env.first() {
-        None => return Err(PairingError::Malformed),
-        Some(&VERSION) => {}
-        Some(&v) => return Err(PairingError::UnsupportedVersion(v)),
-    }
-    if env.len() < 1 + SALT_LEN + 8 + PSK_LEN + 1 + TAG_LEN {
+/// Read a scanned invite.
+pub fn open_invite(qr_text: &str) -> Result<SharedReceiver, PairingError> {
+    let text = qr_text.trim();
+    let Some(payload) = text.strip_prefix(PREFIX) else {
+        return Err(version(text).map_or(PairingError::NotAnInvite, PairingError::UnsupportedVersion));
+    };
+    let mut bytes = crockford_decode(payload).ok_or(PairingError::Malformed)?;
+    if bytes.len() < 8 + PSK_LEN + 1 + CHECK_LEN {
         return Err(PairingError::Malformed);
     }
-    let salt: [u8; SALT_LEN] = env[1..1 + SALT_LEN].try_into().unwrap();
-    let key = derive(code.as_bytes(), &salt, cost)?;
-    let tag_at = env.len() - TAG_LEN;
-    let tag = Tag::<ChaCha20Poly1305>::try_from(&env[tag_at..]).map_err(|_| PairingError::Malformed)?;
-    let body = &mut env[1 + SALT_LEN..tag_at];
-    ChaCha20Poly1305::new(&key.into())
-        .decrypt_inout_detached(&Nonce::<ChaCha20Poly1305>::default(), AAD, body.into(), &tag)
-        .map_err(|_| PairingError::WrongCode)?;
+    let (body, sum) = bytes.split_at(bytes.len() - CHECK_LEN);
+    if check(body) != sum {
+        return Err(PairingError::Malformed);
+    }
     let dev_id = u64::from_le_bytes(body[..8].try_into().unwrap());
     let psk: Psk = body[8..8 + PSK_LEN].try_into().unwrap();
-    let name_len = body[8 + PSK_LEN] as usize;
-    let name = body.get(9 + PSK_LEN..9 + PSK_LEN + name_len).ok_or(PairingError::Malformed)?;
+    let name = &body[9 + PSK_LEN..];
+    if body[8 + PSK_LEN] as usize != name.len() || name.len() > MAX_NAME_LEN {
+        return Err(PairingError::Malformed);
+    }
     let name = String::from_utf8(name.to_vec()).map_err(|_| PairingError::Malformed)?;
-    body.fill(0);
+    bytes.fill(0);
     Ok(SharedReceiver { dev_id, psk, name })
 }
 
-pub(crate) fn seal(
-    dev_id: u64,
-    psk: &Psk,
-    name: &str,
-    code: &[u8],
-    salt: &[u8; SALT_LEN],
-    cost: KdfCost,
-) -> Result<String, PairingError> {
-    let name = truncate_utf8(name.trim(), MAX_NAME_LEN);
-    let mut env = Vec::with_capacity(1 + SALT_LEN + 8 + PSK_LEN + 1 + name.len() + TAG_LEN);
-    env.push(VERSION);
-    env.extend_from_slice(salt);
-    let body_at = env.len();
-    env.extend_from_slice(&dev_id.to_le_bytes());
-    env.extend_from_slice(psk);
-    env.push(name.len() as u8);
-    env.extend_from_slice(name.as_bytes());
-    let key = derive(code, salt, cost)?;
-    let tag = ChaCha20Poly1305::new(&key.into())
-        .encrypt_inout_detached(&Nonce::<ChaCha20Poly1305>::default(), AAD, (&mut env[body_at..]).into())
-        .map_err(|_| PairingError::Malformed)?;
-    env.extend_from_slice(&tag);
-    Ok(format!("{PREFIX}{}", crockford_encode(&env)))
+/// `HIDCAST<n>:…` → `n`.
+fn version(text: &str) -> Option<u8> {
+    let (head, _) = text.split_once(':')?;
+    head.strip_prefix(FAMILY)?.parse().ok()
 }
 
-/// Argon2id with one lane and a 32-byte key (also the key backup's KDF).
-pub(crate) fn derive(code: &[u8], salt: &[u8; SALT_LEN], cost: KdfCost) -> Result<[u8; 32], PairingError> {
-    let params = Params::new(cost.m_kib, cost.t, 1, Some(32)).map_err(|e| PairingError::Kdf(e.to_string()))?;
-    let mut key = [0u8; 32];
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(code, salt, &mut key)
-        .map_err(|e| PairingError::Kdf(e.to_string()))?;
-    Ok(key)
-}
-
-fn fill_random(buf: &mut [u8]) -> Result<(), PairingError> {
-    getrandom::fill(buf).map_err(|e| PairingError::Rng(e.to_string()))
+fn check(body: &[u8]) -> [u8; CHECK_LEN] {
+    let mut h = Sha256::new();
+    h.update(CHECK_CONTEXT);
+    h.update(body);
+    let digest = h.finalize();
+    let mut out = [0u8; CHECK_LEN];
+    out.copy_from_slice(&digest[..CHECK_LEN]);
+    out
 }
 
 fn truncate_utf8(s: &str, max: usize) -> &str {
@@ -262,7 +182,6 @@ fn crockford_decode(s: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    const CHEAP: KdfCost = KdfCost { m_kib: 64, t: 1 };
     const PSK: Psk = [0x5A; 32];
 
     #[test]
@@ -276,69 +195,62 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_and_wrong_code() {
-        let qr = seal(0x1122_3344_5566_7788, &PSK, "Bench 1", b"K7QM3XRA", &[7; 16], CHEAP).unwrap();
+    fn roundtrip() {
+        let qr = create_invite(0x1122_3344_5566_7788, &PSK, "  Bench 1 ");
         assert!(qr.starts_with(PREFIX) && is_invite(&qr));
         assert!(qr.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase() || b == b':'), "alphanumeric QR mode");
-        let r = open_with(&qr, "k7qm-3xra", CHEAP).unwrap();
+        let r = open_invite(&format!("  {qr}\n")).unwrap();
         assert_eq!((r.dev_id, r.psk, r.name.as_str()), (0x1122_3344_5566_7788, PSK, "Bench 1"));
-        assert_eq!(open_with(&qr, "K7QM-3XRB", CHEAP).unwrap_err(), PairingError::WrongCode);
+        assert_eq!(open_invite(&qr.to_lowercase().replace("hidcast", "HIDCAST")).unwrap(), r, "case doesn't matter in the payload");
+        assert!(!format!("{r:?}").contains("5a5a"), "no key in a log");
+        // An empty name is fine: the phone asks for one.
+        assert_eq!(open_invite(&create_invite(1, &PSK, "")).unwrap().name, "");
     }
 
     #[test]
-    fn look_alikes_and_bad_codes() {
-        assert_eq!(normalise_code("o1l1 - ioio").unwrap(), "01111010");
-        assert_eq!(normalise_code("K7QM-3XR").unwrap_err(), PairingError::BadCode);
-        assert_eq!(normalise_code("K7QM-3XRAU").unwrap_err(), PairingError::BadCode);
-        assert_eq!(normalise_code("K7QM-3XRU").unwrap_err(), PairingError::BadCode, "U isn't Crockford");
-    }
-
-    #[test]
-    fn tampering_and_garbage() {
-        let qr = seal(1, &PSK, "x", b"00000000", &[1; 16], CHEAP).unwrap();
-        // Flip one character inside the ciphertext.
-        let mut t: Vec<char> = qr.chars().collect();
-        let i = PREFIX.len() + 40;
-        t[i] = if t[i] == 'A' { 'B' } else { 'A' };
-        let t: String = t.into_iter().collect();
-        assert_eq!(open_with(&t, "00000000", CHEAP).unwrap_err(), PairingError::WrongCode);
-        assert_eq!(open_with("https://example.com", "00000000", CHEAP).unwrap_err(), PairingError::NotAnInvite);
-        assert_eq!(open_with("HIDCAST1:!!", "00000000", CHEAP).unwrap_err(), PairingError::Malformed);
-        assert_eq!(open_with("HIDCAST1:", "00000000", CHEAP).unwrap_err(), PairingError::Malformed);
-        let v2 = format!("{PREFIX}{}", crockford_encode(&[2; 90]));
-        assert_eq!(open_with(&v2, "00000000", CHEAP).unwrap_err(), PairingError::UnsupportedVersion(2));
+    fn damage_and_garbage() {
+        let qr = create_invite(1, &PSK, "x");
+        // Any one character changed is caught.
+        for i in PREFIX.len()..qr.len() {
+            let mut t: Vec<char> = qr.chars().collect();
+            t[i] = if t[i] == 'A' { 'B' } else { 'A' };
+            let t: String = t.into_iter().collect();
+            assert_eq!(open_invite(&t).unwrap_err(), PairingError::Malformed, "character {i}");
+        }
+        assert_eq!(open_invite(&qr[..qr.len() - 8]).unwrap_err(), PairingError::Malformed, "cut off");
+        assert_eq!(open_invite("HIDCAST2:!!").unwrap_err(), PairingError::Malformed);
+        assert_eq!(open_invite("HIDCAST2:").unwrap_err(), PairingError::Malformed);
+        for other in ["https://example.com", "", "HIDCAST", "HIDCASTX:00", "WIFI:S:net;;"] {
+            assert_eq!(open_invite(other).unwrap_err(), PairingError::NotAnInvite, "{other:?}");
+            assert!(!is_invite(other), "{other:?}");
+        }
+        // Another version is told apart from a stranger's QR code.
+        assert!(is_invite("HIDCAST1:04H248"));
+        assert_eq!(open_invite("HIDCAST1:04H248").unwrap_err(), PairingError::UnsupportedVersion(1));
+        assert_eq!(open_invite("HIDCAST3:00").unwrap_err(), PairingError::UnsupportedVersion(3));
     }
 
     #[test]
     fn long_names_are_cut_on_a_char_boundary() {
         let name = "Prüfstand ".repeat(5);
-        let qr = seal(9, &PSK, &name, b"ABCDEFGH", &[3; 16], CHEAP).unwrap();
-        let r = open_with(&qr, "ABCDEFGH", CHEAP).unwrap();
+        let qr = create_invite(9, &PSK, &name);
+        let r = open_invite(&qr).unwrap();
         assert!(r.name.len() <= MAX_NAME_LEN && name.starts_with(&r.name), "{:?}", r.name);
+        assert!(qr.len() <= 133, "{}", qr.len());
     }
 
-    /// Fixed vector at the real cost, so the desktop, iOS and any future
-    /// implementation agree byte for byte. Regenerate only on a format change.
+    /// A fixed vector, so the desktop, iOS and any future implementation
+    /// agree byte for byte. Regenerate only on a format change.
     #[test]
-    fn standard_cost_vector() {
-        let qr = seal(0x0102_0304_0506_0708, &[0x11; 32], "Line 3 PLC", b"K7QM3XRA", &[0x22; 16], KdfCost::STANDARD)
-            .unwrap();
-        assert_eq!(qr.len(), PREFIX.len() + ((1 + 16 + 8 + 32 + 1 + 10 + 16usize) * 8).div_ceil(5));
-        assert_eq!(qr, STANDARD_VECTOR, "format changed? update STANDARD_VECTOR and bump VERSION");
-        let r = open_invite(&qr, "K7QM-3XRA").unwrap();
-        assert_eq!(r.name, "Line 3 PLC");
+    fn vector() {
+        let qr = create_invite(0x0102_0304_0506_0708, &[0x11; 32], "Line 3 PLC");
+        assert_eq!(qr.len(), PREFIX.len() + ((8 + 32 + 1 + 10 + 4usize) * 8).div_ceil(5));
+        assert_eq!(qr, VECTOR, "format changed? update VECTOR and the prefix's number");
+        let r = open_invite(VECTOR).unwrap();
+        assert_eq!((r.dev_id, r.psk, r.name.as_str()), (0x0102_0304_0506_0708, [0x11; 32], "Line 3 PLC"));
     }
 
-    /// Checked against an independent implementation (Python argon2-cffi +
-    /// cryptography's ChaCha20Poly1305) when it was generated.
-    const STANDARD_VECTOR: &str = "HIDCAST1:04H248H248H248H248H248H248H3Q5Z9034GQJGJ4V4MC7M7JNM26WPBGPVW57ND7B4GK249FNNFQZCQA6MFPVGZANWB16PFGHDPS227C3W8M1QJ4HT13T78JB87J8GHV995GMR";
-
-    #[test]
-    fn real_invites_differ_and_open() {
-        let a = create_invite(5, &PSK, "Bench").unwrap();
-        let b = create_invite(5, &PSK, "Bench").unwrap();
-        assert_ne!(a.qr_text, b.qr_text);
-        assert_eq!(a.code.len(), 9);
-        assert_eq!(open_invite(&a.qr_text, &a.code).unwrap().dev_id, 5);
-    }
+    /// Checked against an independent implementation (Python's hashlib and
+    /// a hand-written base32) when it was generated.
+    const VECTOR: &str = "HIDCAST2:103GC1840C10248H248H248H248H248H248H248H248H248H248H248H248H248H1966JVK540SJ0M2C8DQQGA75";
 }

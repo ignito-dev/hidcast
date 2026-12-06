@@ -345,15 +345,10 @@ impl HidcastView {
                     self.open_settings(window, cx);
                     self.open_load_backup("HIDCast keys.hidcastkeys".into(), window, cx);
                 }
-                "pair-making" | "pair-qr" | "pair-code" | "pair-failed" => {
+                "pair-qr" => {
                     self.open_settings(window, cx);
                     if let (Some(id), Some(name)) = (self.state.target_dev_id, self.state.target.clone()) {
                         self.open_pair_phone(id, name, window, cx);
-                    }
-                    if which == "pair-code"
-                        && let Some(d) = self.pairing.as_mut()
-                    {
-                        d.code_shown = true;
                     }
                 }
                 // As in use: on top of Settings.
