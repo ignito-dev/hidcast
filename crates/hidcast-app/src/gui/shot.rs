@@ -144,8 +144,7 @@ pub const HERO_STATES: &[&str] = &[
     "send-keys-recent",
 ];
 
-/// Receiver-view states whose body (below the intro's hairline) must sit
-/// at the same y.
+/// Receiver-view states: the header must sit at the same place in each.
 pub const USB_STATES: &[&str] = &["usb-known", "usb-known-update", "usb-flashing", "usb-done", "usb-crash", "usb-new", "usb-unknown", "usb-unknown-button", "usb-boot-other", "usb-boot-known", "usb-adopted"];
 
 /// Receiver-view states: also rendered tall (`<phase>-tall-<tag>.png`) so
@@ -182,12 +181,6 @@ impl Shot<'_> {
         let line = (after..self.h).find(|&y| is_line(y))?;
         let (l0, l1) = (self.w / 20, self.w / 3);
         (line + 2..self.h).find(|&y| (l0..l1).any(|x| self.at(x, y) != bg))
-    }
-    /// The first full-width hairline below the header (the receiver
-    /// view's line under its intro).
-    fn hairline_y(&self, hairline: [u8; 3]) -> Option<usize> {
-        let (x0, x1) = (self.w / 10, self.w * 9 / 10);
-        (self.h / 8..self.h).find(|&y| (x0..x1).all(|x| self.at(x, y) == hairline))
     }
     /// First inked (row, column) of the header text, skipping the frame.
     fn header_ink(&self, bg: [u8; 3], frame: usize) -> Option<(usize, usize)> {
@@ -250,7 +243,7 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
         // (phase, size) -> "Send keys" top / header ink, physical px.
         let mut tops: Vec<Geometry> = Vec::new();
         // (phase, size) -> the receiver view's intro hairline, physical px.
-        let mut usb_lines: Vec<Geometry> = Vec::new();
+                let mut usb_lines: Vec<(String, Option<(usize, usize)>)> = Vec::new();
         for phase in PHASES {
             if only.as_ref().is_some_and(|o| !o.iter().any(|x| x == phase)) {
                 continue;
@@ -299,9 +292,8 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
                 }
                 if USB_STATES.contains(phase) {
                     let im = Shot { w: img.0, h: img.1, px: &img.2 };
-                    let scale = im.w / w as usize;
-                    let frame = (super::app::FRAME as usize) * scale;
-                    usb_lines.push((format!("{phase}{suffix}"), im.hairline_y(hairline), im.header_ink(bg, frame), scale));
+                    let frame = (super::app::FRAME as usize) * (im.w / w as usize);
+                    usb_lines.push((format!("{phase}{suffix}"), im.header_ink(bg, frame)));
                 }
             }
             if crate::controller::banner::is_captured(&state.phase) {
@@ -330,18 +322,12 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
                 }
             }
         }
-        // The receiver view: the body starts at the same y in every state.
+        // The receiver view: the header doesn't move between states (the
+        // body below the picture is as tall as what it has to show).
         for suffix in ["", "-tall"] {
-            let group: Vec<_> = usb_lines.iter().filter(|(n, ..)| n.ends_with("-tall") == (suffix == "-tall")).collect();
-            for (name, y, ink, scale) in &group {
-                let logical = y.map(|t| format!("{:.1}", t as f32 / *scale as f32)).unwrap_or_else(|| "not found".into());
-                eprintln!("geometry {tag}: {name:<20} receiver body line y = {logical} pt, header ink at {ink:?} px");
-            }
-            if let Some((first, y0, ink0, _)) = group.first() {
-                for (name, y, ink, _) in &group[1..] {
-                    if y != y0 || y.is_none() {
-                        problems.push(format!("{tag}: receiver body line in {name} at {y:?}, in {first} at {y0:?}"));
-                    }
+            let group: Vec<_> = usb_lines.iter().filter(|(n, _)| n.ends_with("-tall") == (suffix == "-tall")).collect();
+            if let Some((first, ink0)) = group.first() {
+                for (name, ink) in &group[1..] {
                     if ink != ink0 {
                         problems.push(format!("{tag}: header text in {name} at {ink:?}, in {first} at {ink0:?}"));
                     }
@@ -352,11 +338,7 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
     if !problems.is_empty() {
         anyhow::bail!("the layout moves between states:\n  {}", problems.join("\n  "));
     }
-    eprintln!(
-        "geometry: OK (hero height {} pt, receiver intro {} pt in every state)",
-        super::app::hero::H,
-        super::panel::intro::H
-    );
+    eprintln!("geometry: OK (hero height {} pt in every state)", super::app::hero::H);
     Ok(())
 }
 

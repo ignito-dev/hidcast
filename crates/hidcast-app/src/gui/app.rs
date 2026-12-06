@@ -305,7 +305,17 @@ impl HidcastView {
         if self.reduced_motion {
             return false;
         }
-        self.flow.running() || banner::is_captured(&self.state.phase) || self.state.phase == Phase::Searching
+        // The receiver view's cable moves too.
+        self.flow.running()
+            || banner::is_captured(&self.state.phase)
+            || self.state.phase == Phase::Searching
+            || usb_view::ui_mode(&self.state) == UiMode::LocalReceiver
+    }
+
+    /// For the continuous motions: seconds since the window opened, and
+    /// whether to draw them static.
+    pub(super) fn motion(&self) -> (f32, bool) {
+        (self.started.elapsed().as_secs_f32(), self.reduced_motion)
     }
 }
 
@@ -374,8 +384,9 @@ impl Render for HidcastView {
 // ------------------------------------------------------------------ header ---
 
 impl HidcastView {
-    /// `local`: the receiver view (the app name, settings; no receiver
-    /// picker, signal or identify).
+    /// The logo and wordmark, then what belongs to the receiver: the picker,
+    /// its signal and "identify" (remote view), or "identify" alone for a
+    /// running receiver plugged in here (`local`), then settings.
     fn header(&self, s: &UiState, local: bool, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let cmd = self.cmd.clone();
         // The ones the last search found come first: with many saved, the
@@ -397,7 +408,7 @@ impl HidcastView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child(name))
+                    .child(div().max_w(px(190.)).truncate().font_weight(FontWeight::MEDIUM).child(name))
                     .when(s.target.is_some(), |d| d.child(widgets::dot(if linked { theme::green() } else { p.cap_edge }, 7.))),
             )
             .dropdown_menu(move |mut menu, _, _| {
@@ -441,13 +452,24 @@ impl HidcastView {
         let bars = s.signal_bars();
         let sig_tip = s.signal_tip();
         let cmd = self.cmd.clone();
+        // The same lamp in both views: over Bluetooth, or over USB for a
+        // running receiver plugged in here.
+        let local_running = local && s.local_job.is_none() && s.local_device.as_ref().is_some_and(|d| d.is_running());
         let identify = Button::new("identify")
             .ghost()
             .icon(Icon::empty().path(assets::ICON_IDENTIFY))
             .tooltip("Identify: blink the receiver's light")
             .accessibility_label("Identify receiver")
-            .disabled(!s.link_up)
-            .on_click(move |_, _, _| cmd.send(UiCommand::Identify));
+            .disabled(!local && !s.link_up)
+            .on_click(move |_, _, _| cmd.send(if local { UiCommand::IdentifyLocal } else { UiCommand::Identify }));
+        let brand = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(9.))
+            .pl(px(8.))
+            .child(img(assets::mark(p.dark)).size(px(26.)))
+            .child(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("HIDCast"));
 
         div()
             .flex()
@@ -457,9 +479,9 @@ impl HidcastView {
             .h(px(52.))
             .pl(px(16.))
             .pr(px(12.))
-            .when(local, |d| d.child(div().px(px(12.)).text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("HIDCast")))
-            .when(!local && !s.receivers.is_empty(), |d| d.child(picker))
+            .child(brand)
             .child(div().flex_1())
+            .when(!local && !s.receivers.is_empty(), |d| d.child(picker))
             .when(!local && s.target.is_some(), |d| {
                 d.child(
                     div()
@@ -470,8 +492,8 @@ impl HidcastView {
                         .child(widgets::signal_bars(bars, p))
                         .tooltip(move |window, cx| Tooltip::new(sig_tip.clone()).build(window, cx)),
                 )
-                .child(identify)
             })
+            .when(local_running || (!local && s.target.is_some()), |d| d.child(identify))
             .child(Button::new("settings-btn").ghost().icon(IconName::Settings).tooltip("Settings").accessibility_label("Settings").on_click(cx.listener(
                 |this, _, window, cx| this.open_settings(window, cx),
             )))
@@ -743,7 +765,6 @@ impl HidcastView {
             .flex_col()
             .py(px(20.))
             .child(widgets::heading("Send keys", p))
-            .child(div().mt(px(2.)).text_size(px(size::SMALL)).text_color(p.muted).child(copy::soft_keys_note(s)))
             .child(
                 div()
                     .flex()
@@ -1251,7 +1272,7 @@ pub fn target_settings(cmd: &Cmd, dev_id: u64, s: &UiState) -> TargetSettings {
         cmd: cmd.clone(),
         dev_id,
         os_override: s.os_override,
-        os_note: copy::os_choice_note(s.os_override, s.target_os),
+        os_note: copy::os_choice_note(s.target_os),
         swap: s.swap_setting,
         swap_title: copy::swap_title(s.platform),
         swap_note: copy::swap_note(s),
@@ -1261,24 +1282,16 @@ pub fn target_settings(cmd: &Cmd, dev_id: u64, s: &UiState) -> TargetSettings {
 impl TargetSettings {
     /// A receiver plugged in here (the local panel): only its stored
     /// settings mean anything, since what it detects now is this computer.
+    /// Shown as [`Self::rows`], which have no notes.
     pub fn stored(cmd: &Cmd, dev_id: u64, os_override: Option<TargetOs>, swap: SwapSetting, platform: KeyPlatform) -> Self {
-        let note = match swap {
-            SwapSetting::Auto if platform == KeyPlatform::Mac => "Automatic: on when it controls a Windows or Linux PC.".to_string(),
-            SwapSetting::Auto => "Automatic: on only when a Mac controls a PC.".to_string(),
-            SwapSetting::On => "On.".to_string(),
-            SwapSetting::Off => "Off.".to_string(),
-        };
         TargetSettings {
             cmd: cmd.clone(),
             dev_id,
             os_override,
-            os_note: match os_override {
-                None => "Detected from USB once it is plugged into the target.".into(),
-                Some(o) => format!("Always {}.", copy::os_choice(Some(o))),
-            },
+            os_note: String::new(),
             swap,
             swap_title: copy::swap_title(platform),
-            swap_note: note,
+            swap_note: String::new(),
         }
     }
 
@@ -1312,21 +1325,11 @@ impl TargetSettings {
             })
     }
 
-    /// Label / control rows (the receiver view): `row(label, value)`.
-    pub fn rows(&self, p: &Palette, row: impl Fn(&str, AnyElement) -> Div) -> [Div; 2] {
-        let cell = |g: ButtonGroup, n: String| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(div().flex().child(g))
-                .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(n))
-                .into_any_element()
-        };
-        [
-            row("Target computer", cell(self.os_group(), self.os_note.clone())),
-            row(self.swap_title, cell(self.swap_group(), self.swap_note.clone())),
-        ]
+    /// Label / control rows (the receiver view): `row(label, value)`. The
+    /// choice shown is the whole story there, so no line under it.
+    pub fn rows(&self, row: impl Fn(&str, AnyElement) -> Div) -> [Div; 2] {
+        let cell = |g: ButtonGroup| div().flex().child(g).into_any_element();
+        [row("Target computer", cell(self.os_group())), row(self.swap_title, cell(self.swap_group()))]
     }
 
     pub fn render(&self, p: &Palette) -> Div {
@@ -1340,7 +1343,7 @@ impl TargetSettings {
             .gap(px(6.))
             .child(label("Target computer"))
             .child(div().flex().child(os))
-            .child(note(self.os_note.clone()))
+            .when(!self.os_note.is_empty(), |d| d.child(note(self.os_note.clone())))
             .child(div().h(px(4.)))
             .child(label(self.swap_title))
             .child(div().flex().child(swap))

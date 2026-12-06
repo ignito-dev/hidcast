@@ -271,11 +271,7 @@ impl HidcastView {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(div().flex().items_center().justify_between().gap(px(12.)).child(menu).child(caps))
-            .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(match &current {
-                HotkeyConfig::DoubleTap { .. } => "Press it twice quickly. While in control, do it again for the command keys.",
-                HotkeyConfig::Chord(_) => "Press it once. While in control, press it again for the command keys.",
-            }));
+            .child(div().flex().items_center().justify_between().gap(px(12.)).child(menu).child(caps));
         if let Some(rec) = self.hotkey_rec.clone() {
             let view = cx.entity().downgrade();
             let focused = rec.focus.is_focused(window);
@@ -384,7 +380,6 @@ impl HidcastView {
                     .child(div().child("Backup of your keys"))
                     .child(div().flex().gap(px(8.)).child(save).child(load)),
             )
-            .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(copy::BACKUP_WHAT))
             .when(ks.backup_busy, |d| d.child(div().text_size(px(size::SMALL)).text_color(p.muted).child("Working…")))
             .when_some(ks.backup_result.clone().filter(|_| !ks.backup_busy), |d, r| {
                 d.child(match r {

@@ -538,9 +538,9 @@ pub struct LocalDevice {
     pub board: Option<String>,
     pub serial: Option<String>,
     pub fw: Option<FwInfo>,
-    /// The ID of the key it holds, read in its bootloader (BootKnown,
-    /// BootOther).
-    pub boot_key: Option<u64>,
+    /// What its key page holds, read in its bootloader (an ID for
+    /// BootKnown and BootOther); `Unknown` for a running receiver.
+    pub boot_key: BootKey,
     /// Its name in the key store (Known, BootKnown).
     pub name: Option<String>,
     pub layout: Option<Layout>,
@@ -569,7 +569,10 @@ pub struct LocalDevice {
 
 impl LocalDevice {
     pub fn dev_id(&self) -> Option<u64> {
-        self.fw.as_ref().and_then(|f| f.dev_id).or(self.boot_key)
+        self.fw.as_ref().and_then(|f| f.dev_id).or(match self.boot_key {
+            BootKey::Id(id) => Some(id),
+            BootKey::Blank | BootKey::Unknown => None,
+        })
     }
     pub fn is_running(&self) -> bool {
         matches!(self.kind, LocalKind::Known | LocalKind::UnknownKey | LocalKind::NoKey | LocalKind::Unreadable(_))
@@ -583,12 +586,6 @@ impl LocalDevice {
     /// ([`DEV_FIRMWARE_WARNING`]).
     pub fn bundled_is_dev(&self) -> bool {
         self.bundled.as_ref().is_some_and(|b| b.flavor == Some(Flavor::Dev))
-    }
-    pub fn bundled_text(&self) -> String {
-        match &self.bundled {
-            Some(b) => fw_text(b.version, b.flavor),
-            None => "none in this build".into(),
-        }
     }
     pub fn fw_text(&self) -> Option<String> {
         self.fw.as_ref().map(|f| fw_text(Some(f.version), f.flavor))
@@ -663,7 +660,7 @@ pub fn resolve(
                     board: Some(b.clone()),
                     serial: None,
                     fw: None,
-                    boot_key,
+                    boot_key: *key,
                     name: known.map(|k| k.name.clone()),
                     layout: known.map(|k| k.layout),
                     os_override: known.and_then(|k| k.os_override),
@@ -687,7 +684,7 @@ pub fn resolve(
                     board: None,
                     serial: None,
                     fw: None,
-                    boot_key: None,
+                    boot_key: BootKey::Unknown,
                     name: None,
                     layout: None,
                     os_override: None,
@@ -709,7 +706,7 @@ pub fn resolve(
             board: None,
             serial: serial.clone(),
             fw: None,
-            boot_key: None,
+            boot_key: BootKey::Unknown,
             name: None,
             layout: None,
             os_override: None,
@@ -745,7 +742,7 @@ pub fn resolve(
                 board: Some(i.board.clone()),
                 serial: serial.clone(),
                 fw: Some(i.clone()),
-                boot_key: None,
+                boot_key: BootKey::Unknown,
                 name: known.map(|k| k.name.clone()),
                 layout: known.map(|k| k.layout),
                 os_override: known.and_then(|k| k.os_override),
@@ -782,17 +779,8 @@ pub const BUTTON_TITLE: &str = "Press the receiver's button twice quickly";
 pub const BUTTON_THEN_SET_UP: &str = "That puts it in update mode, and you can set it up here.";
 /// For a receiver from another computer.
 pub const BUTTON_THEN_CHOOSE: &str = "That puts it in update mode. Then you can use it from this computer too, or set it up again.";
-pub const BUTTON_THEN_UPDATE: &str = "That puts it in update mode. Then choose \"Update firmware only\".";
 
 pub const REPLACE_KEY_WARNING: &str = "Any other computer paired with this receiver will stop working with it.";
-
-/// Under the button that keeps the key of a receiver from another computer.
-pub const ADOPT_WHAT: &str =
-    "Keeps its key, so the computers that already use it keep working. The key is copied to this computer and the receiver's firmware is updated.";
-/// The other choice, next to its button.
-pub const NEW_KEY_INSTEAD: &str = "Or give it a new key. Any other computer paired with this receiver will stop working with it.";
-/// Under "Update firmware" for a receiver of this computer in update mode.
-pub const UPDATE_KEEPS_KEY: &str = "Its key stays as it is. To leave update mode without updating, unplug it and plug it in again.";
 
 /// Shown above setup and update when the app's firmware for the board is a
 /// development build (an app built from source, not a release).
@@ -1414,7 +1402,6 @@ mod tests {
         assert!(d.bundled_is_dev());
         assert!(!d.update_recommended);
         assert!(d.can_write());
-        assert_eq!(d.bundled_text(), "0.3.0 (dev)");
         // A dev receiver: the newer dev build is suggested, with the warning.
         let d = resolve(&[running(Some(5), Flavor::Dev, (0, 2, 0))], &rs, None, &dev_app, p).unwrap();
         assert!(d.bundled_is_dev());

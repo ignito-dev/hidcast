@@ -1,22 +1,28 @@
 //! The hero: a route diagram showing where the keyboard and mouse go.
 //!
 //! ```text
-//! Released:  [ This Mac ● ]  - - - - - - - -  [ HIDCast  ]
-//! Captured:  [ This Mac ]  ━━━━━━━━━━━━━━━▶  [■ HIDCast ]   (amber)
-//! Searching: [ This Mac ● ]  - - pulse - -  [ HIDCast  ]     (dashed outline)
-//!                                             Receiver
-//! Local:     [ This Mac ]  ─────────────  [ HIDCast  ]        (receiver view:
-//!                                             Plugged in here   a USB cable)
+//! Released:  [ This Mac ● ]  - - - - (B) - - - -  [ HIDCast  ]
+//! Captured:  [ This Mac ]  ━━━━━━━ (B) ━━━━━━▶  [■ HIDCast ]   (amber)
+//! Searching: [ This Mac ● ]  - - pulse (B) - -  [ HIDCast  ]   (dashed outline)
+//!                                                Searching…
+//! Local:     [ This Mac ]  ━━━━━━ (USB) ━━━━━━  [ HIDCast ]    (receiver view:
+//!                                                            a USB cable)
 //! ```
+//!
+//! The badge on the line says what carries it: the Bluetooth or the USB
+//! symbol (Lucide's icons, like the rest of the app's).
 //!
 //! The one orchestrated motion: the amber line flows toward the target on
 //! capture and retracts on release (`flow` 0 → 1 → 0, driven by the view).
 //! While captured, faint highlights travel along it; while searching, the
-//! dashes pulse slowly. With reduced motion everything is drawn static.
+//! dashes pulse slowly; on the receiver view's cable, soft highlights travel
+//! to the dongle. With reduced motion everything is drawn static.
 
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::assets;
 use super::theme::{self, Palette, size};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,7 +31,7 @@ pub enum RouteMode {
     Released,
     Captured,
     /// The receiver view: a dongle on this computer's USB. No Bluetooth
-    /// route to show, just a short grey "cable".
+    /// route to show: a grey cable with the USB symbol on it.
     Local,
 }
 
@@ -61,16 +67,17 @@ fn node(p: &Palette) -> Div {
         .text_color(p.text)
 }
 
-/// The name (truncated if long) over a small label ("Receiver", or
-/// "Searching…" / "Not found"), so a receiver called "HIDCast" never reads
-/// as the app itself.
+/// The name (truncated if long), over a small label when there is one
+/// ("Searching…", "Not found").
 fn target_text(name: &str, label: &str, sub: Hsla) -> Div {
     div()
         .flex()
         .flex_col()
         .min_w_0()
         .child(div().truncate().line_height(relative(1.15)).child(name.to_string()))
-        .child(div().text_size(px(size::SMALL)).font_weight(FontWeight::NORMAL).line_height(relative(1.2)).text_color(sub).child(label.to_string()))
+        .when(!label.is_empty(), |d| {
+            d.child(div().text_size(px(size::SMALL)).font_weight(FontWeight::NORMAL).line_height(relative(1.2)).text_color(sub).child(label.to_string()))
+        })
 }
 
 /// `label`: the target node's second line; `tip`: its tooltip (why the last
@@ -101,13 +108,42 @@ pub fn route(r: Route, host: &str, target: &str, label: &str, tip: Option<String
         .child(target_node.max_w_full())
         .when_some(tip, |d, tip| d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)));
     let p2 = *p;
-    let line = canvas(|_, _, _| (), move |b, _, window, _| paint_line(b, r, &p2, window))
+    let line = canvas(|_, _, _| (), move |b, _, window, _| paint_line(b, r, &p2, window));
+    // What carries it, on a badge in the middle of the line: the USB symbol
+    // for a dongle plugged in here, Bluetooth otherwise. Amber with the
+    // line while in control, faint while there is no connection.
+    let (icon, edge, ink) = match r.mode {
+        RouteMode::Local => (assets::ICON_USB, p.cap_edge, p.muted),
+        RouteMode::Released => (assets::ICON_BLUETOOTH, p.cap_edge, p.muted),
+        RouteMode::Searching => (assets::ICON_BLUETOOTH, p.hairline, p.muted.opacity(0.6)),
+        RouteMode::Captured => (assets::ICON_BLUETOOTH, theme::amber(), theme::amber()),
+    };
+    let badge = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(BADGE))
+        .rounded_full()
+        .border_1()
+        .border_color(edge)
+        .bg(p.surface)
+        .child(Icon::empty().path(icon).size(px(16.)).text_color(ink));
+    let line = div()
+        .relative()
+        .flex()
         .flex_1()
-        .min_w(px(40.))
-        .when(r.mode == RouteMode::Local, |c| c.max_w(px(96.)))
-        .h(px(NODE_H));
+        .items_center()
+        .justify_center()
+        .min_w(px(64.))
+        .h(px(NODE_H))
+        .child(line.absolute().top_0().left_0().size_full())
+        .child(badge);
     div().flex().items_center().w_full().child(host_node).child(line).child(target_node)
 }
+
+/// The badge's diameter.
+const BADGE: f32 = 30.;
 
 fn seg(window: &mut Window, x0: f32, x1: f32, y: f32, th: f32, color: Hsla) {
     if x1 <= x0 {
@@ -127,10 +163,20 @@ fn paint_line(b: Bounds<Pixels>, r: Route, p: &Palette, window: &mut Window) {
     let tip = x0 + (x1 - x0) * flow;
     let motion = !r.reduced_motion;
 
-    // Plugged in here: a short solid "cable" with a plug at each end.
+    // Plugged in here: a solid cable with a plug at each end. Soft
+    // highlights travel along it to the dongle (the badge in the middle
+    // covers them as they pass).
     if r.mode == RouteMode::Local {
         let (x0, x1) = (x0 - pad, x1 + pad);
         seg(window, x0, x1, y, 2., p.cap_edge);
+        if motion {
+            let (step, len) = (34., 10.);
+            let mut x = x0 + (r.t * 26.) % step - step;
+            while x < x1 {
+                seg(window, x.max(x0), (x + len).min(x1), y, 2., p.muted.opacity(0.55));
+                x += step;
+            }
+        }
         for x in [x0, x1 - 8.] {
             window.paint_quad(fill(Bounds::new(point(px(x), px(y - 4.)), size(px(8.), px(8.))), p.cap_edge).corner_radii(px(2.)));
         }

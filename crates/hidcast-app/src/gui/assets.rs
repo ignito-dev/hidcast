@@ -12,6 +12,10 @@ pub struct HidcastAssets;
 const MARK: &str = include_str!("../../../../assets/icon/hidcast-mark.svg");
 
 pub const ICON_IDENTIFY: &str = "hidcast/lightbulb.svg";
+/// What carries the keyboard and mouse, on the line of the picture: USB for
+/// a dongle plugged in here, Bluetooth for a receiver. Lucide's icons.
+pub const ICON_USB: &str = "icons/usb.svg";
+pub const ICON_BLUETOOTH: &str = "icons/bluetooth.svg";
 
 /// `icons/<name>.svg`, the paths gpui-component's `IconName`s load.
 macro_rules! icons {
@@ -24,6 +28,7 @@ macro_rules! icons {
 /// inputs, menus, dialogs and checkboxes use internally.
 const ICONS: &[(&str, &[u8])] = icons![
     "asterisk",
+    "bluetooth",
     "case-sensitive",
     "check",
     "chevron-down",
@@ -48,6 +53,7 @@ const ICONS: &[(&str, &[u8])] = icons![
     "replace",
     "settings",
     "triangle-alert",
+    "usb",
 ];
 
 /// The logomark for the current appearance (its keycap is `currentColor`,
@@ -98,5 +104,7 @@ mod tests {
             assert!(HidcastAssets.load(&p).unwrap().is_some(), "{p}");
         }
         assert!(HidcastAssets.load(ICON_IDENTIFY).unwrap().is_some());
+        assert!(HidcastAssets.load(ICON_USB).unwrap().is_some());
+        assert!(HidcastAssets.load(ICON_BLUETOOTH).unwrap().is_some());
     }
 }
