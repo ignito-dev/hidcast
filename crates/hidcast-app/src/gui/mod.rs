@@ -33,7 +33,7 @@ use hidcast_capture::{HotkeyConfig, RouterConfig, default_backend};
 use hidcast_link::Layout;
 
 use crate::control::{BleRadio, ConfigMacros, DesktopPermissions, StoreReceivers};
-use crate::controller::local::{self, BootloaderKind, BundledInfo, Detected, FwInfo, LocalJobKind, LocalJobView};
+use crate::controller::local::{self, BootKey, BootloaderKind, BundledInfo, Detected, FwInfo, LocalJobKind, LocalJobView};
 use crate::controller::{
     CaptureView, Controller, ControllerConfig, Deps, KeyBackend, KeyPlatform, KeyStoreView, MacroProgress, MacroView, Phase,
     PermissionProblem, PrefsView, ReceiverInfo, ReceiverView, SwapSetting, TargetOs, UiState, banner, capture_ext, copy, target,
@@ -387,6 +387,7 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
                 location: "/Volumes/NICENANO".into(),
                 board: Some("nicenano".into()),
                 model: Some("nice!nano".into()),
+                key: BootKey::Blank,
             };
             s.local_device = plugged(d, release.clone());
         }
@@ -405,6 +406,23 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
         // receiver's button gets it into update mode.
         "usb-unknown-button" => {
             s.local_device = plugged(running(0x7777_0000_1111_2222, (0, 2, 0), Flavor::Release, ResetInfo::default()), release.clone());
+        }
+        // In update mode, where the key on the board can be read: a
+        // receiver from another computer, and one of this computer's.
+        "usb-boot-other" | "usb-boot-known" => {
+            let id = if phase == "usb-boot-known" { 0x0102_0304_0506_0708 } else { 0x7777_0000_1111_2222 };
+            let d = Detected::Bootloader {
+                kind: BootloaderKind::Uf2,
+                location: "/Volumes/UF2BOOT".into(),
+                board: Some("nicenano".into()),
+                model: Some("nice!nano".into()),
+                key: BootKey::Id(id),
+            };
+            s.local_device = plugged(d, release.clone());
+        }
+        "usb-adopted" => {
+            s.local_device = known((0, 2, 0), Flavor::Release, ResetInfo::default());
+            s.local_job = Some(job(LocalJobKind::Adopt, "", None, Some(Ok(local::ADOPTED.into()))));
         }
         "usb-flashing" => {
             s.local_device = known((0, 1, 0), Flavor::Dev, ResetInfo::default());

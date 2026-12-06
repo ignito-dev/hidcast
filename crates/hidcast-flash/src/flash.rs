@@ -5,7 +5,7 @@
 //! more than one receiver on the same computer, only the caller knows which
 //! one it wrote (see `hidcast-app`'s `controller::local`).
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -124,6 +124,66 @@ impl Uf2Flasher {
             return Err(Error::WrongBootloader(profile.name));
         }
         Ok(Self { drive, profile, family: None, vanish_timeout: Duration::from_secs(30) })
+    }
+}
+
+/// The file a UF2 bootloader shows with the board's flash as it is now.
+pub const CURRENT_UF2_FILE_NAME: &str = "CURRENT.UF2";
+
+/// The key of the board behind the UF2 drive at `root`, read from the
+/// bootloader's `CURRENT.UF2`. `Ok(None)`: its key page holds no HIDCast
+/// key (a blank board, or one that ran something else).
+///
+/// This is what "whoever holds a receiver can read its key" means in
+/// practice: a board in its bootloader shows its whole flash to the
+/// computer it is plugged into. HIDCast uses it to keep a receiver's key
+/// when it is taken to another computer.
+pub fn read_key_page(root: &Path, profile: &BoardProfile) -> Result<Option<KeyPage>> {
+    let path = root.join(CURRENT_UF2_FILE_NAME);
+    let io = |source| Error::Io { path: path.clone(), source };
+    let mut f = std::fs::File::open(&path).map_err(io)?;
+    key_page_in_uf2(&mut f, profile.key_page).map_err(|e| match e {
+        KeyReadError::Io(source) => io(source),
+        KeyReadError::Uf2(e) => e,
+    })
+}
+
+enum KeyReadError {
+    Io(std::io::Error),
+    Uf2(Error),
+}
+
+/// Find the block for `key_page` in a UF2 file and decode it. The
+/// bootloader's file is one block after another from its first address, so
+/// the block is read from where it should be; a file laid out differently
+/// is read whole.
+fn key_page_in_uf2<R: Read + Seek>(f: &mut R, key_page: u32) -> std::result::Result<Option<KeyPage>, KeyReadError> {
+    let decode = |b: &uf2::Block| KeyPage::decode(&b.data).ok();
+    let mut block = [0u8; uf2::BLOCK_SIZE];
+    let mut at = |f: &mut R, index: u64| -> std::result::Result<Option<uf2::Block>, KeyReadError> {
+        f.seek(SeekFrom::Start(index * uf2::BLOCK_SIZE as u64)).map_err(KeyReadError::Io)?;
+        match f.read_exact(&mut block) {
+            Ok(()) => Ok(uf2::read_blocks(&block).ok().and_then(|mut b| b.pop())),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(KeyReadError::Io(e)),
+        }
+    };
+    if let Some(first) = at(f, 0)? {
+        let size = first.data.len() as u32;
+        if size > 0 && key_page >= first.target_addr && (key_page - first.target_addr).is_multiple_of(size) {
+            let index = u64::from((key_page - first.target_addr) / size);
+            if let Some(b) = at(f, index)?.filter(|b| b.target_addr == key_page) {
+                return Ok(decode(&b));
+            }
+        }
+    }
+    let mut all = Vec::new();
+    f.seek(SeekFrom::Start(0)).map_err(KeyReadError::Io)?;
+    f.read_to_end(&mut all).map_err(KeyReadError::Io)?;
+    let blocks = uf2::read_blocks(&all).map_err(KeyReadError::Uf2)?;
+    match blocks.iter().find(|b| b.target_addr == key_page && b.flags & uf2::FLAG_NOT_MAIN_FLASH == 0) {
+        Some(b) => Ok(decode(b)),
+        None => Err(KeyReadError::Uf2(Error::BadUf2(format!("no block for the key page at 0x{key_page:08x}")))),
     }
 }
 
@@ -280,6 +340,39 @@ mod tests {
         let prov = uf2::read(&build_uf2(&fw(), &NICENANO, &Mode::Provision(k.clone()), Some(0x239A_00B3)).unwrap()).unwrap();
         assert_eq!(prov.family_ids, vec![0x239A_00B3]);
         assert_eq!(prov.image.range().unwrap().1, NICENANO.key_page + 4096);
+    }
+
+    /// The key comes out of a file laid out like the bootloader's (every
+    /// block from the first address on), and out of one that isn't.
+    #[test]
+    fn key_page_read_back_from_a_uf2_file() {
+        let k = KeyPage { dev_id: 0x0472_0CD6_5757_A9CA, psk: [9; 32] };
+        let read = |data: &[u8]| key_page_in_uf2(&mut std::io::Cursor::new(data), NICENANO.key_page).map_err(|_| ());
+
+        // Like CURRENT.UF2: the whole flash from 0x1000 to past the key page.
+        let mut flash = FlashImage::new();
+        flash.add(0x1000, &vec![0xFFu8; (NICENANO.key_page - 0x1000) as usize]).unwrap();
+        let whole = |key: Option<&KeyPage>| {
+            let mut img = flash.clone();
+            img.add(NICENANO.key_page, &key.map(|k| k.encode_page()).unwrap_or([0xFF; 4096])).unwrap();
+            img.add(NICENANO.key_page + 4096, &[0x55; 8192]).unwrap();
+            uf2::write(&img, 0x2886_F00F).unwrap()
+        };
+        assert_eq!(read(&whole(Some(&k))), Ok(Some(k.clone())));
+        assert_eq!(read(&whole(None)), Ok(None), "a blank key page");
+
+        // Only the blocks that hold data: the key page is not where a
+        // full dump would have it.
+        let sparse = build_uf2(&fw(), &NICENANO, &Mode::Provision(k.clone()), None).unwrap();
+        assert_eq!(read(&sparse), Ok(Some(k.clone())));
+        // No key page in the file at all, and not a UF2 file.
+        assert_eq!(read(&build_uf2(&fw(), &NICENANO, &Mode::Update, None).unwrap()), Err(()));
+        assert_eq!(read(b"not a uf2 file"), Err(()));
+
+        // Something else's data on the page is not a key.
+        let mut other = flash.clone();
+        other.add(NICENANO.key_page, &[0x12; 4096]).unwrap();
+        assert_eq!(read(&uf2::write(&other, 0x2886_F00F).unwrap()), Ok(None));
     }
 
     #[test]

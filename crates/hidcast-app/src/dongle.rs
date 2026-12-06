@@ -4,7 +4,7 @@
 //! (`flash`, `bootloader`, `info`) and the window.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -14,10 +14,11 @@ use hidcast_flash::flash::{NordicDfuFlasher, Uf2Flasher};
 use hidcast_flash::mgmt::Receiver;
 use hidcast_flash::{FlashImage, Flasher, Mode, Progress};
 use hidcast_proto::board::{self, BoardProfile};
+use hidcast_proto::keypage::KeyPage;
 use hidcast_proto::usb::DeviceInfo;
 
 use crate::controller::local::{
-    self, BootloaderKind, BundledInfo, Detected, Expect, FwInfo, LocalUsb, NoBootloader, RestartError, Restarted, UsbBootloaderError, WriteError,
+    self, BootKey, BootloaderKind, BundledInfo, Detected, Expect, FwInfo, LocalUsb, NoBootloader, RestartError, Restarted, UsbBootloaderError, WriteError,
     WriteMode,
 };
 use crate::firmware;
@@ -63,13 +64,31 @@ impl Target {
                 location: d.root.display().to_string(),
                 board: d.profile.and_then(supported),
                 model: d.info.model.clone(),
+                // Read by whoever needs it ([`boot_key`]): it costs a look
+                // at the drive.
+                key: BootKey::Unknown,
             },
             Target::Dfu(p) => Detected::Bootloader {
                 kind: BootloaderKind::NordicDfu,
                 location: p.port_name.clone(),
                 board: supported(p.profile),
                 model: Some(p.profile.name.to_string()),
+                key: BootKey::Unknown,
             },
+        }
+    }
+}
+
+/// What the board behind a UF2 drive has on its key page. Only the key's ID
+/// leaves this function.
+pub fn boot_key(drive: &Uf2Drive) -> BootKey {
+    let Some(profile) = drive.profile else { return BootKey::Unknown };
+    match hidcast_flash::flash::read_key_page(&drive.root, profile) {
+        Ok(Some(k)) => BootKey::Id(k.dev_id),
+        Ok(None) => BootKey::Blank,
+        Err(e) => {
+            log::debug!("key page of the board at {}: {e}", drive.root.display());
+            BootKey::Unknown
         }
     }
 }
@@ -189,6 +208,9 @@ pub fn fw_info(i: &DeviceInfo) -> FwInfo {
 #[derive(Default)]
 pub struct DesktopUsb {
     info_cache: Mutex<HashMap<String, FwInfo>>,
+    /// What each UF2 drive's board has on its key page, read once when the
+    /// drive shows up (a failed read is tried again at the next poll).
+    boot_keys: Mutex<HashMap<PathBuf, BootKey>>,
 }
 
 fn cache_key(d: &detect::HidcastUsb) -> String {
@@ -229,15 +251,48 @@ impl DesktopUsb {
     }
 
     /// What a receiver reported before a write says nothing about it after.
+    /// The same goes for the key of a board in update mode.
     fn forget_infos(&self) {
         self.cache().clear();
+        self.boot_keys().clear();
+    }
+
+    fn boot_keys(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, BootKey>> {
+        self.boot_keys.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The UF2 drives, each with what its board has on its key page.
+    fn uf2_drives(&self) -> Vec<Detected> {
+        let drives = detect::find_uf2_drives();
+        let mut keys = self.boot_keys();
+        keys.retain(|root, _| drives.iter().any(|d| d.root == *root));
+        drives
+            .into_iter()
+            .map(|d| {
+                let mut found = Target::Uf2(d.clone()).detected();
+                // Only for a board HIDCast would write.
+                if let Detected::Bootloader { board: Some(_), key, .. } = &mut found {
+                    *key = match keys.get(&d.root) {
+                        Some(k) => *k,
+                        None => {
+                            let k = boot_key(&d);
+                            if k != BootKey::Unknown {
+                                keys.insert(d.root.clone(), k);
+                            }
+                            k
+                        }
+                    };
+                }
+                found
+            })
+            .collect()
     }
 }
 
 impl LocalUsb for DesktopUsb {
     fn detect(&self) -> Vec<Detected> {
         let mut v = self.running();
-        v.extend(detect::find_uf2_drives().iter().map(|d| Target::Uf2(d.clone()).detected()));
+        v.extend(self.uf2_drives());
         v.extend(detect::find_dfu_ports().into_iter().map(|p| Target::Dfu(p).detected()));
         v
     }
@@ -295,6 +350,14 @@ impl LocalUsb for DesktopUsb {
         }
     }
 
+    fn read_key(&self, target: &Detected, board: &str) -> Result<Option<KeyPage>, String> {
+        let profile = Self::profile(board)?;
+        match live_target(target, board)? {
+            Target::Uf2(drive) => hidcast_flash::flash::read_key_page(&drive.root, profile).map_err(|e| e.to_string()),
+            Target::Dfu(_) => Err("this board's update mode doesn't show its key".into()),
+        }
+    }
+
     fn wait_running(&self, expect: &Expect, timeout: Duration) -> Result<Restarted, RestartError> {
         self.forget_infos();
         wait_running(expect, timeout)
@@ -346,6 +409,7 @@ mod tests {
             location: dir.display().to_string(),
             board: Some("nicenano".into()),
             model: None,
+            key: BootKey::Unknown,
         };
         let err = |r: Result<Target, String>| r.err().expect("refused");
 

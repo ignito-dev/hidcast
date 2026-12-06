@@ -38,6 +38,22 @@ pub enum BootloaderKind {
     NordicDfu,
 }
 
+/// What a board in its bootloader has on its key page. A UF2 bootloader
+/// shows the board's whole flash to the computer it is plugged into, so
+/// this can be read; only the key's ID is kept here, the key itself is read
+/// when it is needed ([`LocalUsb::read_key`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BootKey {
+    /// Not read: a bootloader that doesn't show it (Nordic DFU), an
+    /// unknown board, or the read failed.
+    #[default]
+    Unknown,
+    /// No HIDCast key: never set up.
+    Blank,
+    /// A key with this ID.
+    Id(u64),
+}
+
 /// One thing found on this computer's USB.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Detected {
@@ -45,7 +61,7 @@ pub enum Detected {
     Running { serial: Option<String>, info: Result<FwInfo, String> },
     /// A bootloader. `board` = the board profile name when recognised;
     /// `location` = drive path or serial port (opaque, for the flasher).
-    Bootloader { kind: BootloaderKind, location: String, board: Option<String>, model: Option<String> },
+    Bootloader { kind: BootloaderKind, location: String, board: Option<String>, model: Option<String>, key: BootKey },
 }
 
 /// The firmware bundled with the app for one board.
@@ -140,6 +156,9 @@ pub trait LocalUsb: Send + Sync + 'static {
     /// Write the bundled firmware for `board` to the bootloader `target`.
     /// `progress` gets 0.0..=1.0.
     fn write(&self, target: &Detected, board: &str, mode: &WriteMode, progress: &mut dyn FnMut(f32)) -> Result<(), WriteError>;
+    /// Read the key of the `board` in the bootloader `target` (UF2 only).
+    /// `Ok(None)`: it has none.
+    fn read_key(&self, target: &Detected, board: &str) -> Result<Option<KeyPage>, String>;
     /// Wait for the receiver that was written to start, and read it. Other
     /// receivers plugged in are not it (see [`look`]).
     fn wait_running(&self, expect: &Expect, timeout: Duration) -> Result<Restarted, RestartError>;
@@ -168,6 +187,9 @@ impl LocalUsb for NoLocalUsb {
     }
     fn write(&self, _: &Detected, _: &str, _: &WriteMode, _: &mut dyn FnMut(f32)) -> Result<(), WriteError> {
         Err(WriteError::NotStarted(NO_USB.into()))
+    }
+    fn read_key(&self, _: &Detected, _: &str) -> Result<Option<KeyPage>, String> {
+        Err(NO_USB.into())
     }
     fn wait_running(&self, _: &Expect, _: Duration) -> Result<Restarted, RestartError> {
         Err(RestartError::NotSeen)
@@ -460,8 +482,13 @@ pub fn wait_restarted(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalKind {
     /// In its bootloader, board recognised: a new or blank dongle, ready to
-    /// set up.
+    /// set up (or one whose key can't be read there).
     New(BootloaderKind),
+    /// In its bootloader, and the key on it is in this computer's key store.
+    BootKnown,
+    /// In its bootloader, with a key this computer doesn't have (set up on
+    /// another computer). Its key can be read and kept ([`LocalJobKind::Adopt`]).
+    BootOther,
     /// In a bootloader, but not a board HIDCast knows.
     UnsupportedBoard,
     /// Running HIDCast, its key is in this computer's key store.
@@ -511,7 +538,10 @@ pub struct LocalDevice {
     pub board: Option<String>,
     pub serial: Option<String>,
     pub fw: Option<FwInfo>,
-    /// Its name in the key store (Known).
+    /// The ID of the key it holds, read in its bootloader (BootKnown,
+    /// BootOther).
+    pub boot_key: Option<u64>,
+    /// Its name in the key store (Known, BootKnown).
     pub name: Option<String>,
     pub layout: Option<Layout>,
     /// Its "Target computer" setting (Known).
@@ -539,7 +569,7 @@ pub struct LocalDevice {
 
 impl LocalDevice {
     pub fn dev_id(&self) -> Option<u64> {
-        self.fw.as_ref().and_then(|f| f.dev_id)
+        self.fw.as_ref().and_then(|f| f.dev_id).or(self.boot_key)
     }
     pub fn is_running(&self) -> bool {
         matches!(self.kind, LocalKind::Known | LocalKind::UnknownKey | LocalKind::NoKey | LocalKind::Unreadable(_))
@@ -616,20 +646,34 @@ pub fn resolve(
     let default_name = default_receiver_name(receivers.iter().map(|r| r.name.as_str()));
     let host = copy::host(platform);
     let mut dev = match d {
-        Detected::Bootloader { kind, board, model, .. } => {
+        Detected::Bootloader { kind, board, model, key, .. } => {
             let label = model.clone().unwrap_or_else(|| "A board".into());
+            let boot_key = match key {
+                BootKey::Id(id) => Some(*id),
+                BootKey::Blank | BootKey::Unknown => None,
+            };
+            let known = boot_key.and_then(|id| receivers.iter().find(|r| r.dev_id == id));
             match board {
                 Some(b) => LocalDevice {
-                    kind: LocalKind::New(*kind),
+                    kind: match (boot_key, known) {
+                        (Some(_), Some(_)) => LocalKind::BootKnown,
+                        (Some(_), None) => LocalKind::BootOther,
+                        (None, _) => LocalKind::New(*kind),
+                    },
                     board: Some(b.clone()),
                     serial: None,
                     fw: None,
-                    name: None,
-                    layout: None,
-                    os_override: None,
-                    swap: Default::default(),
+                    boot_key,
+                    name: known.map(|k| k.name.clone()),
+                    layout: known.map(|k| k.layout),
+                    os_override: known.and_then(|k| k.os_override),
+                    swap: known.map(|k| k.swap).unwrap_or_default(),
                     is_target: false,
-                    summary: format!("{label} is plugged into {host}, ready to be set up."),
+                    summary: match (boot_key, known) {
+                        (Some(_), Some(k)) => format!("{} is plugged into {host}, in update mode.", copy::target_label(&k.name)),
+                        (Some(_), None) => format!("A HIDCast receiver set up on another computer is plugged into {host}, in update mode."),
+                        (None, _) => format!("{label} is plugged into {host}, ready to be set up."),
+                    },
                     bundled: bundled(b),
                     update_recommended: false,
                     update_path: UpdatePath::Ready,
@@ -643,6 +687,7 @@ pub fn resolve(
                     board: None,
                     serial: None,
                     fw: None,
+                    boot_key: None,
                     name: None,
                     layout: None,
                     os_override: None,
@@ -664,6 +709,7 @@ pub fn resolve(
             board: None,
             serial: serial.clone(),
             fw: None,
+            boot_key: None,
             name: None,
             layout: None,
             os_override: None,
@@ -699,6 +745,7 @@ pub fn resolve(
                 board: Some(i.board.clone()),
                 serial: serial.clone(),
                 fw: Some(i.clone()),
+                boot_key: None,
                 name: known.map(|k| k.name.clone()),
                 layout: known.map(|k| k.layout),
                 os_override: known.and_then(|k| k.os_override),
@@ -733,12 +780,19 @@ pub const MANUAL_BOOTLOADER: &str = "Press the receiver's button twice quickly t
 /// what follows from it.
 pub const BUTTON_TITLE: &str = "Press the receiver's button twice quickly";
 pub const BUTTON_THEN_SET_UP: &str = "That puts it in update mode, and you can set it up here.";
+/// For a receiver from another computer.
+pub const BUTTON_THEN_CHOOSE: &str = "That puts it in update mode. Then you can use it from this computer too, or set it up again.";
 pub const BUTTON_THEN_UPDATE: &str = "That puts it in update mode. Then choose \"Update firmware only\".";
 
 pub const REPLACE_KEY_WARNING: &str = "Any other computer paired with this receiver will stop working with it.";
 
-/// Under "Set up again" for a receiver from another computer.
-pub const SET_UP_AGAIN_WARNING: &str = "Setting it up again gives it a new key. Any other computer paired with this receiver will stop working with it.";
+/// Under the button that keeps the key of a receiver from another computer.
+pub const ADOPT_WHAT: &str =
+    "Keeps its key, so the computers that already use it keep working. The key is copied to this computer and the receiver's firmware is updated.";
+/// The other choice, next to its button.
+pub const NEW_KEY_INSTEAD: &str = "Or give it a new key. Any other computer paired with this receiver will stop working with it.";
+/// Under "Update firmware" for a receiver of this computer in update mode.
+pub const UPDATE_KEEPS_KEY: &str = "Its key stays as it is. To leave update mode without updating, unplug it and plug it in again.";
 
 /// Shown above setup and update when the app's firmware for the board is a
 /// development build (an app built from source, not a release).
@@ -753,6 +807,10 @@ pub enum LocalJobKind {
     SetUp,
     /// Firmware only, key kept.
     Update,
+    /// A receiver set up on another computer, in its bootloader: read its
+    /// key, save it here, then write the firmware and keep the key (which
+    /// also restarts it). Other computers that have the key keep working.
+    Adopt,
 }
 
 /// A setup or update in progress, or its result.
@@ -1106,7 +1164,7 @@ fn verdict(key: Option<u64>, back: Result<Restarted, RestartError>) -> Verdict {
 /// Run a setup or update to the end. Ok = the message for the panel.
 pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
     let name = req.name.trim();
-    if req.kind == LocalJobKind::SetUp && name.is_empty() {
+    if req.kind != LocalJobKind::Update && name.is_empty() {
         return Err("Give the receiver a name.".into());
     }
     // What is plugged in right now: the panel's poll can be over a second
@@ -1129,7 +1187,23 @@ pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
     };
 
     let mut pending = None;
+    let mut adopted = None;
     let mode = match req.kind {
+        LocalJobKind::Adopt => {
+            if is_dfu {
+                return Err("This board's update mode doesn't show its key, so the key can't be kept. Set it up again instead.".into());
+            }
+            ctx.step("Reading the receiver's key…");
+            let (usb, t, b) = (ctx.usb.clone(), target.clone(), req.board.clone());
+            let k = blocking(move || usb.read_key(&t, &b))
+                .await?
+                .map_err(|e| format!("The receiver's key couldn't be read: {e}"))?
+                .ok_or("This receiver has no key yet. Set it up instead.")?;
+            adopted = Some(Adopted::save(&*ctx.store, &k, name, req.layout, &req.board)?);
+            // The key page is left alone: the firmware is written so the
+            // receiver is current, and restarts.
+            WriteMode::Update
+        }
         LocalJobKind::Update if is_dfu => {
             // The DFU bootloader erases the key page: re-send the known key.
             let o = req.old.as_ref().ok_or("A firmware-only update of this board needs its key. Set it up again instead.")?;
@@ -1162,7 +1236,7 @@ pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
         }
     };
     // The key it reports afterwards: the one written, else the one it has.
-    let key = mode.key().map(|k| k.dev_id);
+    let key = mode.key().map(|k| k.dev_id).or(adopted.as_ref().map(|a: &Adopted| a.dev_id));
     let expect = Expect::new(&found, &req.start, key.or(running.and_then(|i| i.dev_id)));
 
     ctx.step(if matches!(mode, WriteMode::KeyOnly(_)) { "Writing the new key…" } else { "Writing firmware…" });
@@ -1183,12 +1257,23 @@ pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
             if let Some(p) = pending.as_mut() {
                 p.discard();
             }
-            return Err(format!("Writing failed: {e}"));
+            return Err(match &adopted {
+                // The key was read from the receiver, so it is good
+                // whatever became of the firmware.
+                Some(a) => format!(
+                    "Its key is saved on this computer as “{}”, but its firmware wasn't updated: {e}. Unplug the receiver and plug it in again to use it.",
+                    a.name
+                ),
+                None => format!("Writing failed: {e}"),
+            });
         }
         Err(WriteError::Interrupted(e)) => {
-            return Err(match pending.as_mut() {
-                Some(p) => format!("Writing failed: {e}. Part of it may have reached the receiver. {}", p.keep()),
-                None => format!("Writing failed: {e}"),
+            return Err(match (pending.as_mut(), &adopted) {
+                (Some(p), _) => format!("Writing failed: {e}. Part of it may have reached the receiver. {}", p.keep()),
+                (None, Some(a)) => {
+                    format!("Writing the firmware failed: {e}. Its key is saved on this computer as “{}”. Update its firmware to finish.", a.name)
+                }
+                (None, None) => format!("Writing failed: {e}"),
             });
         }
     }
@@ -1197,19 +1282,71 @@ pub async fn run_job(ctx: JobCtx, req: JobRequest) -> Result<String, String> {
     let usb = ctx.usb.clone();
     let t = req.restart_timeout;
     let back = blocking(move || usb.wait_running(&expect, t)).await.unwrap_or_else(|e| Err(RestartError::Unreadable(e)));
-    match (verdict(key, back), pending.as_mut()) {
-        (Verdict::Verified(_), Some(p)) => {
+    match (verdict(key, back), pending.as_mut(), &adopted) {
+        (Verdict::Verified(_), Some(p), _) => {
             p.commit();
             Ok("Done. Unplug it and plug it into the computer you want to control.".into())
         }
-        (Verdict::Verified(i), None) => Ok(format!("Updated to {}.", fw_text(Some(i.version), i.flavor))),
-        (Verdict::NotApplied, Some(p)) => {
+        (Verdict::Verified(_), None, Some(_)) => Ok(ADOPTED.into()),
+        (Verdict::Verified(i), None, None) => Ok(format!("Updated to {}.", fw_text(Some(i.version), i.flavor))),
+        (Verdict::NotApplied, Some(p), _) => {
             p.discard();
             Err("The receiver restarted without the new key. Try again.".into())
         }
-        (Verdict::NotApplied, None) => Err("The receiver restarted without its key. Set it up again.".into()),
-        (Verdict::Unknown(why), Some(p)) => Err(format!("{why} {}", p.keep())),
-        (Verdict::Unknown(why), None) => Err(why),
+        (Verdict::NotApplied, None, Some(a)) => {
+            a.undo(&*ctx.store);
+            Err("The receiver restarted with another key than the one read from it, so that key wasn't kept. Try again.".into())
+        }
+        (Verdict::NotApplied, None, None) => Err("The receiver restarted without its key. Set it up again.".into()),
+        (Verdict::Unknown(why), Some(p), _) => Err(format!("{why} {}", p.keep())),
+        (Verdict::Unknown(why), None, Some(a)) => Err(format!("{why} Its key is saved on this computer as “{}”.", a.name)),
+        (Verdict::Unknown(why), None, None) => Err(why),
+    }
+}
+
+/// What a finished [`LocalJobKind::Adopt`] says.
+pub const ADOPTED: &str = "Done. Its key is saved on this computer, and the computers that already use it keep working.";
+
+/// The key of a receiver from another computer, read from it and saved here.
+struct Adopted {
+    dev_id: u64,
+    /// The name it is saved under.
+    name: String,
+    /// This job added it (it wasn't saved here already).
+    added: bool,
+}
+
+impl Adopted {
+    /// Save `k`, the key read from a `board` receiver, under `name`. A key
+    /// that is saved here already is left as it is.
+    fn save(store: &dyn ReceiverSource, k: &KeyPage, name: &str, layout: Layout, board: &str) -> Result<Self, String> {
+        let saved = store.list().map_err(|e| format!("Could not read the saved receivers: {e}"))?;
+        match saved.iter().find(|r| r.dev_id == k.dev_id) {
+            Some(r) if r.psk == k.psk => Ok(Adopted { dev_id: k.dev_id, name: r.name.clone(), added: false }),
+            Some(r) => Err(format!(
+                "This computer has another key saved for this receiver, as “{}”. Forget that one first (Settings, Receivers and keys, Manage…), then try again.",
+                r.name
+            )),
+            None => {
+                let rx = ReceiverInfo { dev_id: k.dev_id, psk: k.psk, name: name.to_string(), layout, ..Default::default() };
+                store.add(&rx, board).map_err(|e| format!("Could not save the key: {e}"))?;
+                let a = Adopted { dev_id: k.dev_id, name: rx.name.clone(), added: true };
+                if let Err(e) = save_prefs(store, &rx) {
+                    a.undo(store);
+                    return Err(format!("Could not save the key: {e}"));
+                }
+                Ok(a)
+            }
+        }
+    }
+
+    /// Remove the key again, if this job added it.
+    fn undo(&self, store: &dyn ReceiverSource) {
+        if self.added
+            && let Err(e) = store.forget(self.dev_id)
+        {
+            log::warn!("could not remove the key {:016x}: {e}", self.dev_id);
+        }
     }
 }
 
@@ -1283,7 +1420,7 @@ mod tests {
         assert!(d.bundled_is_dev());
         assert!(d.update_recommended);
         // A new dongle is warned about too.
-        let boot = Detected::Bootloader { kind: BootloaderKind::Uf2, location: "/media/NICENANO".into(), board: Some("nicenano".into()), model: None };
+        let boot = Detected::Bootloader { kind: BootloaderKind::Uf2, location: "/media/NICENANO".into(), board: Some("nicenano".into()), model: None, key: BootKey::Unknown };
         assert!(resolve(&[boot], &rs, None, &dev_app, p).unwrap().bundled_is_dev());
         // A release app: no warning. No firmware for the board: none either.
         assert!(!resolve(&[running(Some(5), Flavor::Dev, (0, 2, 0))], &rs, None, &bundled, p).unwrap().bundled_is_dev());
@@ -1338,14 +1475,26 @@ mod tests {
         let d = resolve(&[running(None, Flavor::Dev, (0, 2, 0))], &rs, None, &bundled, p).unwrap();
         assert_eq!(d.kind, LocalKind::NoKey);
 
-        let boot = Detected::Bootloader { kind: BootloaderKind::Uf2, location: "/Volumes/NICENANO".into(), board: Some("nicenano".into()), model: Some("nice!nano".into()) };
+        let boot = Detected::Bootloader { kind: BootloaderKind::Uf2, location: "/Volumes/NICENANO".into(), board: Some("nicenano".into()), model: Some("nice!nano".into()), key: BootKey::Unknown };
         let d = resolve(std::slice::from_ref(&boot), &rs, None, &bundled, p).unwrap();
         assert_eq!(d.kind, LocalKind::New(BootloaderKind::Uf2));
         assert!(d.can_write());
         let d = resolve(std::slice::from_ref(&boot), &rs, None, &|_| None, p).unwrap();
         assert!(!d.can_write(), "no bundled firmware");
 
-        let other = Detected::Bootloader { kind: BootloaderKind::Uf2, location: "/Volumes/X".into(), board: None, model: None };
+        // In update mode the key on the board can be read: whose it is
+        // decides what is offered.
+        let boot_with = |key| Detected::Bootloader { kind: BootloaderKind::Uf2, location: "/Volumes/X".into(), board: Some("nicenano".into()), model: None, key };
+        let d = resolve(&[boot_with(BootKey::Blank)], &rs, None, &bundled, p).unwrap();
+        assert_eq!((d.kind.clone(), d.dev_id()), (LocalKind::New(BootloaderKind::Uf2), None));
+        let d = resolve(&[boot_with(BootKey::Id(5))], &rs, None, &bundled, p).unwrap();
+        assert_eq!((d.kind.clone(), d.dev_id(), d.name.as_deref()), (LocalKind::BootKnown, Some(5), Some("HIDCast")));
+        assert!(!d.is_running() && d.can_write());
+        let d = resolve(&[boot_with(BootKey::Id(9))], &rs, None, &bundled, p).unwrap();
+        assert_eq!((d.kind.clone(), d.dev_id(), d.name.as_deref()), (LocalKind::BootOther, Some(9), None));
+        assert!(d.summary.contains("set up on another computer"), "{}", d.summary);
+
+        let other = Detected::Bootloader { kind: BootloaderKind::Uf2, location: "/Volumes/X".into(), board: None, model: None, key: BootKey::Unknown };
         let d = resolve(std::slice::from_ref(&other), &rs, None, &bundled, p).unwrap();
         assert_eq!(d.kind, LocalKind::UnsupportedBoard);
 
@@ -1395,10 +1544,10 @@ mod tests {
         Detected::Running { serial: Some(serial.into()), info: Err("stalled".into()) }
     }
     fn uf2(location: &str, board: Option<&str>) -> Detected {
-        Detected::Bootloader { kind: BootloaderKind::Uf2, location: location.into(), board: board.map(str::to_owned), model: None }
+        Detected::Bootloader { kind: BootloaderKind::Uf2, location: location.into(), board: board.map(str::to_owned), model: None, key: BootKey::Unknown }
     }
     fn dfu(location: &str) -> Detected {
-        Detected::Bootloader { kind: BootloaderKind::NordicDfu, location: location.into(), board: Some("pca10059".into()), model: None }
+        Detected::Bootloader { kind: BootloaderKind::NordicDfu, location: location.into(), board: Some("pca10059".into()), model: None, key: BootKey::Unknown }
     }
 
     #[test]

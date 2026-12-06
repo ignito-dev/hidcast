@@ -694,8 +694,9 @@ fn user_release_keeps_panel_macro_running() {
 
 // ------------------------------------------------------ local receiver ---
 
+use hidcast_proto::keypage::KeyPage;
 use hidcast_proto::usb::{Flavor, ResetInfo};
-use local::{BundledInfo, Detected, Expect, FwInfo, LocalKind, NoBootloader, RestartError, Restarted, UsbBootloaderError, WriteError, WriteMode};
+use local::{BootKey, BundledInfo, Detected, Expect, FwInfo, LocalKind, NoBootloader, RestartError, Restarted, UsbBootloaderError, WriteError, WriteMode};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The key store in memory.
@@ -856,6 +857,11 @@ impl FakeUsb {
                 location: "/fake".into(),
                 board: self.boot_board.lock().unwrap().clone(),
                 model: None,
+                // A UF2 bootloader shows what is on the key page.
+                key: match *self.board_dev_id.lock().unwrap() {
+                    Some(id) => BootKey::Id(id),
+                    None => BootKey::Blank,
+                },
             }),
         }
     }
@@ -900,7 +906,7 @@ fn other_running(serial: &str, dev_id: Option<u64>, version: (u8, u8, u8)) -> De
 
 /// Another board in its bootloader (not the fake board).
 fn other_bootloader(location: &str, board: Option<&str>) -> Detected {
-    Detected::Bootloader { kind: local::BootloaderKind::Uf2, location: location.into(), board: board.map(str::to_owned), model: None }
+    Detected::Bootloader { kind: local::BootloaderKind::Uf2, location: location.into(), board: board.map(str::to_owned), model: None, key: BootKey::Unknown }
 }
 
 impl LocalUsb for FakeUsb {
@@ -961,6 +967,13 @@ impl LocalUsb for FakeUsb {
         progress(1.);
         Ok(())
     }
+    fn read_key(&self, target: &Detected, _: &str) -> Result<Option<KeyPage>, String> {
+        self.log("read-key");
+        if !self.board().as_ref().is_some_and(|b| local::same_device(b, target)) {
+            return Err("not this board".into());
+        }
+        Ok(self.board_dev_id.lock().unwrap().map(|dev_id| KeyPage { dev_id, psk: BOARD_PSK }))
+    }
     fn wait_running(&self, expect: &Expect, timeout: Duration) -> Result<Restarted, RestartError> {
         self.log("wait-running");
         local::wait_restarted(|| self.detect(), expect, timeout, FAKE_POLL)
@@ -968,6 +981,8 @@ impl LocalUsb for FakeUsb {
 }
 
 const OTHER: u64 = 0x5555_0000_0000_0001;
+/// The key the fake board has, as its update mode shows it.
+const BOARD_PSK: [u8; 32] = [0x77; 32];
 
 fn local_rig(store: Arc<MemStore>, usb: Arc<FakeUsb>) -> Rig {
     rig_full(Arc::new(Granted), vec![], |_| {}, store, usb)
@@ -1046,6 +1061,91 @@ fn set_up_new_dongle_stores_key_first() {
     assert_eq!(*usb.board_dev_id.lock().unwrap(), Some(new.dev_id), "the stored key is the one written");
     r.h.send(UiCommand::DismissLocalJob);
     wait(&r.h, "dismissed", |s| s.local_job.is_none());
+}
+
+/// A receiver from another computer, in update mode: its key is read and
+/// saved here, the firmware is written without touching the key, and it
+/// becomes the receiver to use.
+#[test]
+fn adopt_keeps_the_key_of_a_receiver_from_another_computer() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    *usb.board_dev_id.lock().unwrap() = Some(OTHER);
+    usb.plug_bootloader();
+    let r = local_rig(store.clone(), usb.clone());
+    let s = wait(&r.h, "from another computer", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::BootOther));
+    assert_eq!(s.local_device.unwrap().default_name, "HIDCast");
+    r.h.send(UiCommand::AdoptLocal { name: "Den".into(), layout: Layout::EnGb });
+    assert_eq!(job_done(&r).as_deref(), Ok(local::ADOPTED));
+    assert_eq!(usb.calls(), ["read-key", "write-update", "wait-running"]);
+    let saved = store.get("Den").expect("key saved");
+    assert_eq!((saved.dev_id, saved.psk, saved.layout), (OTHER, BOARD_PSK, Layout::EnGb));
+    assert_eq!(*usb.board_dev_id.lock().unwrap(), Some(OTHER), "the receiver keeps its key");
+    assert_eq!(store.get("bench-1").map(|k| (k.dev_id, k.psk)), Some((ID, PSK)), "the others are untouched");
+    wait(&r.h, "Den selected", |s| s.target.as_deref() == Some("Den"));
+}
+
+/// One of this computer's receivers in update mode is recognised by the
+/// key on it, and updated without a new one.
+#[test]
+fn own_receiver_in_update_mode_is_recognised() {
+    let store = MemStore::with(vec![bench1()]);
+    let usb = FakeUsb::new();
+    *usb.board_dev_id.lock().unwrap() = Some(ID);
+    usb.plug_bootloader();
+    let r = local_rig(store.clone(), usb.clone());
+    let s = wait(&r.h, "bench-1 in update mode", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::BootKnown));
+    assert_eq!(s.local_device.unwrap().name.as_deref(), Some("bench-1"));
+    r.h.send(UiCommand::UpdateLocal);
+    assert_eq!(job_done(&r).as_deref(), Ok("Updated to 0.2.0 (release)."));
+    assert_eq!(usb.calls(), ["write-update", "wait-running"]);
+    assert_only_bench1(&store);
+}
+
+#[test]
+fn adopt_saves_nothing_it_should_not() {
+    let den = || ReceiverInfo { dev_id: OTHER, psk: BOARD_PSK, name: "Den".into(), ..Default::default() };
+    let board = |id: Option<u64>| {
+        let usb = FakeUsb::new();
+        *usb.board_dev_id.lock().unwrap() = id;
+        usb.plug_bootloader();
+        usb
+    };
+
+    // A board with no key: nothing to keep, nothing written.
+    let (store, usb) = (MemStore::with(vec![bench1()]), board(None));
+    let e = run_job(&usb, &store, job_request(&usb, LocalJobKind::Adopt, None, "Den")).unwrap_err();
+    assert_eq!(e, "This receiver has no key yet. Set it up instead.");
+    assert_eq!(usb.calls(), ["read-key"]);
+    assert_only_bench1(&store);
+
+    // Its key is saved here already: it stays as it is, and the receiver
+    // is updated.
+    let (store, usb) = (MemStore::with(vec![bench1(), den()]), board(Some(OTHER)));
+    assert_eq!(run_job(&usb, &store, job_request(&usb, LocalJobKind::Adopt, None, "Another name")).as_deref(), Ok(local::ADOPTED));
+    assert_eq!(store.names(), ["bench-1", "Den"]);
+
+    // Another key is saved here under its ID: neither is touched.
+    let stale = ReceiverInfo { psk: [0x11; 32], ..den() };
+    let (store, usb) = (MemStore::with(vec![stale]), board(Some(OTHER)));
+    let e = run_job(&usb, &store, job_request(&usb, LocalJobKind::Adopt, None, "Den 2")).unwrap_err();
+    assert!(e.starts_with("This computer has another key saved for this receiver, as “Den”."), "{e}");
+    assert_eq!(usb.calls(), ["read-key"]);
+    assert_eq!(store.get("Den").map(|k| k.psk), Some([0x11; 32]));
+
+    // The firmware write never starts: the key was read from the receiver,
+    // so it is good and stays.
+    let (store, usb) = (MemStore::with(vec![bench1()]), board(Some(OTHER)));
+    usb.fail_writes(WriteError::NotStarted("the drive is gone".into()));
+    let e = run_job(&usb, &store, job_request(&usb, LocalJobKind::Adopt, None, "Den")).unwrap_err();
+    assert!(e.starts_with("Its key is saved on this computer as “Den”, but its firmware wasn't updated: the drive is gone."), "{e}");
+    assert_eq!(store.get("Den").map(|k| (k.dev_id, k.psk)), Some((OTHER, BOARD_PSK)));
+
+    // No name: asked for before anything is read.
+    let (store, usb) = (MemStore::with(vec![bench1()]), board(Some(OTHER)));
+    let e = run_job(&usb, &store, job_request(&usb, LocalJobKind::Adopt, None, "  ")).unwrap_err();
+    assert_eq!(e, "Give the receiver a name.");
+    assert!(usb.calls().is_empty());
 }
 
 /// Setting up a dongle while another receiver is selected switches to the
