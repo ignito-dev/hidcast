@@ -740,7 +740,8 @@ impl HidcastView {
                     .items_start()
                     .gap(px(8.))
                     .child(div().pt(px(1.)).child(Icon::new(IconName::CircleAlert).size(px(15.)).text_color(theme::red())))
-                    .child(div().flex_1().text_color(p.text).child(text))
+                    // `min_w_0`: a long line wraps instead of running out of the window.
+                    .child(div().flex_1().min_w_0().text_color(p.text).child(text))
                     .when(dismiss, |d| {
                         d.child(
                             Button::new(("dismiss", i))
