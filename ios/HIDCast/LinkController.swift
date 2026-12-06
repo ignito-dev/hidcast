@@ -119,6 +119,9 @@ final class LinkController: NSObject, @unchecked Sendable {
     /// The control screen is up: the receiver's light shows it. Outlives a
     /// driver (one is made per connection).
     private var controlling = false
+    /// The user's pointer speed, as a factor on the default.
+    private var pointerSpeed: Float = 1
+    private var targetOs: TargetOs = .unknown
     /// What the receiver said in this session.
     private var status: DeviceStatus?
     private var canWake = false
@@ -163,7 +166,8 @@ final class LinkController: NSObject, @unchecked Sendable {
             self.wanted = true
             self.driver?.setControlling(on: self.controlling)
             if let driver = self.driver {
-                self.trackpad = HidcastTrackpad(driver: driver, settings: trackpadDefaults(os: .unknown))
+                self.targetOs = .unknown
+                self.trackpad = HidcastTrackpad(driver: driver, settings: self.trackpadSettings())
             }
             if let central = self.central {
                 self.attempt(central)
@@ -213,6 +217,20 @@ final class LinkController: NSObject, @unchecked Sendable {
 
     /// The control screen came up or went away. The receiver's light is
     /// blue while it is up.
+    /// The user's pointer speed: 1 is the default, 2 moves twice as far.
+    func setPointerSpeed(_ factor: Float) {
+        queue.async {
+            self.pointerSpeed = factor
+            self.trackpad?.setSettings(settings: self.trackpadSettings())
+        }
+    }
+
+    private func trackpadSettings() -> TrackpadSettings {
+        var s = trackpadDefaults(os: targetOs)
+        s.pointerSpeed *= pointerSpeed
+        return s
+    }
+
     func setControlling(_ on: Bool) {
         queue.async {
             self.controlling = on
@@ -541,9 +559,10 @@ final class LinkController: NSObject, @unchecked Sendable {
         case let .linkQuality(rssi):
             send(.rssi(rssi))
         case let .targetOs(os):
-            // No trackpad settings of the user's yet: the target's defaults
-            // (a Mac reverses the wheel itself).
-            trackpad?.setSettings(settings: trackpadDefaults(os: os))
+            // The target's defaults (a Mac reverses the wheel itself) at
+            // the user's pointer speed.
+            targetOs = os
+            trackpad?.setSettings(settings: trackpadSettings())
             send(.targetOs(os))
         case let .canWake(on):
             canWake = on

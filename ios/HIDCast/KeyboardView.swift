@@ -147,11 +147,11 @@ struct KeyBar: View {
     private var modifiers: [(String, UInt8)] {
         switch link.os {
         case .macOs, .ios:
-            [("Ctrl", KeyUsage.leftCtrl), ("Option", KeyUsage.leftAlt), ("Cmd", KeyUsage.leftGui), ("Shift", KeyUsage.leftShift)]
+            [("Shift", KeyUsage.leftShift), ("Ctrl", KeyUsage.leftCtrl), ("Option", KeyUsage.leftAlt), ("Cmd", KeyUsage.leftGui)]
         case .linux:
-            [("Ctrl", KeyUsage.leftCtrl), ("Alt", KeyUsage.leftAlt), ("Super", KeyUsage.leftGui), ("Shift", KeyUsage.leftShift)]
+            [("Shift", KeyUsage.leftShift), ("Ctrl", KeyUsage.leftCtrl), ("Alt", KeyUsage.leftAlt), ("Super", KeyUsage.leftGui)]
         default:
-            [("Ctrl", KeyUsage.leftCtrl), ("Alt", KeyUsage.leftAlt), ("Win", KeyUsage.leftGui), ("Shift", KeyUsage.leftShift)]
+            [("Shift", KeyUsage.leftShift), ("Ctrl", KeyUsage.leftCtrl), ("Alt", KeyUsage.leftAlt), ("Win", KeyUsage.leftGui)]
         }
     }
 
