@@ -874,7 +874,7 @@ fn trackpad_gestures_reach_the_target() {
     s.run(100);
     let got = keys_and_mouse(&s.rx.got);
     let dx: i32 = got.iter().map(|m| if let HostMsg::Mouse(r) = m { r.dx as i32 } else { 0 }).sum();
-    assert_eq!(dx, 45, "30 points past the slop at 1.5 counts per point");
+    assert_eq!(dx, 60, "30 points past the slop at 2 counts per point");
     assert!(
         got.iter().all(|m| matches!(m, HostMsg::Mouse(r) if r.dx == 0 || r.buttons == button::LEFT)),
         "every motion report has the button held: {got:?}"

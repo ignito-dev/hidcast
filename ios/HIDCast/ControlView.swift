@@ -69,6 +69,10 @@ struct ControlView: View {
     @State private var gestures = false
     /// The phone's keyboard is up, typing on the target.
     @State private var keyboard = false
+    /// A factor on the default pointer speed, the same for every receiver.
+    @AppStorage("pointerSpeed") private var pointerSpeed = 1.0
+
+    private static let pointerSpeeds: [(String, Double)] = [("Slow", 0.6), ("Normal", 1.0), ("Fast", 1.5), ("Very fast", 2.25)]
 
     var body: some View {
         let layout = store.current(receiver).layout
@@ -109,6 +113,13 @@ struct ControlView: View {
                     Button("Blink the receiver's light", systemImage: "lightbulb") { link.identify() }
                         .disabled(!link.isActive)
                     Button("Trackpad gestures", systemImage: "hand.tap") { gestures = true }
+                    Menu("Pointer speed", systemImage: "cursorarrow.motionlines") {
+                        Picker("Pointer speed", selection: $pointerSpeed) {
+                            ForEach(Self.pointerSpeeds, id: \.1) { name, factor in
+                                Text(name).tag(factor)
+                            }
+                        }
+                    }
                     // What the phone types depends on the layout the target is set to.
                     Menu("Target's keyboard layout", systemImage: "keyboard") {
                         Picker("Target's keyboard layout", selection: Binding(get: { layout }, set: { store.setLayout($0, for: receiver) })) {
@@ -125,10 +136,15 @@ struct ControlView: View {
         }
         .sheet(isPresented: $moreKeys) { MoreKeysSheet() }
         .sheet(isPresented: $gestures) { GesturesSheet() }
+        // A swipe to the right moves the pointer here: it must not go back
+        // to the list and drop the connection. The back button still does.
+        .background { BackSwipeBlocker().frame(width: 0, height: 0) }
+        .onChange(of: pointerSpeed) { _, speed in link.setPointerSpeed(speed) }
         .onAppear {
             if link.receiver != receiver || !link.isRunning {
                 connect()
             }
+            link.setPointerSpeed(pointerSpeed)
             link.setControlling(true)
             #if DEBUG
             if ProcessInfo.processInfo.environment["HIDCAST_OPEN"] == "keyboard" {
@@ -364,10 +380,43 @@ private struct TrackpadSurface: UIViewRepresentable {
             }
         }
 
+        /// A touch that starts on the trackpad stays the trackpad's: no pan
+        /// of a view above it (going back, most of all) takes it over.
+        override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+            !(g is UIPanGestureRecognizer) || g.view === self
+        }
+
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { report(touches, .began) }
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { report(touches, .moved) }
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { report(touches, .ended) }
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { report(touches, .cancelled) }
+    }
+}
+
+/// Turns off going back by a swipe while the screen it is on is shown.
+private struct BackSwipeBlocker: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Blocker { Blocker() }
+    func updateUIViewController(_ c: Blocker, context: Context) {}
+
+    final class Blocker: UIViewController {
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            setBackSwipe(false)
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            setBackSwipe(true)
+        }
+
+        private func setBackSwipe(_ on: Bool) {
+            guard let nav = navigationController else { return }
+            // From the screen's edge, and (iOS 26) from anywhere on it.
+            nav.interactivePopGestureRecognizer?.isEnabled = on
+            if #available(iOS 26.0, *) {
+                nav.interactiveContentPopGestureRecognizer?.isEnabled = on
+            }
+        }
     }
 }
 
