@@ -424,7 +424,6 @@ fn options(view: WeakEntity<HidcastView>, o: TypeOptions, p: &Palette) -> Div {
         .flex_col()
         .gap(px(8.))
         .child(row("Speed", speed.into_any_element()))
-        .child(div().text_size(px(size::SMALL)).text_color(p.muted).child("Slow suits older control panels that miss keys."))
         .child(row("Lines", lines.into_any_element()))
         .child(row("Wait after each line", wait.into_any_element()))
 }

@@ -139,13 +139,13 @@ fn node_os(s: &UiState) -> Option<&'static str> {
     os_node_label(s.effective_os)
 }
 
-/// The receiver node's small second line in the route diagram.
+/// The receiver node's small second line in the route diagram: the target
+/// computer's system once it is known, nothing otherwise (the heading says
+/// what is going on).
 pub fn target_node_label(s: &UiState) -> &'static str {
     match s.phase {
-        Phase::Searching if s.search_long => "Not found",
-        Phase::Searching => "Searching…",
-        Phase::Connecting => "Receiver",
-        _ => node_os(s).unwrap_or("Receiver"),
+        Phase::Searching | Phase::Connecting => "",
+        _ => node_os(s).unwrap_or(""),
     }
 }
 
@@ -155,7 +155,7 @@ pub fn target_node_tip(s: &UiState) -> Option<String> {
     if let Some(d) = s.link_detail.as_ref().filter(|_| !s.link_up) {
         return Some(format!("Last try: {d}"));
     }
-    if target_node_label(s) == "Receiver" || node_os(s).is_none() {
+    if target_node_label(s).is_empty() {
         return None;
     }
     Some(if s.os_override.is_some() { "Set in settings.".into() } else { "Detected from USB. Change in settings.".into() })
@@ -188,16 +188,14 @@ pub fn os_choice(o: Option<TargetOs>) -> &'static str {
     }
 }
 
-/// The line under the "Target computer" choices.
-pub fn os_choice_note(override_os: Option<TargetOs>, detected: Option<TargetOs>) -> String {
-    let det = match detected {
+/// The line under the "Target computer" choices: what the receiver
+/// detected, once it has. Empty until then (the choice shown needs no
+/// explaining).
+pub fn os_choice_note(detected: Option<TargetOs>) -> String {
+    match detected {
         Some(TargetOs::Unknown) => "Detected: not sure, so HIDCast uses the Windows keys.".to_string(),
         Some(o) => format!("Detected: {}.", target::os_name(o)),
-        None => "Detected from USB while connected.".to_string(),
-    };
-    match override_os {
-        None => det,
-        Some(o) => format!("Always {}. {det}", os_choice(Some(o))),
+        None => String::new(),
     }
 }
 
@@ -225,7 +223,9 @@ pub fn swap_note(s: &UiState) -> String {
     }
 }
 
-/// The quiet line under the hero, or `None`.
+/// The line under the hero's heading: only something to do, something
+/// under way, or why control can't be taken. `None` otherwise: the heading
+/// and the picture already say where the keyboard and mouse are.
 pub fn link_line(s: &UiState) -> Option<String> {
     let t = target(s);
     Some(match &s.phase {
@@ -237,12 +237,12 @@ pub fn link_line(s: &UiState) -> Option<String> {
         Phase::Connecting => format!("Connecting to {t}…"),
         // Why Take control is off right now says more than "Connected".
         Phase::Released if s.control_blocked.is_some() => s.control_blocked.clone().unwrap_or_default(),
-        Phase::Released | Phase::AutoReleased { .. } => format!("Connected to {t}."),
+        Phase::Released | Phase::AutoReleased { .. } => return None,
         Phase::Pending => format!("Let go of all keys and mouse buttons to control {t}."),
         Phase::Captured | Phase::CommandLayer if !s.link_up => {
             format!("Bluetooth link lost. Control returns to {} in 2 s unless it reconnects.", host(s.platform))
         }
-        Phase::Captured => format!("Everything you type goes to {t}."),
+        Phase::Captured => return None,
         Phase::CommandLayer => "Command layer: press one key.".into(),
     })
 }
@@ -367,21 +367,7 @@ pub fn overlay_lead(s: &UiState) -> Option<String> {
     }
 }
 
-/// "Send keys" sub-line: which set is shown.
-pub fn soft_keys_note(s: &UiState) -> String {
-    let set = match hidcast_macros::KeySet::for_os(s.effective_os) {
-        hidcast_macros::KeySet::Windows => "Windows keys",
-        hidcast_macros::KeySet::Mac => "Mac keys",
-        hidcast_macros::KeySet::Linux => "Linux keys",
-        hidcast_macros::KeySet::Bios => "BIOS keys",
-    };
-    format!("Sends a key combination once, without taking control. {set}.")
-}
-
 // ------------------------------------------------------------ key backup ---
-
-/// Under "Backup of your keys" in the settings.
-pub const BACKUP_WHAT: &str = "One file with the key of every saved receiver, protected by a password. To keep a copy, or to use your receivers from another computer.";
 
 /// In the dialog that asks for a new backup's password.
 pub const BACKUP_WARNING: &str = "Anyone with the file and the password can control those computers, until each receiver is given a new key. A forgotten password can't be recovered.";
@@ -514,7 +500,7 @@ mod tests {
         s.control_blocked = Some(session_blocked(Away::Locked, p));
         assert_eq!(link_line(&s).unwrap(), "This computer is locked. Unlock it to take control.");
         s.control_blocked = None;
-        assert_eq!(link_line(&s).unwrap(), "Connected to Line 4.");
+        assert_eq!(link_line(&s), None, "connected: the picture says so");
         assert_eq!(
             auto_release_text("released by HIDCast (error or shutdown)", p),
             "HIDCast stopped control (an error, or quitting), so control returned to this computer."
@@ -528,14 +514,14 @@ mod tests {
         s.link_detail = Some("not found".into());
         assert_eq!(input_location(&s), "Looking for the receiver…");
         assert_eq!(link_line(&s), None);
-        assert_eq!(target_node_label(&s), "Searching…");
+        assert_eq!(target_node_label(&s), "");
         assert_eq!(target_node_tip(&s).unwrap(), "Last try: not found");
         s.search_long = true;
         assert_eq!(input_location(&s), "Receiver not found");
         assert_eq!(link_line(&s).unwrap(), "Is it plugged in and nearby?");
-        assert_eq!(target_node_label(&s), "Not found");
+        assert_eq!(target_node_label(&s), "");
         let r = st(Phase::Released, KeyPlatform::Mac);
-        assert_eq!(target_node_label(&r), "Receiver");
+        assert_eq!(target_node_label(&r), "");
         assert_eq!(target_node_tip(&r), None);
     }
 
@@ -551,13 +537,13 @@ mod tests {
         let mut c = st(Phase::Captured, KeyPlatform::Mac);
         c.target = Some("HIDCast".into());
         assert_eq!(input_location(&c), "Keyboard and mouse: HIDCast receiver");
-        assert_eq!(link_line(&c).unwrap(), "Everything you type goes to the HIDCast receiver.");
+        assert_eq!(link_line(&c), None, "the heading says where it goes");
         assert_eq!(window_title(&c), "HIDCast: controlling the HIDCast receiver");
         assert_eq!(overlay_lead(&c).unwrap(), "Controlling the HIDCast receiver. Return control:");
         let mut r = c.clone();
         r.phase = Phase::Released;
         r.target = Some("HIDCast 2".into());
-        assert_eq!(link_line(&r).unwrap(), "Connected to the HIDCast 2 receiver.");
+        assert_eq!(link_line(&r), None);
         assert_eq!(target_label("Line 4"), "Line 4");
         assert_eq!(target_phrase("Line 4"), "Line 4");
     }
@@ -565,7 +551,7 @@ mod tests {
     #[test]
     fn os_labels_and_tips() {
         let mut s = st(Phase::Released, KeyPlatform::Mac);
-        assert_eq!(target_node_label(&s), "Receiver", "unknown / old firmware");
+        assert_eq!(target_node_label(&s), "", "unknown / old firmware");
         assert_eq!(target_node_tip(&s), None);
         for (os, l) in [
             (TargetOs::Windows, "Windows PC"),
@@ -581,7 +567,7 @@ mod tests {
         }
         s.target_os = Some(TargetOs::Unknown);
         s.effective_os = TargetOs::Unknown;
-        assert_eq!(target_node_label(&s), "Receiver");
+        assert_eq!(target_node_label(&s), "");
         s.os_override = Some(TargetOs::Linux);
         s.effective_os = TargetOs::Linux;
         assert_eq!(target_node_label(&s), "Linux PC");
@@ -589,9 +575,9 @@ mod tests {
         // Searching wins over the OS.
         s.phase = Phase::Searching;
         s.link_up = false;
-        assert_eq!(target_node_label(&s), "Searching…");
-        assert_eq!(os_choice_note(None, Some(TargetOs::Windows)), "Detected: Windows.");
-        assert_eq!(os_choice_note(Some(TargetOs::MacOs), None), "Always Mac. Detected from USB while connected.");
+        assert_eq!(target_node_label(&s), "");
+        assert_eq!(os_choice_note(Some(TargetOs::Windows)), "Detected: Windows.");
+        assert_eq!(os_choice_note(None), "", "nothing to say until it is plugged into a target");
     }
 
     #[test]

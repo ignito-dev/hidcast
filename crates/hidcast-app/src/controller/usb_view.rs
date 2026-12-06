@@ -2,8 +2,8 @@
 //! computer, the window manages it instead of showing remote control.
 //! Which screen to show, and its words. UI-agnostic.
 
-use super::local::{LocalJobKind, LocalKind, UpdatePath};
-use super::{UiState, banner, copy};
+use super::local::{LocalJobKind, LocalKind};
+use super::{UiState, banner};
 
 /// Which screen the window shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,101 +30,73 @@ pub fn ui_mode(s: &UiState) -> UiMode {
     }
 }
 
-/// The receiver view's heading and the one sentence under it.
+/// The receiver view's heading, when there is something to say: what the
+/// user is looking at when that isn't one of their receivers, and what a
+/// setup or update is doing. A sentence under it only for something to do
+/// (or not to do) right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsbHeading {
     pub title: String,
     pub sentence: Option<String>,
-    /// The sentence reports a failure (shown in red).
+    /// It reports a failure (shown in red).
     pub problem: bool,
 }
 
 const MOVE_IT: &str = "Unplug it and plug it into the computer you want to control.";
+const KEEP_IT: &str = "Keep it plugged in until this finishes.";
 
-fn h(title: impl Into<String>, sentence: Option<String>) -> UsbHeading {
-    UsbHeading { title: title.into(), sentence, problem: false }
+fn h(title: impl Into<String>, sentence: Option<&str>) -> Option<UsbHeading> {
+    Some(UsbHeading { title: title.into(), sentence: sentence.map(str::to_owned), problem: false })
 }
 
-/// Heading by state: a job first, then what is plugged in.
-pub fn heading(s: &UiState) -> UsbHeading {
-    let host = copy::host(s.platform);
+/// Heading by state: a job first, then what is plugged in. `None` for one
+/// of this computer's receivers, running: its name is in the picture above,
+/// and its settings follow.
+pub fn heading(s: &UiState) -> Option<UsbHeading> {
     if let Some(j) = &s.local_job {
         return match (&j.outcome, j.kind) {
-            (None, LocalJobKind::Update) => h("Updating firmware…", Some("Keep it plugged in until this finishes.".into())),
-            (None, LocalJobKind::SetUp) => h("Setting up…", Some("Keep it plugged in until this finishes.".into())),
-            (None, LocalJobKind::Adopt) => h("Adding it to this computer…", Some("Keep it plugged in until this finishes.".into())),
-            (Some(Ok(_)), LocalJobKind::SetUp | LocalJobKind::Adopt) => h("Done", Some(MOVE_IT.into())),
-            (Some(Ok(_)), LocalJobKind::Update) => h("Ready", Some(MOVE_IT.into())),
-            (Some(Err(e)), kind) => UsbHeading {
+            (None, LocalJobKind::Update) => h("Updating firmware…", Some(KEEP_IT)),
+            (None, LocalJobKind::SetUp) => h("Setting up…", Some(KEEP_IT)),
+            (None, LocalJobKind::Adopt) => h("Adding it to this computer…", Some(KEEP_IT)),
+            (Some(Ok(_)), LocalJobKind::SetUp | LocalJobKind::Adopt) => h("Done", Some(MOVE_IT)),
+            // "Updated to 2.7.0 (release)".
+            (Some(Ok(m)), LocalJobKind::Update) => h(m.trim_end_matches('.'), None),
+            // What went wrong is below, in full.
+            (Some(Err(_)), kind) => Some(UsbHeading {
                 title: if kind == LocalJobKind::Update { "Update didn't finish" } else { "Setup didn't finish" }.into(),
-                sentence: Some(e.clone()),
+                sentence: None,
                 problem: true,
-            },
+            }),
         };
     }
     let Some(d) = &s.local_device else {
         return h("No receiver plugged in", None);
     };
     match &d.kind {
-        LocalKind::New(_) => h("Set up this dongle", Some("It's in update mode, ready for HIDCast. Name it, then set it up.".into())),
-        LocalKind::BootKnown => {
-            let name = d.name.as_deref().map(copy::target_label).unwrap_or_else(|| "Receiver".into());
-            h(name, Some(format!("Set up on {host}, and in update mode now, ready for a firmware update.")))
-        }
-        LocalKind::BootOther => h(
-            "Receiver from another computer",
-            Some(format!("It's in update mode. Use it from {host} too, or set it up again with a new key.")),
-        ),
-        LocalKind::NoKey if d.update_path == UpdatePath::Manual => {
-            h("Set up this dongle", Some("It runs HIDCast but has no key yet. Put it in update mode to set it up.".into()))
-        }
-        LocalKind::NoKey => h("Set up this dongle", Some("It runs HIDCast but has no key yet. Name it, then set it up.".into())),
-        LocalKind::Known => {
-            let name = d.name.as_deref().map(copy::target_label).unwrap_or_else(|| "Receiver".into());
-            if d.update_recommended && d.can_write() {
-                h(name, Some(format!("Firmware {} is ready to install.", d.bundled_text())))
-            } else if d.reset_problem {
-                UsbHeading {
-                    title: name,
-                    sentence: Some("It last restarted after a firmware fault. Please report it; the details are below.".into()),
-                    problem: true,
-                }
-            } else {
-                h(name, Some(format!("Set up on {host}. {MOVE_IT}")))
-            }
-        }
-        LocalKind::UnknownKey if d.update_path == UpdatePath::Manual => h(
-            "Receiver from another computer",
-            Some(format!("It was set up on another computer. To use it from {host}, put it in update mode first.")),
-        ),
-        LocalKind::UnknownKey => h(
-            "Receiver from another computer",
-            Some(format!("It was set up on another computer. Use it from {host} too, or set it up again with a new key.")),
-        ),
-        LocalKind::UnsupportedBoard => h("Board not supported", Some("It's in update mode, but HIDCast has no firmware for this board.".into())),
-        LocalKind::Unreadable(e) => UsbHeading {
+        LocalKind::New(_) | LocalKind::NoKey => h("Set up this dongle", None),
+        LocalKind::Known => None,
+        LocalKind::BootKnown => h("In update mode", None),
+        LocalKind::BootOther | LocalKind::UnknownKey => h("Receiver from another computer", None),
+        LocalKind::UnsupportedBoard => h("Board not supported", Some("HIDCast has no firmware for this board.")),
+        LocalKind::Unreadable(e) => Some(UsbHeading {
             title: "Can't read this receiver".into(),
             sentence: Some(format!("{}. Unplug it and plug it in again.", banner::cap_first(e.trim_end_matches('.')))),
             problem: true,
-        },
+        }),
     }
 }
 
-/// The illustration's dongle node: (name, small label).
-pub fn node(s: &UiState) -> (String, &'static str) {
+/// The name on the picture's dongle.
+pub fn node(s: &UiState) -> String {
     if let Some(d) = &s.local_device {
         return match &d.kind {
-            LocalKind::New(_) => ("New dongle".into(), "In update mode"),
-            LocalKind::BootKnown => (d.name.clone().unwrap_or_else(|| "Receiver".into()), "In update mode"),
-            LocalKind::BootOther => ("Receiver".into(), "In update mode"),
-            LocalKind::UnsupportedBoard => ("Unknown board".into(), "In update mode"),
-            LocalKind::NoKey => ("New dongle".into(), "Plugged in here"),
-            LocalKind::Known => (d.name.clone().unwrap_or_else(|| "Receiver".into()), "Plugged in here"),
-            _ => ("Receiver".into(), "Plugged in here"),
+            LocalKind::New(_) | LocalKind::NoKey => "New dongle".into(),
+            LocalKind::UnsupportedBoard => "Unknown board".into(),
+            LocalKind::Known | LocalKind::BootKnown => d.name.clone().unwrap_or_else(|| "Receiver".into()),
+            _ => "Receiver".into(),
         };
     }
-    let name = s.local_job.as_ref().and_then(|j| j.device.clone()).unwrap_or_else(|| "Receiver".into());
-    (name, "Plugged in here")
+    s.local_job.as_ref().and_then(|j| j.device.clone()).unwrap_or_else(|| "Receiver".into())
 }
 
 pub const WINDOW_TITLE: &str = "HIDCast: receiver on USB";
@@ -132,7 +104,7 @@ pub const WINDOW_TITLE: &str = "HIDCast: receiver on USB";
 #[cfg(test)]
 mod tests {
     use super::super::local::{self, BootKey, BootloaderKind, BundledInfo, Detected, FwInfo, LocalJobView};
-    use super::super::{KeyPlatform, Phase, ReceiverInfo};
+    use super::super::{KeyPlatform, Phase, ReceiverInfo, copy};
     use super::*;
     use hidcast_proto::usb::{Flavor, ResetInfo};
 
@@ -209,12 +181,23 @@ mod tests {
 
     #[test]
     fn headings() {
-        let t = |s: &UiState| heading(s).title;
-        assert_eq!(t(&state(Some(boot()))), "Set up this dongle");
-        assert_eq!(t(&state(Some(Detected::Running {
-            serial: None,
-            info: Ok(FwInfo { dev_id: None, version: (0, 2, 0), flavor: None, board: "nicenano".into(), last_reset: ResetInfo::default() }),
-        }))), "Set up this dongle");
+        let t = |s: &UiState| heading(s).map(|h| h.title);
+        let title = |s: &UiState| t(s).expect("a heading");
+        assert_eq!(title(&state(Some(boot()))), "Set up this dongle");
+        let no_key = |flavor| {
+            state(Some(Detected::Running {
+                serial: None,
+                info: Ok(FwInfo { dev_id: None, version: (0, 2, 0), flavor, board: "nicenano".into(), last_reset: ResetInfo::default() }),
+            }))
+        };
+        assert_eq!(title(&no_key(Some(Flavor::Dev))), "Set up this dongle");
+        assert_eq!(title(&no_key(Some(Flavor::Release))), "Set up this dongle");
+
+        // One of this computer's receivers, running: its name is on the
+        // picture and its settings follow, so no heading, whatever its
+        // firmware or its last restart.
+        assert_eq!(heading(&state(Some(running(2, (0, 2, 0))))), None);
+        assert_eq!(heading(&state(Some(running(2, (0, 1, 0))))), None, "an update is a button");
 
         // In update mode with a key on it: one of ours, or another computer's.
         let boot_with = |id| {
@@ -224,113 +207,51 @@ mod tests {
             }
             state(Some(b))
         };
-        assert_eq!(t(&boot_with(2)), "Bench");
-        assert_eq!(node(&boot_with(2)), ("Bench".into(), "In update mode"));
-        assert_eq!(heading(&boot_with(7)), UsbHeading {
-            title: "Receiver from another computer".into(),
-            sentence: Some("It's in update mode. Use it from this Mac too, or set it up again with a new key.".into()),
-            problem: false,
-        });
-        let mut adopting = boot_with(7);
-        adopting.local_job = Some(job(LocalJobKind::Adopt, None));
-        assert_eq!(t(&adopting), "Adding it to this computer…");
-        adopting.local_job = Some(job(LocalJobKind::Adopt, Some(Ok(local::ADOPTED.into()))));
-        assert_eq!(t(&adopting), "Done");
+        assert_eq!(heading(&boot_with(2)), h("In update mode", None));
+        assert_eq!(node(&boot_with(2)), "Bench");
+        assert_eq!(heading(&boot_with(7)), h("Receiver from another computer", None));
+        assert_eq!(heading(&state(Some(running(9, (0, 2, 0))))), h("Receiver from another computer", None));
 
-        let known = state(Some(running(2, (0, 2, 0))));
-        assert_eq!(heading(&known), UsbHeading {
-            title: "Bench".into(),
-            sentence: Some("Set up on this Mac. Unplug it and plug it into the computer you want to control.".into()),
-            problem: false,
-        });
-        let mut crash = Detected::Running {
-            serial: None,
-            info: Ok(FwInfo {
-                dev_id: Some(2),
-                version: (0, 2, 0),
-                flavor: Some(Flavor::Release),
-                board: "nicenano".into(),
-                last_reset: ResetInfo { resetreas: ResetInfo::DOG, panic: false },
-            }),
-        };
-        let c = heading(&state(Some(crash.clone())));
-        assert!(c.problem);
-        assert!(c.sentence.unwrap().starts_with("It last restarted after a firmware fault."));
-        if let Detected::Running { info: Ok(i), .. } = &mut crash {
-            i.version = (0, 1, 0);
-        }
-        assert!(!heading(&state(Some(crash))).problem, "an update comes first");
-        let upd = state(Some(running(2, (0, 1, 0))));
-        assert_eq!(heading(&upd).sentence.unwrap(), "Firmware 0.2.0 (release) is ready to install.");
-        // An app carrying development firmware doesn't offer it to a
-        // receiver on release firmware.
-        let mut s = state(None);
-        let dev_app = |_: &str| Some(BundledInfo { version: Some((0, 3, 0)), flavor: Some(Flavor::Dev) });
-        s.local_device = local::resolve(&[running(2, (0, 2, 0))], &[rx(2, "Bench")], None, &dev_app, KeyPlatform::Mac);
-        assert_eq!(
-            heading(&s).sentence.unwrap(),
-            "Set up on this Mac. Unplug it and plug it into the computer you want to control."
-        );
-        // A receiver named like the app reads as a receiver.
-        let mut s = state(None);
-        s.local_device = local::resolve(&[running(3, (0, 2, 0))], &[rx(3, "HIDCast 2")], None, &bundled, KeyPlatform::Mac);
-        assert_eq!(t(&s), "HIDCast 2 receiver");
-
-        // Release firmware and no key for it here: only its button gets it
-        // into update mode, and the heading says that comes first.
-        let unknown = state(Some(running(9, (0, 2, 0))));
-        assert_eq!(unknown.local_device.as_ref().unwrap().update_path, local::UpdatePath::Manual);
-        assert_eq!(heading(&unknown), UsbHeading {
-            title: "Receiver from another computer".into(),
-            sentence: Some("It was set up on another computer. To use it from this Mac, put it in update mode first.".into()),
-            problem: false,
-        });
-        // Development firmware takes the request over USB: both choices right away.
-        let mut dev = running(9, (0, 2, 0));
-        if let Detected::Running { info: Ok(i), .. } = &mut dev {
-            i.flavor = Some(Flavor::Dev);
-        }
-        assert_eq!(heading(&state(Some(dev))), UsbHeading {
-            title: "Receiver from another computer".into(),
-            sentence: Some("It was set up on another computer. Use it from this Mac too, or set it up again with a new key.".into()),
-            problem: false,
-        });
-        let no_key = |flavor| {
-            state(Some(Detected::Running {
-                serial: None,
-                info: Ok(FwInfo { dev_id: None, version: (0, 2, 0), flavor, board: "nicenano".into(), last_reset: ResetInfo::default() }),
-            }))
-        };
-        assert_eq!(heading(&no_key(Some(Flavor::Dev))).sentence.unwrap(), "It runs HIDCast but has no key yet. Name it, then set it up.");
-        assert_eq!(
-            heading(&no_key(Some(Flavor::Release))).sentence.unwrap(),
-            "It runs HIDCast but has no key yet. Put it in update mode to set it up."
-        );
-
+        // A setup or update: what it is doing, and the one thing to mind.
         let mut s = state(Some(running(2, (0, 1, 0))));
-        s.local_job = Some(job(LocalJobKind::Update, None));
-        assert_eq!(t(&s), "Updating firmware…");
-        s.local_job = Some(job(LocalJobKind::SetUp, None));
-        assert_eq!(t(&s), "Setting up…");
-        s.local_job = Some(job(LocalJobKind::SetUp, Some(Ok("Done. Unplug it and plug it into the computer you want to control.".into()))));
-        assert_eq!(heading(&s), h("Done", Some("Unplug it and plug it into the computer you want to control.".into())));
+        for (kind, title) in [
+            (LocalJobKind::Update, "Updating firmware…"),
+            (LocalJobKind::SetUp, "Setting up…"),
+            (LocalJobKind::Adopt, "Adding it to this computer…"),
+        ] {
+            s.local_job = Some(job(kind, None));
+            assert_eq!(heading(&s), h(title, Some("Keep it plugged in until this finishes.")));
+        }
+        for kind in [LocalJobKind::SetUp, LocalJobKind::Adopt] {
+            s.local_job = Some(job(kind, Some(Ok(local::ADOPTED.into()))));
+            assert_eq!(heading(&s), h("Done", Some(MOVE_IT)));
+        }
         s.local_job = Some(job(LocalJobKind::Update, Some(Ok("Updated to 0.2.0 (release).".into()))));
-        assert_eq!(t(&s), "Ready");
-        assert_eq!(heading(&s).sentence.unwrap(), MOVE_IT);
+        assert_eq!(heading(&s), h("Updated to 0.2.0 (release)", None));
         s.local_job = Some(job(LocalJobKind::Update, Some(Err("Writing failed: gone".into()))));
-        let e = heading(&s);
-        assert!(e.problem);
-        assert_eq!(e.title, "Update didn't finish");
+        assert_eq!(heading(&s), Some(UsbHeading { title: "Update didn't finish".into(), sentence: None, problem: true }));
+        s.local_job = Some(job(LocalJobKind::Adopt, Some(Err("no".into()))));
+        assert_eq!(title(&s), "Setup didn't finish");
+
+        // Something that can't be used says why.
+        let mut odd = boot();
+        if let Detected::Bootloader { board, .. } = &mut odd {
+            *board = None;
+        }
+        assert_eq!(heading(&state(Some(odd))), h("Board not supported", Some("HIDCast has no firmware for this board.")));
+        let unreadable = heading(&state(Some(Detected::Running { serial: None, info: Err("timed out.".into()) }))).unwrap();
+        assert!(unreadable.problem);
+        assert_eq!(unreadable.sentence.as_deref(), Some("Timed out. Unplug it and plug it in again."));
     }
 
     #[test]
     fn nodes() {
-        assert_eq!(node(&state(Some(boot()))), ("New dongle".into(), "In update mode"));
-        assert_eq!(node(&state(Some(running(2, (0, 2, 0))))), ("Bench".into(), "Plugged in here"));
-        assert_eq!(node(&state(Some(running(9, (0, 2, 0))))), ("Receiver".into(), "Plugged in here"));
+        assert_eq!(node(&state(Some(boot()))), "New dongle");
+        assert_eq!(node(&state(Some(running(2, (0, 2, 0))))), "Bench");
+        assert_eq!(node(&state(Some(running(9, (0, 2, 0))))), "Receiver");
         let mut s = state(None);
         s.local_job = Some(job(LocalJobKind::Update, None));
-        assert_eq!(node(&s).0, "Bench", "remembered while it restarts");
+        assert_eq!(node(&s), "Bench", "remembered while it restarts");
         assert_eq!(copy::window_title(&s), "HIDCast: receiver on USB");
         assert_eq!(copy::window_title(&state(None)), "HIDCast");
     }

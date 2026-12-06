@@ -1,7 +1,10 @@
 //! The "receiver on USB" view: a HIDCast dongle plugged into THIS computer
 //! replaces the remote-control window. Set up a new one, update or manage a
-//! known one, re-key one from another computer, and show a setup / update
-//! in progress. Calm styling, no amber.
+//! known one, keep or replace the key of one from another computer, and
+//! show a setup / update in progress. Calm styling, no amber.
+//!
+//! No captions: a line of text is here only when it names what is plugged
+//! in, or says something to do. A control shows only when it applies.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -14,7 +17,6 @@ use hidcast_link::Layout;
 use super::app::{HidcastView, TargetSettings};
 use super::route::{self, Route, RouteMode};
 use super::theme::{self, Palette, size};
-use super::widgets;
 use crate::controller::local::{self, LocalDevice, LocalJobView, LocalKind, UpdatePath};
 use crate::controller::{UiCommand, UiState, copy, usb_view};
 
@@ -66,61 +68,32 @@ fn callout(title: &'static str, text: impl Into<SharedString>, p: &Palette) -> D
         )
 }
 
-/// The receiver view's fixed intro (px): illustration, heading, sentence.
-/// The same height in every state, so the body never moves.
-pub mod intro {
-    pub const TOP: f32 = 16.;
-    pub const ROUTE: f32 = super::super::route::NODE_H;
-    pub const HEADING_GAP: f32 = 24.;
-    pub const HEADING: f32 = 30.;
-    pub const SENTENCE_GAP: f32 = 4.;
-    /// Two lines.
-    pub const SENTENCE: f32 = 40.;
-    pub const BOTTOM: f32 = 18.;
-    pub const H: f32 = TOP + ROUTE + HEADING_GAP + HEADING + SENTENCE_GAP + SENTENCE + BOTTOM;
-}
-
-/// A small section title over a group of rows.
-fn section(title: &str, p: &Palette) -> Div {
-    div().text_size(px(size::SMALL)).font_weight(FontWeight::SEMIBOLD).text_color(p.muted).child(title.to_string())
-}
+/// Above the picture (px): the same as the remote view's route, so the two
+/// views' pictures sit at the same height.
+const PICTURE_TOP: f32 = super::app::hero::TOP;
 
 impl HidcastView {
-    /// The whole window body while a dongle is plugged into this computer.
+    /// The whole window body while a dongle is plugged into this computer:
+    /// the picture (this computer, the cable, the dongle), a heading when
+    /// there is something to say, then what can be done.
     pub(super) fn usb_view(&mut self, s: &UiState, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let (name, label) = usb_view::node(s);
-        let hd = usb_view::heading(s);
-        let r = Route { mode: RouteMode::Local, flow: 0., t: 0., reduced_motion: true, link_ok: false };
-        let intro = div()
-            .id("usb-intro")
-            .flex()
-            .flex_col()
-            .flex_none()
-            .h(px(intro::H))
-            .overflow_hidden()
-            .pt(px(intro::TOP))
-            .child(div().flex_none().h(px(intro::ROUTE)).child(route::route(r, copy::host_title(s.platform), &name, label, None, p)))
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(intro::HEADING))
-                    .mt(px(intro::HEADING_GAP))
-                    .text_size(px(size::TITLE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(px(intro::HEADING))
-                    .truncate()
-                    .child(hd.title.clone()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(intro::SENTENCE))
-                    .mt(px(intro::SENTENCE_GAP))
-                    .line_height(px(intro::SENTENCE / 2.))
-                    .line_clamp(2)
-                    .text_color(if hd.problem { theme::red() } else { p.muted })
-                    .children(hd.sentence.clone()),
-            );
+        let (t, reduced_motion) = self.motion();
+        let r = Route { mode: RouteMode::Local, flow: 0., t, reduced_motion, link_ok: false };
+        let picture = route::route(r, copy::host_title(s.platform), &usb_view::node(s), "", None, p);
+        let heading = usb_view::heading(s).map(|hd| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(size::TITLE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(relative(1.25))
+                        .child(hd.title),
+                )
+                .when_some(hd.sentence, |d, t| d.child(div().text_color(if hd.problem { theme::red() } else { p.muted }).child(t)))
+        });
         let body: AnyElement = match (&s.local_job, &s.local_device) {
             (Some(j), _) => self.job(j, p).into_any_element(),
             (None, Some(d)) => self.device(d, s, p, window, cx).into_any_element(),
@@ -129,11 +102,13 @@ impl HidcastView {
         div()
             .flex()
             .flex_col()
-            .px(px(28.))
+            .gap(px(24.))
+            .px(px(24.))
+            .pt(px(PICTURE_TOP))
             .pb(px(28.))
-            .child(intro)
-            .child(widgets::hairline(p))
-            .child(div().pt(px(22.)).child(body))
+            .child(div().id("usb-picture").flex_none().h(px(route::NODE_H)).child(picture))
+            .children(heading)
+            .child(body)
     }
 
     fn job(&self, j: &LocalJobView, p: &Palette) -> Div {
@@ -163,14 +138,11 @@ impl HidcastView {
                 );
             }
             Some(r) => {
-                let (icon, color, text) = match r {
-                    Ok(m) => (IconName::CircleCheck, theme::green(), m.trim_start_matches("Done. ").to_string()),
-                    Err(e) => (IconName::CircleAlert, theme::red(), e.clone()),
-                };
-                let text = if r.is_ok() && j.kind == local::LocalJobKind::SetUp { "Its key is saved on this computer.".to_string() } else { text };
-                col = col.child(note(icon, color, text, p)).child(
-                    div().flex().mt(px(6.)).child(Button::new("job-ok").outline().label("OK").on_click(move |_, _, _| cmd.send(UiCommand::DismissLocalJob))),
-                );
+                // A failure in full (the heading only names it).
+                if let Err(e) = r {
+                    col = col.child(note(IconName::CircleAlert, theme::red(), e.clone(), p));
+                }
+                col = col.child(div().flex().child(Button::new("job-ok").outline().label("OK").on_click(move |_, _, _| cmd.send(UiCommand::DismissLocalJob))));
             }
         }
         col
@@ -230,8 +202,8 @@ impl HidcastView {
     }
 
     /// A receiver from another computer: name and layout, then the two
-    /// things to do with it. Keeping its key is the main one; a new key is
-    /// the other, with what it costs said next to it.
+    /// things to do with it. Keeping its key is the main one. Each button
+    /// says what it does; a new key asks before it does it.
     fn adopt_form(&mut self, d: &LocalDevice, host: &str, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = &Palette::get(cx);
         let input = self.name_field(&d.default_name, window, cx);
@@ -245,18 +217,17 @@ impl HidcastView {
         });
         let enabled = d.can_write();
         let (cmd, inp) = (self.cmd.clone(), input.clone());
-        let keep = Button::new("adopt-go").primary().large().min_w(px(180.)).label(format!("Use it on {host} too")).disabled(!enabled).on_click(
+        let keep = Button::new("adopt-go").primary().large().min_w(px(180.)).label(format!("Keep its key and use it on {host}")).disabled(!enabled).on_click(
             move |_, _, cx| {
                 let name = inp.read(cx).value().to_string();
                 cmd.send(UiCommand::AdoptLocal { name, layout });
             },
         );
         let (view, inp) = (cx.entity().downgrade(), input.clone());
-        let again = Button::new("setup-again").outline().small().label("Set up again…").disabled(!enabled).on_click(move |_, window, cx| {
+        let again = Button::new("setup-again").outline().label("Set up again with a new key…").disabled(!enabled).on_click(move |_, window, cx| {
             let name = inp.read(cx).value().to_string();
             let _ = view.update(cx, |v, cx| v.confirm_replace(name, layout, window, cx));
         });
-        let small = |text: &'static str| div().text_size(px(size::SMALL)).text_color(p.muted).child(text);
         div()
             .flex()
             .flex_col()
@@ -264,39 +235,21 @@ impl HidcastView {
             .child(row("Name", div().w(px(220.)).child(Input::new(&input).aria_label("Receiver name")), p))
             .child(row("Target keyboard", div().flex().child(pick), p))
             .child(div().flex().mt(px(10.)).child(keep))
-            .child(small(local::ADOPT_WHAT))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .mt(px(12.))
-                    .pt(px(18.))
-                    .border_t_1()
-                    .border_color(p.hairline)
-                    .child(small(local::NEW_KEY_INSTEAD))
-                    .child(div().flex().child(again)),
-            )
+            .child(div().flex().child(again))
     }
 
     /// One of this computer's receivers, in update mode: update it, or
     /// give it a new key.
-    fn boot_known(&mut self, d: &LocalDevice, p: &Palette, cx: &mut Context<Self>) -> Div {
+    fn boot_known(&mut self, d: &LocalDevice, cx: &mut Context<Self>) -> Div {
         let cmd = self.cmd.clone();
         let update = Button::new("update").primary().large().min_w(px(180.)).label("Update firmware").disabled(!d.can_write()).on_click(move |_, _, _| cmd.send(UiCommand::UpdateLocal));
         let view = cx.entity().downgrade();
         let (name, layout) = (d.name.clone().unwrap_or_default(), d.layout.unwrap_or_default());
-        let replace = Button::new("replace-key").outline().small().label("Replace key…").disabled(!d.can_write()).on_click(move |_, window, cx| {
+        let replace = Button::new("replace-key").outline().label("Replace key…").disabled(!d.can_write()).on_click(move |_, window, cx| {
             let n = name.clone();
             let _ = view.update(cx, |v, cx| v.confirm_replace(n, layout, window, cx));
         });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(div().flex().child(update))
-            .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(local::UPDATE_KEEPS_KEY))
-            .child(div().flex().mt(px(8.)).child(replace))
+        div().flex().flex_col().gap(px(10.)).child(div().flex().child(update)).child(div().flex().child(replace))
     }
 
     fn device(&mut self, d: &LocalDevice, s: &UiState, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -311,41 +264,30 @@ impl HidcastView {
             .when(d.bundled_is_dev(), |c| c.child(note(IconName::TriangleAlert, theme::red(), local::DEV_FIRMWARE_WARNING, p)));
         match &d.kind {
             LocalKind::New(kind) => {
-                col = col
-                    .when(no_fw, |c| c.child(fw_missing()))
-                    .child(self.setup_form(d, "Set up receiver".into(), false, d.can_write(), window, cx))
-                    .child(self.fw_rows(d, p));
-                if *kind == local::BootloaderKind::Uf2 && d.can_write() {
+                col = col.when(no_fw, |c| c.child(fw_missing())).child(self.setup_form(d, "Set up receiver".into(), false, d.can_write(), window, cx));
+                // Its key couldn't be read, so it may be a receiver already:
+                // the way to keep that key stays open.
+                if *kind == local::BootloaderKind::Uf2 && d.boot_key == local::BootKey::Unknown && d.can_write() {
                     let cmd = self.cmd.clone();
-                    col = col.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .pt(px(18.))
-                            .border_t_1()
-                            .border_color(p.hairline)
-                            .child(div().text_size(px(size::SMALL)).text_color(p.muted).child("Already a HIDCast receiver? Update it and keep its key."))
-                            .child(div().flex().child(
-                                Button::new("update-only").outline().small().label("Update firmware only").on_click(move |_, _, _| cmd.send(UiCommand::UpdateLocal)),
-                            )),
-                    );
+                    col = col.child(div().flex().child(
+                        Button::new("update-only").outline().small().label("Update firmware only").on_click(move |_, _, _| cmd.send(UiCommand::UpdateLocal)),
+                    ));
                 }
             }
             LocalKind::Known => col = self.known(col, d, s, p, cx),
             LocalKind::BootKnown => {
-                col = col.when(no_fw, |c| c.child(fw_missing())).child(self.boot_known(d, p, cx)).child(self.fw_rows(d, p));
+                col = col.when(no_fw, |c| c.child(fw_missing())).child(self.boot_known(d, cx));
             }
             LocalKind::BootOther => {
-                col = col.when(no_fw, |c| c.child(fw_missing())).child(self.adopt_form(d, host, window, cx)).child(self.fw_rows(d, p));
+                col = col.when(no_fw, |c| c.child(fw_missing())).child(self.adopt_form(d, host, window, cx));
             }
             LocalKind::UnknownKey | LocalKind::NoKey => {
                 let other = d.kind == LocalKind::UnknownKey;
                 let manual = d.update_path == UpdatePath::Manual;
                 col = col.when(no_fw, |c| c.child(fw_missing()));
-                // The form can't be used until the receiver is in update
-                // mode, and comes back then (`LocalKind::New`): until then
-                // the one thing to do stands alone.
+                // Nothing here works until the receiver is in update mode
+                // (it then shows as `New` or `BootOther`): until then the
+                // one thing to do stands alone.
                 col = if manual {
                     col.child(callout(local::BUTTON_TITLE, if other { local::BUTTON_THEN_CHOOSE } else { local::BUTTON_THEN_SET_UP }, p))
                 } else if other {
@@ -355,11 +297,9 @@ impl HidcastView {
                 } else {
                     col.child(self.setup_form(d, "Set up receiver".into(), false, d.can_write(), window, cx))
                 };
-                col = col.child(self.fw_rows(d, p));
             }
-            LocalKind::UnsupportedBoard | LocalKind::Unreadable(_) => {
-                col = col.child(div().text_color(p.muted).child(d.summary.clone()));
-            }
+            // The heading says it.
+            LocalKind::UnsupportedBoard | LocalKind::Unreadable(_) => {}
         }
         if let Some(c) = &d.conflict {
             // Why the buttons above are off, and what to do about it.
@@ -373,39 +313,24 @@ impl HidcastView {
         col
     }
 
-    /// "Firmware": what runs, what the app bundles, the last restart.
-    fn fw_rows(&self, d: &LocalDevice, p: &Palette) -> Div {
-        let mut rows = div().flex().flex_col().gap(px(6.)).child(section("Firmware", p));
-        if let Some(fw) = d.fw_text() {
-            rows = rows.child(row("On the receiver", fw, p));
-        }
-        rows = rows.child(row(if d.fw.is_some() { "In this app" } else { "To install" }, d.bundled_text(), p));
-        if let Some(r) = d.reset_text() {
-            let v = if d.reset_problem {
-                div().flex().items_center().gap(px(6.)).text_color(theme::red()).child(Icon::new(IconName::TriangleAlert).size(px(14.))).child(r)
-            } else {
-                div().child(r)
-            };
-            rows = rows.child(row("Last restart", v, p));
-        }
-        rows
-    }
-
+    /// One of this computer's receivers, running: its settings. A firmware
+    /// update is offered only when there is one, and its last restart is
+    /// mentioned only when it was a fault.
     fn known(&self, col: Div, d: &LocalDevice, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> Div {
         let name = d.name.clone().unwrap_or_default();
-        let manual = d.update_path == UpdatePath::Manual;
-        let can_update = d.can_write() && !manual;
-        let recommended = d.update_recommended && can_update;
+        let can_update = d.can_write() && d.update_path != UpdatePath::Manual;
         let cmd = self.cmd.clone();
-        let update = Button::new("update").label("Update firmware").disabled(!can_update).on_click(move |_, _, _| cmd.send(UiCommand::UpdateLocal));
-        let update = if recommended { update.primary().large().min_w(px(180.)) } else { update.outline() };
-        let cmd = self.cmd.clone();
-        let identify = Button::new("local-identify")
-            .outline()
-            .when(recommended, |b| b.large())
-            .label("Identify")
-            .tooltip("Blink the receiver's light")
-            .on_click(move |_, _, _| cmd.send(UiCommand::IdentifyLocal));
+        let update = (d.update_recommended && can_update).then(|| {
+            let label = match d.bundled.as_ref().and_then(|b| b.version) {
+                Some((a, b, c)) => format!("Update firmware to {a}.{b}.{c}"),
+                None => "Update firmware".into(),
+            };
+            div().flex().child(Button::new("update").primary().large().min_w(px(180.)).label(label).on_click(move |_, _, _| cmd.send(UiCommand::UpdateLocal)))
+        });
+        let fault = d.reset_problem.then(|| {
+            let what = d.reset_text().map(|r| format!(": {}", r.to_lowercase())).unwrap_or_default();
+            note(IconName::TriangleAlert, theme::red(), format!("It last restarted after a firmware fault{what}. Please report it."), p)
+        });
         let view = cx.entity().downgrade();
         let n2 = name.clone();
         let rename = Button::new("rename").outline().xsmall().label("Rename…").on_click(move |_, window, cx| {
@@ -428,37 +353,20 @@ impl HidcastView {
         });
         let settings = d.dev_id().map(|id| TargetSettings::stored(&self.cmd, id, d.os_override, d.swap, s.platform));
         let name_row = div().flex().items_center().gap(px(6.)).child(div().truncate().min_w_0().child(name.clone())).child(rename);
-        col.when(manual, |c| c.child(callout(local::BUTTON_TITLE, local::BUTTON_THEN_UPDATE, p)))
-            .child(div().flex().flex_wrap().items_center().gap(px(10.)).child(update).child(identify))
-            .child(self.fw_rows(d, p))
+        col.children(update)
+            .children(fault)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
-                    .child(section("Settings", p))
+                    .gap(px(12.))
                     .child(row("Name", name_row, p))
                     .child(row("Target keyboard", div().flex().child(layout), p))
-                    .when_some(settings, |c, t| c.children(t.rows(p, |l, v| row(l, v, p).mt(px(6.))))),
+                    .when_some(settings, |c, t| c.children(t.rows(|l, v| row(l, v, p)))),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .mt(px(6.))
-                    .pt(px(18.))
-                    .border_t_1()
-                    .border_color(p.hairline)
-                    .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(format!(
-                        "Replace key gives it a new key; other computers paired with it stop working. Forget deletes its key from {}.",
-                        copy::host(s.platform)
-                    )))
-                    .child(div().flex().flex_wrap().items_center().gap(px(8.)).child(replace).child(forget)),
-            )
+            .child(div().flex().flex_wrap().items_center().gap(px(8.)).pt(px(22.)).border_t_1().border_color(p.hairline).child(replace).child(forget))
     }
 
-    /// "Replace the key?" with the warning, then SetUpLocal.
     pub(super) fn confirm_replace(&mut self, name: String, layout: Layout, window: &mut Window, cx: &mut Context<Self>) {
         let p = Palette::get(cx);
         let cmd = self.cmd.clone();
