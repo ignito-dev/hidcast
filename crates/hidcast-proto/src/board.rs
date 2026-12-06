@@ -127,7 +127,7 @@ pub const PCA10059: BoardProfile = BoardProfile {
 ///   writes UICR PSELRESET), and from then on the button resets the chip:
 ///   holding it while plugging in no longer reaches the bootloader. Two
 ///   presses do: within 0.5 s (the bootloader's own double reset), or within
-///   the firmware's 3 s update window (firmware 2.5.0).
+///   the firmware's 3 s update window (firmware 0.2.5).
 /// - A 32.768 kHz crystal (Y2) is fitted. On the board tested it runs about
 ///   120 ppm fast, so the firmware's boot check picks the RC oscillator.
 pub const MDK_DONGLE: BoardProfile = BoardProfile {

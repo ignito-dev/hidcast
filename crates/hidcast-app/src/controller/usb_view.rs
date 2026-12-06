@@ -88,7 +88,7 @@ pub fn heading(s: &UiState) -> Option<UsbHeading> {
             (None, LocalJobKind::SetUp) => h("Setting up…", Some(KEEP_IT)),
             (None, LocalJobKind::Adopt) => h("Adding it to this computer…", Some(KEEP_IT)),
             (Some(Ok(_)), LocalJobKind::SetUp | LocalJobKind::Adopt) => ok("Done", Some(MOVE_IT)),
-            // "Updated to 2.7.0 (release)".
+            // "Updated to 0.2.7 (release)".
             (Some(Ok(m)), LocalJobKind::Update) => ok(m.trim_end_matches('.'), None),
             // What went wrong is below, in full.
             (Some(Err(_)), kind) => Some(UsbHeading {

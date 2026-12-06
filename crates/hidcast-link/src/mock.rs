@@ -41,7 +41,7 @@ struct State {
     session_failures: u32,
     target_os: Option<TargetOs>,
     /// `DeviceMsg::Features` bits announced when a session becomes active
-    /// (`None`: firmware before 2.8.0, which announces nothing).
+    /// (`None`: firmware before 0.2.8, which announces nothing).
     features: Option<u8>,
 }
 
@@ -119,7 +119,7 @@ impl MockReceiver {
         s.device.reset();
     }
 
-    /// Behave like firmware 2.8.0 and later: announce these
+    /// Behave like firmware 0.2.8 and later: announce these
     /// `DeviceMsg::Features` bits when a session becomes active (`None`:
     /// like older firmware, announce nothing).
     pub fn set_features(&self, features: Option<u8>) {
