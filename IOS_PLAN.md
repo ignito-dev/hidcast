@@ -237,7 +237,7 @@ Held mouse buttons, sticky modifiers and running jobs show as chips, each with a
 | | Scope | Exit criteria |
 |---|---|---|
 | **M0** ✅ | Feature-gating, `hidcast-core`, `hidcast-ffi`, pairing codec | Desktop is unchanged and tests pass. A loopback test runs the `Driver` against proto's `DeviceEndpoint` (handshake, heartbeat, pacing, chord + SyncAck, type_text, macros, timeouts, rejects, reconnect). A pairing vector checked against an independent Python implementation. `cargo check`/clippy for iOS pass on Linux; the CI `ios-core` job builds the XCFramework and compiles the Swift package on macOS. |
-| **M1** 🚧 | Test app: scan, match, connect, handshake | The iPhone connects using a key entered by hand. The LED blinks on Identify. LEDs and target OS show. Killing the app releases keys within 150 ms. MTU, connection interval and frames per interval are measured. |
+| **M1** ✅ | Test app: scan, match, connect, handshake | The iPhone connects using a key entered by hand. The LED blinks on Identify. LEDs and target OS show. Killing the app releases keys within 150 ms. MTU, connection interval and frames per interval are measured. |
 | **M2** | Touch remote | Trackpad, keyboard, soft keys and lock LEDs drive a Windows and a macOS target. Backgrounding releases everything. |
 | **M3** | QR pairing, desktop and phone | GUI and CLI share works. A wrong code is rejected. The key is only in the Keychain (checked after an iCloud backup restored to a new device). |
 | **M4** | iPad hardware keyboard and pointer lock | Full typing including modifiers and F-keys, relative mouse movement, and all three exit paths work. |
@@ -263,15 +263,23 @@ Not read in that run: the idle frame rate. On the nice!nano clone with firmware 
 no longer supported) it was 20 frames/s, the 50 ms heartbeat, and Bluetooth connect took about
 1.1 s.
 
-**To close M1:** measure the connection interval, and with it the frames per interval. iOS
-doesn't expose it, so it has to be read on the receiver.
+**Connection interval** (the same day, development firmware 2.7.0 with `usb-log`): the phone
+connects at 30 ms with a 0.72 s supervision timeout. The receiver then asks for 7.5–15 ms, and
+within a second the phone moves to 15 ms with a 2 s timeout and no latency; the ATT MTU is 247.
+At 15 ms the pointer test's 100 frames/s is 1.5 frames per interval, and the 50 ms heartbeat
+is one frame in about three intervals. This Mac, as the controller, gives the same figures.
+
+iOS doesn't show the interval, so it is read on the receiver: build the firmware with `usb-log`
+(`./firmware/build.sh mdkdongle usb-log`) and read the `ble: conn params` lines on its serial
+port.
 
 ## 5. Risks and open questions
 
-- **Connection interval:** iOS centrals use 15–30 ms. Check that the firmware's connection-parameter
-  request follows Apple's Accessory Design Guidelines (min ≥ 15 ms, min + 15 ≤ max, supervision
-  timeout 2–6 s). At 30 ms, 50 ms heartbeats against the 150 ms failsafe leave about 2 lost
-  intervals of margin; measure this in M1.
+- **Connection interval:** measured in M1 on one phone (§4): the iPhone 17 Pro takes the
+  receiver's request for 7.5–15 ms and runs at 15 ms with a 2 s supervision timeout. The request
+  is outside Apple's Accessory Design Guidelines (min ≥ 15 ms, min + 15 ≤ max), so another
+  device or iOS version may refuse it and stay at 30 ms. There, 50 ms heartbeats against the
+  150 ms failsafe leave about 2 lost intervals of margin.
 - **MTU:** a frame is at most 70 bytes (`MAX_FRAME_LEN`), which needs an ATT MTU of 73. iOS
   usually negotiates 185, but check `maximumWriteValueLength(.withoutResponse)` against
   `min_write_length()` on connect and fail loudly if it's too small.
