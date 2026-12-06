@@ -4,17 +4,20 @@
 
 Two version numbers, kept in step:
 
-- **App and host crates:** `version` under `[workspace.package]` in `Cargo.toml` (every crate
-  in `crates/` inherits it; release tags are `v<version>`).
+- **Apps and host crates:** `version` under `[workspace.package]` in `Cargo.toml` (every crate
+  in `crates/` inherits it; release tags are `v<version>`). The phone app has the same number:
+  `MARKETING_VERSION` in `ios/project.yml`. A test (`hidcast-ffi`) fails when the two differ.
 - **Receiver firmware:** `version` in `firmware/Cargo.toml` (reported over USB, embedded in the
   app next to the bundled image).
 
-The scheme is **0.2.N** while HIDCast is pre-release (the owner's decision, 6 December 2026;
-the last release tag is `v0.1.0`). The app and the firmware each count on their own:
+The apps are on **0.3.N** (the owner's decision, 6 December 2026, with the work on the phone
+app; before that, from the same day, 0.2.N). The firmware counts on its own and is still on
+0.2.N. HIDCast is pre-release; the last release tag is `v0.1.0`.
 
-- **Third number (0.2.25, 0.2.26, …):** up by one for any user-visible change, new feature or
-  fix, and for **any firmware change at all**.
-- **Second number (0.3.0) and 1.0.0:** only when the owner decides.
+- **Third number (0.3.1, 0.3.2, …):** up by one for any user-visible change, new feature or
+  fix, in the desktop app, the phone app or the host crates, and for **any firmware change at
+  all** (on the firmware's number).
+- **Second number (0.4.0) and 1.0.0:** only when the owner decides.
 - Until 6 December 2026 the same builds were numbered 2.N.0: app 2.25.0 is 0.2.25, firmware
   2.8.0 is 0.2.8. A receiver that still runs such firmware reports the old number; the app
   offers it the update, as for any version that differs from the bundled one.
@@ -24,8 +27,9 @@ Rules:
 - **Every firmware change gets a new firmware version.** The app treats "same version and
   flavor" as "already running this firmware": replacing a key on a UF2 board then writes only
   the key and leaves the old firmware in place. An unchanged version means old firmware survives.
-- When a change touches the app or host crates in a user-visible way, bump the app version too.
-  Bump both when both change.
+- When a change touches the desktop app, the phone app or the host crates in a user-visible
+  way, bump the app version: in `Cargo.toml` and in `ios/project.yml`, always together. Bump
+  the firmware's too when both change.
 - Bump in the same commit as the change, and say so in the commit message.
 - After bumping the firmware version, rebuild it (`./firmware/build.sh <board>`) so
   `firmware/Cargo.lock` and `firmware/dist/*.version` follow.

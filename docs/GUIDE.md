@@ -461,10 +461,12 @@ systems are all tested, so publish the draft only once that run is green.
 
 **Version numbers.** Bump them before tagging, and with every change that warrants it:
 
-- **App:** `[workspace.package] version` in `Cargo.toml`. **Firmware:** `version` in
-  `firmware/Cargo.toml`.
-- Scheme: **0.2.N** while HIDCast is pre-release. The third number goes up by one for every
-  feature, user-visible change or fix (0.2.25, 0.2.26, …); 0.3.0 and 1.0.0 only for a big step.
+- **Apps:** `[workspace.package] version` in `Cargo.toml`, and the same number as
+  `MARKETING_VERSION` in `ios/project.yml` for the phone app (a test fails when they differ).
+  **Firmware:** `version` in `firmware/Cargo.toml`.
+- Scheme, while HIDCast is pre-release: the apps are on **0.3.N**, the firmware, which counts on
+  its own, on **0.2.N**. The third number goes up by one for every feature, user-visible change
+  or fix (0.3.1, 0.3.2, …); the second number and 1.0.0 only for a big step.
   Until 6 December 2026 the same builds were numbered 2.N.0 (firmware 2.7.0 is 0.2.7), and a
   receiver that still runs one reports that number.
 - **Every firmware change needs a new firmware version.** The app treats a receiver running the
