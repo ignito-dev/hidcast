@@ -224,7 +224,9 @@ glaring, a trackpad with texture). The blue is a tint and a light, not a filled 
 lighter on a dark screen. The trackpad is a field of fine dots that light up blue under each
 finger. Keys are keycaps (rounded, with a lower edge, a tick when pressed), a held modifier is
 the one filled blue thing. Key rows fade out where they scroll on. The system's own controls,
-lists and sheets are used everywhere else.
+lists and sheets are used everywhere else. When the phone's keyboard comes or goes, the screen
+moves with it as one piece: the soft keys fade and slide with the keyboard's own motion, and
+the trackpad's dots stay where they are while it changes height.
 
 1. **Receivers:** there is no list screen (the owner's decision, 6 December 2026). The app opens
    on the control screen of the receiver used last, or the only one, and connects. The title of
