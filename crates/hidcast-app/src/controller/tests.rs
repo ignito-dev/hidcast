@@ -1252,15 +1252,54 @@ fn update_uses_usb_for_dev_firmware() {
     assert_eq!(r.mock.bootloader_requests(), 0);
 }
 
+/// A setup or update that went well says so for a moment and then goes by
+/// itself, back to the receiver's view: nothing to click. One that failed
+/// stays until it is dismissed.
 #[test]
-fn finished_job_stays_until_the_dongle_is_unplugged() {
+fn a_success_goes_by_itself_and_a_failure_waits() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    usb.fail_writes(WriteError::NotStarted("the update drive /fake is gone".into()));
+    let r = rig_cfg(
+        KeyPlatform::Other,
+        Arc::new(Granted),
+        vec![],
+        |_| {},
+        MemStore::with(vec![bench1()]),
+        usb.clone(),
+        Arc::new(NoAppStore),
+        FakeSession::default(),
+        |c| c.local_done_shown = Duration::from_millis(300),
+    );
+    wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+
+    r.h.send(UiCommand::UpdateLocal);
+    job_done(&r).unwrap_err();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    std::thread::sleep(Duration::from_millis(900));
+    let s = r.h.state();
+    assert!(s.local_job.as_ref().is_some_and(|j| matches!(j.outcome, Some(Err(_)))), "a failure is not cleared: {:?}", s.local_job);
+    r.h.send(UiCommand::DismissLocalJob);
+    wait(&r.h, "dismissed", |s| s.local_job.is_none() && s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+
+    *usb.write_error.lock().unwrap() = None;
+    r.h.send(UiCommand::UpdateLocal);
+    let done = wait(&r.h, "job finished", |s| s.local_job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    assert_eq!(usb_view::heading(&done).map(|h| (h.title, h.ok)), Some(("Updated to 0.2.0 (release)".into(), true)));
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let s = wait(&r.h, "back to the receiver", |s| s.local_job.is_none() && s.local_device.is_some());
+    assert_eq!(usb_view::heading(&s).map(|h| h.title), Some("Ready to deploy".into()));
+}
+
+#[test]
+fn finished_job_goes_when_the_dongle_is_unplugged() {
     let usb = FakeUsb::new();
     usb.plug_running(Some(ID), Some(Flavor::Dev));
     let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
     wait(&r.h, "known", |s| s.local_device.is_some());
     r.h.send(UiCommand::UpdateLocal);
     job_done(&r).unwrap();
-    // Restarted and seen again: the result stays, on the receiver view.
+    // Restarted and seen again: the result is still up, on the receiver view.
     usb.plug_running(Some(ID), Some(Flavor::Release));
     let s = wait(&r.h, "seen after", |s| s.local_job.as_ref().is_some_and(|j| j.seen_after));
     assert_eq!(s.local_job.as_ref().unwrap().device.as_deref(), Some(bench1().name.as_str()));

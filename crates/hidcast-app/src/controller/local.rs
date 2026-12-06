@@ -813,11 +813,22 @@ pub struct LocalJobView {
     /// The dongle was seen on USB again after the job finished; when it
     /// then goes away, the result is cleared (it was unplugged).
     pub seen_after: bool,
+    /// When it finished. A success is news for a moment and then goes by
+    /// itself; a failure stays until it is dismissed.
+    pub finished: Option<Instant>,
+    /// A set-up of a receiver that had a key of this computer's: what it
+    /// did was replace the key.
+    pub replaces_key: bool,
 }
 
 impl LocalJobView {
     pub fn running(&self) -> bool {
         self.outcome.is_none()
+    }
+
+    /// Finished well: nothing to read through or to confirm.
+    pub fn succeeded(&self) -> bool {
+        matches!(self.outcome, Some(Ok(_)))
     }
 }
 

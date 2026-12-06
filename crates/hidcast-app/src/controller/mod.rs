@@ -340,6 +340,9 @@ pub struct ControllerConfig {
     /// Local jobs: wait for the bootloader / for the receiver to restart.
     pub bootloader_timeout: Duration,
     pub restart_timeout: Duration,
+    /// How long a finished setup or update says that it went well, before
+    /// the receiver's usual view is back.
+    pub local_done_shown: Duration,
     /// Running as an installed app (macOS: from HIDCast.app), not from a
     /// terminal: the permission screen names the app only.
     pub packaged: bool,
@@ -369,6 +372,7 @@ impl Default for ControllerConfig {
             search_long_after: Duration::from_secs(10),
             bootloader_timeout: Duration::from_secs(15),
             restart_timeout: Duration::from_secs(20),
+            local_done_shown: Duration::from_secs(4),
             packaged: false,
             hotkey_from_args: false,
             macro_keys: true,
@@ -1653,6 +1657,7 @@ impl Core {
                     if let Some(j) = self.s.local_job.as_mut() {
                         j.percent = None;
                         j.outcome = Some(r);
+                        j.finished = Some(Instant::now());
                     }
                     // New key, new firmware: re-read, and reconnect the target.
                     self.reload_receivers();
@@ -2219,12 +2224,17 @@ impl Core {
         let lookup = |b: &str| bundled.get(b).cloned().flatten();
         self.s.local_device = local::resolve(&self.detected, &self.receivers, self.selected, &lookup, self.cfg.platform);
         // A finished setup / update: keep its result while the dongle
-        // restarts, and drop it once the dongle is unplugged.
+        // restarts, and drop it once the dongle is unplugged. A success
+        // also goes by itself a moment after the dongle is back (or never
+        // came back); only a failure waits to be dismissed.
         let present = self.s.local_device.is_some();
+        let (shown, gone) = (self.cfg.local_done_shown, self.cfg.restart_timeout);
         if let Some(j) = self.s.local_job.as_mut().filter(|j| !j.running()) {
+            let age = j.finished.map(|t| t.elapsed()).unwrap_or_default();
             if present {
                 j.seen_after = true;
-            } else if j.seen_after {
+            }
+            if (!present && j.seen_after) || (j.succeeded() && ((present && age >= shown) || age >= gone)) {
                 self.s.local_job = None;
             }
         }
@@ -2327,6 +2337,8 @@ impl Core {
             outcome: None,
             device,
             seen_after: false,
+            finished: None,
+            replaces_key: kind == LocalJobKind::SetUp && matches!(dev.kind, LocalKind::Known | LocalKind::BootKnown),
         });
         let req = local::JobRequest {
             kind,
