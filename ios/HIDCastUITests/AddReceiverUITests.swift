@@ -10,6 +10,9 @@ final class AddReceiverUITests: XCTestCase {
         let name = "UI test receiver"
 
         app.navigationBars.buttons["Add a receiver"].firstMatch.tap()
+        // The simulator has no camera to scan with: by hand.
+        XCTAssertTrue(app.staticTexts["This device can't scan QR codes"].waitForExistence(timeout: 5))
+        app.buttons["Type an ID and key instead"].tap()
         let nameField = app.textFields["Office PC"]
         XCTAssertTrue(nameField.waitForExistence(timeout: 5))
         nameField.tap()
@@ -58,6 +61,45 @@ final class AddReceiverUITests: XCTestCase {
         row.swipeLeft()
         app.buttons["Delete"].tap()
         XCTAssertTrue(app.staticTexts["No receivers yet"].waitForExistence(timeout: 5) || !row.exists)
+    }
+
+    /// Pairing with an invite: the scanned QR text (handed over at launch,
+    /// the simulator has no camera), the code, the name. The invite is the
+    /// core's fixed test vector.
+    func testPairWithAnInvite() {
+        let app = XCUIApplication()
+        app.launchEnvironment["HIDCAST_SCAN"] =
+            "HIDCAST1:04H248H248H248H248H248H248H3Q5Z9034GQJGJ4V4MC7M7JNM26WPBGPVW57ND7B4GK249FNNFQZCQA6MFPVGZANWB16PFGHDPS227C3W8M1QJ4HT13T78JB87J8GHV995GMR"
+        app.launch()
+
+        app.navigationBars.buttons["Add a receiver"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["Enter the code"].waitForExistence(timeout: 5))
+        let code = app.textFields["pairing-code"]
+        XCTAssertFalse(app.navigationBars.buttons["Continue"].isEnabled, "no code yet")
+
+        // A code that doesn't open the invite is said to be wrong.
+        code.typeText("AAAA-AAAA")
+        app.navigationBars.buttons["Continue"].tap()
+        XCTAssertTrue(app.staticTexts["The code doesn't match the QR code. Check it and try again."].waitForExistence(timeout: 20))
+
+        code.tap()
+        code.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 12))
+        code.typeText("k7qm3xra")
+        app.navigationBars.buttons["Continue"].tap()
+        XCTAssertTrue(app.navigationBars["Name the receiver"].waitForExistence(timeout: 20))
+        XCTAssertEqual(app.textFields["Office PC"].value as? String, "Line 3 PLC", "the name the computer gave it")
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "name-the-receiver"
+        shot.lifetime = .keepAlways
+        add(shot)
+        app.navigationBars.buttons["Save"].tap()
+
+        let row = app.staticTexts["Line 3 PLC"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["0102030405060708"].exists)
+        row.swipeLeft()
+        app.buttons["Delete"].tap()
+        XCTAssertFalse(row.waitForExistence(timeout: 2))
     }
 
     /// The control screen with a canned link (the simulator has no

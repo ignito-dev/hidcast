@@ -19,7 +19,9 @@ bar, the soft keys and the lock lights (`ios/HIDCast/ControlView.swift`, `Keyboa
 M2 has driven a Mac from an iPhone 17 Pro through the MDK dongle (6 December 2026: trackpad,
 keyboard, key bar, soft keys, lock lights, the dongle's blue light); a Windows target is still to
 be checked. For M3, the desktop makes invites (**Pair a phone…** and `hidcast receivers share`,
-§2). After that: scanning them on the phone, and the rest of the screens (§3).
+§2) and the phone's Add a receiver scans one, takes the code and saves the key
+(`ios/HIDCast/AddReceiverView.swift`); a real phone has not yet scanned a real screen. After
+that: the rest of the screens (§3).
 
 ## 1. Architecture
 
@@ -197,7 +199,11 @@ desktop and the phone share one implementation and one test vector.
   `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, not synchronizable, so it never reaches iCloud.
 - Settings that aren't secret (layout, target-OS override, typing speed, phone
   macros) are stored as JSON in Application Support.
-- If the dev_id is already known, the user confirms "Update key".
+- If the dev_id is already known with another key, the screen says so and the button reads
+  "Replace key"; the receiver's settings on the phone stay.
+- A QR code that isn't an invite is named as such and scanning goes on. Without a camera, or
+  without permission to use it, the screen says why; typing the ID and key by hand stays
+  available either way.
 
 **Revocation:**
 

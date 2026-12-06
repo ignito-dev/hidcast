@@ -22,8 +22,8 @@
 //! - **Why a code at all:** a photo, screenshot or screen recording of the
 //!   QR alone is useless. Whatever shows an invite should show the QR first
 //!   and the code only after the QR is hidden, so one picture never holds
-//!   both. (The desktop app has no screen or command for this yet; it is
-//!   planned in IOS_PLAN.md.)
+//!   both. (The desktop does: Settings, "Pair a phone…", and
+//!   `hidcast receivers share`.)
 //! - **Why 8 characters:** an attacker with the QR can guess offline. At a
 //!   generous 10⁴ Argon2id guesses per second, 6 digits fall in under two
 //!   minutes; 2⁴⁰ takes years.
