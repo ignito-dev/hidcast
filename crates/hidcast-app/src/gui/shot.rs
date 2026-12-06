@@ -84,7 +84,6 @@ pub const PHASES: &[&str] = &[
     "focus",
     "more",
     "settings",
-    "auto-emergency",
     "auto-limit",
     "auto-os",
     "auto-forced",

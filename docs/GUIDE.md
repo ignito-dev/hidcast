@@ -108,7 +108,7 @@ another computer: see [Security](#security-in-short).
 |---|---|
 | Control the target / give control back | **double‑tap Right Alt** (Right ⌥ Option on Mac) |
 | Command layer (while controlling) | double‑tap Right Alt, then: **Del**/**Backspace** = Ctrl+Alt+Del · **L** = lock (Win+L) · **1–9** = macro (in the window; `hidcast connect` has no macro keys, use `hidcast send --macro`) · **Esc** = return control |
-| **Emergency release** | hold **both Shift keys for 3 seconds** |
+| Give control back, whatever the hotkey is | hold **both Shift keys** together for half a second (can be switched off in Settings) |
 
 Control also returns to this computer automatically if the Bluetooth link drops or the app stops
 responding. Changing the hotkey: `--hotkey "Ctrl+Alt+Space"` or `--hotkey "double-tap RCtrl"`.

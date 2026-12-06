@@ -475,7 +475,7 @@ pub fn connect(a: &ConnectArgs, store: &KeyStore) -> Result<()> {
     println!("    {hotkey} / Esc / wait 1.5 s   release");
     println!("    Del or Backspace         send Ctrl+Alt+Del (Force Quit on a Mac target)");
     println!("    L                        lock the target (Win+L, or Ctrl+Cmd+Q on a Mac)");
-    println!("  {}", hidcast_capture::Router::emergency_help());
+    println!("  both Shift keys, held together   release");
     println!("  Ctrl+C (while released)    quit");
     println!("  Macros don't run in this mode. Use `hidcast send --macro NAME|SLOT`, or the HIDCast window.");
 
