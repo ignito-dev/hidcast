@@ -403,6 +403,17 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             };
             s.local_device = plugged(d, release.clone());
         }
+        // A board with Nordic's bootloader (a serial port, no key to read).
+        "usb-new-dfu" => {
+            let d = Detected::Bootloader {
+                kind: BootloaderKind::NordicDfu,
+                location: "/dev/cu.usbmodemE5EB7FAED9701".into(),
+                board: Some("pca10059".into()),
+                model: Some("An nRF52840 dongle".into()),
+                key: BootKey::Unknown,
+            };
+            s.local_device = plugged(d, release.clone());
+        }
         "usb-known" => s.local_device = known((0, 2, 0), Flavor::Release, ResetInfo::default()),
         "usb-known-update" => s.local_device = known((0, 1, 0), Flavor::Dev, ResetInfo::default()),
         "usb-crash" => s.local_device = known((0, 2, 0), Flavor::Release, ResetInfo { resetreas: ResetInfo::DOG, panic: false }),

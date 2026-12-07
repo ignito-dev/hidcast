@@ -22,7 +22,9 @@ Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC
 → dongle → Mac.
 - A Windows host could not connect to the tested nice!nano clone (see the table below); a Linux
   host compiles but is untested.
-- The Nordic PCA10059 (and with it the Nordic DFU flash path) is untested.
+- The Nordic DFU flash path runs on a Holyiot-24031 (a PCA10059 clone) from a macOS host:
+  set-up, update over USB and over Bluetooth, development and release firmware. Windows and
+  Linux hosts have not written one, and a PCA10059 itself has not been tried.
 
 ### Known issues
 
@@ -37,17 +39,17 @@ Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC
 
 ## Supported dongles
 
-One board is supported for now: the app bundles firmware for it and sets up only it.
+Two boards are supported: the app bundles firmware for them and sets up only them.
 
 | Board | Bootloader | Status |
 |---|---|---|
 | [GeeekPi / makerdiary nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) (`mdkdongle`) | makerdiary UF2 0.7.1 (shows up as a `UF2BOOT` drive) | ✅ supported: set up from macOS and Windows |
 | nice!nano / "SuperMini nRF52840" clones (tested: [Annadue nRF52840 board](https://www.amazon.co.uk/dp/B0DGWWZGPD)) | Adafruit UF2 (`NICENANO` drive) | not supported: works from macOS and iOS, but a Windows laptop can't find the tested board, whose radio is off frequency (see below) |
-| Nordic nRF52840 Dongle (PCA10059) | Nordic Open USB bootloader | not supported: written, never run on hardware |
+| [Holyiot-24031](https://www.aliexpress.com/item/1005011752723619.html) and other clones of the Nordic nRF52840 Dongle, PCA10059 (`pca10059`) | Nordic Open USB bootloader (a serial port, `1915:521F`) | ✅ supported: set up from macOS; Windows and Linux hosts not tried yet, nor a PCA10059 itself |
 
-The firmware for the unsupported boards still builds (`./firmware/build.sh nicenano`), and
+The firmware for the unsupported board still builds (`./firmware/build.sh nicenano`), and
 `hidcast flash --board nicenano --firmware <image>` still writes it, for development. The window
-says "Board not supported" for them.
+says "Board not supported" for it.
 
 ## Quick start (from source)
 
@@ -63,7 +65,8 @@ rustup target add thumbv7em-none-eabihf && rustup component add llvm-tools
 FLAVOR=release ./firmware/build.sh all
 export HIDCAST_FIRMWARE_DIR=firmware/dist/release
 
-# 2. Plug a dongle into THIS computer. A new one: hold its button while plugging it in.
+# 2. Plug a dongle into THIS computer. A new one: hold its button while plugging it in
+#    (MDK dongle), or press its button once (Holyiot-24031).
 #    One that already runs HIDCast: press its button twice (see "Dongle light and button").
 cargo run -p hidcast-app -- devices
 cargo run -p hidcast-app -- flash --name line3     # generates + stores a key, flashes, verifies
@@ -209,7 +212,8 @@ and the buttons that send are switched off until it is awake again.
   command line: `hidcast receivers adopt`, then `hidcast flash --update`. A receiver of this
   computer that is in update mode is recognised the same way and gets **Update firmware**.
   This works with UF2 boards (the MDK dongle), whose update mode shows the key; see
-  [Security](#security-in-short) for what that means.
+  [Security](#security-in-short) for what that means. A Holyiot-24031's update mode doesn't
+  show it, so that one is set up again.
 
 - **A receiver plugged into this computer** that is set up reads **Ready to deploy**, with
   three sections under it. **Receiver**: its name, the target's keyboard layout and system.
@@ -303,6 +307,21 @@ possible, for example for a receiver whose key this computer doesn't have.
   the chip's reset line, permanently.
 - In update mode a dongle shows its whole memory, key included, to the computer it is plugged
   into. So do this on your own computer, not on the one you control.
+
+**On a Holyiot-24031** (and a Nordic PCA10059) the button works differently, because of
+Nordic's bootloader:
+
+- **One press** puts it in update mode, new or not: the light breathes red, and the dongle is a
+  serial port instead of a `UF2BOOT` drive. There is no pink light and no 3 seconds. That red
+  is the bootloader's own, not HIDCast's red for "not set up".
+- It stays in update mode until HIDCast writes it, or until it is unplugged and plugged in
+  again. So a press on a dongle that is in use takes it out of use until someone replugs it.
+- Its update mode can't be asked for the key, so **Keep its key and use it on this computer**
+  is not offered for it: a receiver from another computer is set up again with a new key.
+- A set-up or an update takes about 15 seconds, and always writes the firmware and the key
+  together.
+- A new one arrives with Nordic's "nRF52 Connectivity" test firmware, light steady green.
+  Setting it up replaces that.
 
 ### If a computer can't find the dongle
 

@@ -99,6 +99,7 @@ pub const PHASES: &[&str] = &[
     "job-unconfirmed",
     "target-asleep",
     "usb-new",
+    "usb-new-dfu",
     "usb-known",
     "usb-known-update",
     "usb-unknown",
@@ -148,7 +149,7 @@ pub const HERO_STATES: &[&str] = &[
 ];
 
 /// Receiver-view states: the header must sit at the same place in each.
-pub const USB_STATES: &[&str] = &["usb-known", "usb-known-update", "usb-flashing", "usb-done", "usb-crash", "usb-new", "usb-unknown", "usb-unknown-button", "usb-boot-other", "usb-boot-known", "usb-adopted"];
+pub const USB_STATES: &[&str] = &["usb-known", "usb-known-update", "usb-flashing", "usb-done", "usb-crash", "usb-new", "usb-new-dfu", "usb-unknown", "usb-unknown-button", "usb-boot-other", "usb-boot-known", "usb-adopted"];
 
 /// Receiver-view states: also rendered tall (`<phase>-tall-<tag>.png`) so
 /// the whole body shows.
