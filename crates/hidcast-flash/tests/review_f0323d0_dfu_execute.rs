@@ -26,6 +26,10 @@ enum Answer {
     Garbage,
     /// A success, but for another opcode.
     WrongOpcode,
+    /// A success that takes three read timeouts to come: a real bootloader
+    /// checks the whole image and saves its settings before it answers the
+    /// last Execute (over a second for 256 KiB on a Holyiot-24031).
+    Slow,
 }
 
 /// A tiny fake Open DFU bootloader. `special` = the 1-based Execute (init
@@ -42,6 +46,8 @@ struct MockBootloader {
     special: Option<(usize, Answer)>,
     /// What reads return once nothing is queued.
     idle: Option<Answer>,
+    /// A reply that is queued only after this many more reads timed out.
+    late: Option<(u32, Vec<u8>)>,
 }
 
 impl MockBootloader {
@@ -57,6 +63,7 @@ impl MockBootloader {
             executes: 0,
             special,
             idle: None,
+            late: None,
         }
     }
     fn reply(&mut self, op: u8, payload: &[u8]) {
@@ -108,6 +115,15 @@ impl MockBootloader {
                         Answer::Garbage => slip::encode(&[0x42, 0x04, 0x01], &mut self.out),
                         Answer::WrongOpcode => slip::encode(&[0x60, 0x03, 0x01], &mut self.out),
                         Answer::Silent | Answer::Closed | Answer::ReadError => self.idle = Some(answer),
+                        Answer::Slow => {
+                            if self.cur_type != 1 {
+                                let o = std::mem::take(&mut self.obj);
+                                self.data.extend_from_slice(&o);
+                            }
+                            let mut reply = vec![];
+                            slip::encode(&[0x60, 0x04, 0x01], &mut reply);
+                            self.late = Some((3, reply));
+                        }
                     }
                     return;
                 }
@@ -138,6 +154,15 @@ impl Write for MockBootloader {
 
 impl Read for MockBootloader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.out.is_empty()
+            && let Some((left, reply)) = self.late.take()
+        {
+            if left > 0 {
+                self.late = Some((left - 1, reply));
+                return Err(ErrorKind::TimedOut.into());
+            }
+            self.out = reply;
+        }
         if self.out.is_empty() {
             return match self.idle {
                 Some(Answer::Closed) => Ok(0),
@@ -214,6 +239,24 @@ fn lost_final_reply_is_tolerated_as_unconfirmed() {
         assert!(!steps.iter().any(|p| matches!(p, DfuProgress::Done)), "{lost:?}: Done reported without a confirmation");
         assert!(matches!(steps.last(), Some(DfuProgress::Data { done: 10_000, total: 10_000 })), "{lost:?}: {steps:?}");
     }
+}
+
+/// The answer to the final Execute is waited for longer than any other, so
+/// a bootloader that takes its time over it still confirms the image.
+#[test]
+fn slow_final_reply_is_confirmed() {
+    let (r, steps, executes) = run(Some((LAST_EXECUTE, Answer::Slow)));
+    assert_eq!(executes, LAST_EXECUTE);
+    assert_eq!(r.unwrap(), Activation::Confirmed);
+    assert!(matches!(steps.last(), Some(DfuProgress::Done)), "{steps:?}");
+}
+
+/// Only the final one: a reply that late to an earlier step is a timeout.
+#[test]
+fn slow_reply_before_the_end_is_an_error() {
+    let (r, steps, _) = run(Some((LAST_EXECUTE - 1, Answer::Slow)));
+    assert!(matches!(r, Err(Error::Timeout { .. })), "{r:?}");
+    assert!(!steps.iter().any(|p| matches!(p, DfuProgress::Done)));
 }
 
 /// The same loss anywhere before the end is an error: only the final

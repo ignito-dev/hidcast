@@ -632,7 +632,7 @@ fn flash_cmd(a: &FlashArgs, store: &KeyStore) -> Result<()> {
     let result = (|| -> Result<Activation> {
         match &target {
             Target::Uf2(drive) => eprintln!("Flashing via UF2 drive {} (familyID {})", drive.root.display(), hex(family)),
-            Target::Dfu(port) => eprintln!("Flashing via Nordic DFU on {} (untested on hardware)", port.port_name),
+            Target::Dfu(port) => eprintln!("Flashing via Nordic DFU on {}", port.port_name),
         }
         let mut flasher: Box<dyn Flasher> = target.flasher(profile, Some(family))?;
         Ok(flasher.flash(&fw, &mode, &mut progress)?)

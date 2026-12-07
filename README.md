@@ -41,22 +41,30 @@ Plug a new dongle into your laptop and HIDCast offers to set it up.
 
 ### Supported hardware
 
-HIDCast supports one dongle for now, the only one tested from every kind of computer:
+HIDCast supports two dongles. On both, the light shows what the dongle is doing (see the
+[guide](docs/GUIDE.md#dongle-light-and-button)), and the button puts it in update mode.
 
 **[GeeekPi nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY)** (makerdiary design, UF2 bootloader). Sets up and
-runs from macOS and Windows. Its light shows what it is doing (see the
-[guide](docs/GUIDE.md#dongle-light-and-button)), and its button puts it in update mode.
+runs from macOS and Windows: the one tested from every kind of computer.
 
 A new one shows up as a `UF2BOOT` drive when you hold its button while plugging it in. Once
 HIDCast is on it, the button restarts it instead, and two presses put it in update mode.
 
-Two other boards have firmware in the source tree but are not supported, and the app does not set
-them up:
+**[Holyiot-24031 nRF52840 USB dongle](https://www.aliexpress.com/item/1005011752723619.html)** (a clone of Nordic's nRF52840 Dongle,
+PCA10059, with Nordic's bootloader). Set up from macOS so far; not yet tried from Windows or
+Linux. Its radio is the closest to the right frequency of the boards tested.
+
+Press its button once and its light breathes red: that is update mode, and HIDCast offers to
+set it up. It stays in update mode until it is written, or unplugged and plugged in again, so
+don't press the button on one that is in use. Setting it up replaces the Nordic test firmware
+it comes with.
+
+One other board has firmware in the source tree but is not supported, and the app does not set
+it up:
 
 | Board | Why not |
 |---|---|
 | [Annadue nRF52840 Development Board](https://www.amazon.co.uk/dp/B0DGWWZGPD) (nice!nano v2 pinout) | Works from macOS and the iPhone app, but **a Windows laptop (Intel Bluetooth) can't find it at all.** `hidcast clock-check` shows why: its 32 MHz crystal runs about 100 ppm fast, which puts its radio about 250 kHz off frequency, outside Bluetooth's ±150 kHz limit. Apple's radios tolerate that; Intel's doesn't. No firmware can correct it on this chip. |
-| Nordic nRF52840 Dongle (PCA10059) | Written, never run on hardware. |
 
 ## Install
 

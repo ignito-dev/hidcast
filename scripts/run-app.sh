@@ -4,7 +4,8 @@
 # Bluetooth grants to the bundle + signature, so they survive rebuilds
 # (unlike `cargo run`, where the grants belong to your terminal).
 #
-#   scripts/run-app.sh            # debug build, bundles mdkdongle dev firmware
+#   scripts/run-app.sh            # debug build, bundles dev firmware for
+#                                 # every supported board
 #   RELEASE=1 scripts/run-app.sh  # release build, bundles release firmware
 #                                 # for every supported board
 #
@@ -19,7 +20,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
 profile=debug; flags=()
-firmware=(./firmware/build.sh mdkdongle)
+firmware=(./firmware/build.sh all)
 if [[ "${RELEASE:-}" == 1 ]]; then
   profile=release; flags=(--release)
   # Dev firmware is for the debug loop only (see firmware/build.sh): a

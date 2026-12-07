@@ -270,8 +270,8 @@ impl Flasher for Uf2Flasher {
     }
 }
 
-/// Flashes a PCA10059 (or similar) through the Nordic Open USB bootloader.
-/// **Hardware-untested.**
+/// Flashes a PCA10059 (or a clone of it) through the Nordic Open USB
+/// bootloader.
 pub struct NordicDfuFlasher {
     pub port_name: String,
     pub profile: &'static BoardProfile,

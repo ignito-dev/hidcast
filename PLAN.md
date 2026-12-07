@@ -27,14 +27,14 @@ has its own plan, [IOS_PLAN.md](IOS_PLAN.md).
 
 **Boards.** A board has a profile in `crates/hidcast-proto/src/board.rs` (bootloader, flash
 layout, LED pins, reset control) and a `firmware/boards/<name>/memory.x`. `board::SUPPORTED` lists
-the boards the app bundles firmware for and sets up, and `firmware/build.sh all` builds; for now
-that is one. The others stay in the tree and build by name, and CI builds them.
+the boards the app bundles firmware for and sets up, and `firmware/build.sh all` builds: two.
+The nice!nano stays in the tree and builds by name, and CI builds it.
 
 | Board | Profile | Bootloader | Status |
 |---|---|---|---|
 | makerdiary nRF52840 MDK USB Dongle | `mdkdongle` | makerdiary UF2 0.7.1 "nosd" | **Supported.** Set up from macOS and Windows hosts. RGB status LED, reset button. |
 | nice!nano v2 and clones | `nicenano` | Adafruit UF2 (seen: 0.6.0, with S140 6.1.1 in flash) | Not supported. Works with macOS and iOS hosts, but a Windows laptop (Intel Bluetooth) can't find the tested clone: its 32 MHz crystal runs about 100 ppm fast, which puts the radio about 250 kHz off frequency (§7). |
-| Nordic nRF52840 Dongle (PCA10059) | `pca10059` | Nordic Open USB bootloader (Secure DFU over CDC ACM) | Not supported. Written, not tested on hardware. |
+| Nordic nRF52840 Dongle (PCA10059) and clones; tested: Holyiot-24031 | `pca10059` | Nordic Open USB bootloader (Secure DFU over CDC ACM) | **Supported.** Set up from a macOS host; Windows and Linux hosts not tried, nor a PCA10059 itself. RGB status LED, reset button (one press is update mode). Arrives with Nordic's connectivity firmware on an S132 SoftDevice, both overwritten. |
 
 | Topic | Decision | Why |
 |---|---|---|
@@ -114,8 +114,11 @@ the key page, so there the app sends the known key again (it needs the key in it
 
 **Getting into the bootloader:**
 
-- The firmware writes the bootloader's magic value to `GPREGRET` (`0x57` for the UF2 bootloaders,
-  `0xB1` for the PCA10059) and resets.
+- For a UF2 bootloader the firmware writes the bootloader's magic value to `GPREGRET` (`0x57`)
+  and resets.
+- The Nordic Open bootloader ignores `GPREGRET`: it stays in update mode after a pin reset and
+  after nothing else. The PCA10059 and its clones wire P0.19 to the reset pin for this, and the
+  firmware pulls it low, as Nordic's own firmware does.
 - **Release firmware** does that only on the sealed `HostMsg::EnterBootloader`, inside an
   authenticated BLE session. The USB vendor request is refused (stalled), because the bootloader
   exposes the key page to whatever the dongle is plugged into, normally the target PC.
@@ -131,6 +134,10 @@ the key page, so there the app sends the known key again (it needs the key in it
   and then clears the mark; a pin reset that finds the mark goes to the bootloader. Only a pin
   reset counts, so a crash or a watchdog reset inside the window does not. Nothing on USB or
   Bluetooth can cause one.
+- With the Nordic Open bootloader (`pca10059`) the update window never opens: that bootloader
+  takes every pin reset for itself and stays in update mode, so one press is enough, and the
+  firmware starts again only after a write, a power cycle or a DFU abort. It had not timed out
+  after three minutes on the board tested.
 - On the MDK dongle the button is P0.18, the chip's reset pin. As shipped it is a plain input,
   and the bootloader starts when it is held while plugging in. embassy-nrf makes it the reset
   pin on the firmware's first boot (it writes UICR `PSELRESET`, which only a full UICR erase
@@ -186,9 +193,9 @@ disagree. As they stand:
 
 | | `nicenano` | `mdkdongle` | `pca10059` |
 |---|---|---|---|
-| Below the application | MBR; S140 6.1.1 SoftDevice at 0x1000 – 0x26000, left in place and never enabled | MBR | MBR |
-| Application | 0x26000 – 0xAC000 | 0x1000 – 0xAC000 | 0x1000 – 0xDE000 |
-| Key page (4 KiB) | 0xAC000 | 0xAC000 | 0xDE000 |
+| Below the application | MBR; S140 6.1.1 SoftDevice at 0x1000 – 0x26000, left in place and never enabled | MBR | MBR (a SoftDevice the board shipped with is overwritten) |
+| Application | 0x26000 – 0xAC000 | 0x1000 – 0xAC000 | 0x1000 – 0x40000 |
+| Key page (4 KiB) | 0xAC000 | 0xAC000 | 0x40000 |
 | Bootloader | UF2, from 0xF4000 | UF2, from 0xF4000 | Nordic, from 0xE0000 (settings at 0xFE000) |
 
 - **UF2 write limit.** The Adafruit bootloader accepts UF2 blocks only up to `USER_FLASH_END`:
@@ -198,6 +205,16 @@ disagree. As they stand:
   accepts, 0xAC000, which also bounds the application.
 - **UF2 erases only what it writes**, which is what lets a firmware update leave the key page
   alone and a key replacement leave the firmware alone.
+- **Nordic DFU takes one image**, from the application's start up to and including the key page,
+  and the bootloader erases and writes every page of it (about 0.2 s a page on the board tested).
+  So the `pca10059` key page sits low, straight after the room kept for the application: at
+  0x40000 a set-up or an update takes about 15 s. It can move when the firmware outgrows that
+  room, because every write over DFU sends the key again anyway. The bootloader also refuses an
+  image that reaches into the three pages below itself (0xDD000 – 0xE0000, kept for application
+  data): "insufficient resources".
+- **A board that shipped with a SoftDevice** (the Holyiot-24031: S132 5.0.0 and Nordic's
+  connectivity firmware) loses it at the first set-up: the init packet asks for no SoftDevice
+  (`sd_req` 0x00), and the bootloader then writes the application from 0x1000.
 - On the nice!nano the factory SoftDevice stays in flash and is never used; the firmware points
   the vector table at its own image.
 - RAM in all three `memory.x` files starts at `0x20000008`: the MBR keeps an interrupt-forwarding
@@ -341,7 +358,7 @@ after the others.
 
 ### Status LED
 
-From `firmware/src/led.rs`. A board with an RGB LED (`rgb_led` in its profile: the MDK dongle)
+From `firmware/src/led.rs`. A board with an RGB LED (`rgb_led` in its profile: the MDK dongle and the PCA10059)
 breathes in a colour per state, driven by PWM0 at 4 kHz and updated every 20 ms:
 
 | Light | Meaning |
@@ -514,8 +531,12 @@ What is not finished. Open questions that need a measurement or a decision are i
 
 **Hardware testing**
 
-- The PCA10059 has never run this firmware, and with it the Nordic DFU flasher has never
-  written to a real board.
+- The Nordic DFU flasher from a Windows and a Linux host (tested from macOS on a
+  Holyiot-24031), and a PCA10059 itself.
+- A dongle with Nordic's connectivity firmware (USB `1915:C00A`, as the Holyiot-24031 arrives)
+  can be sent to its bootloader over USB (the DFU trigger interface: class request 0 to the
+  interface of class 0xFF/1/1), so the app could set one up without a press of its button. And
+  it could send a DFU abort to a dongle left in update mode, to start its firmware again.
 - A Linux host.
 - Firmware 0.2.4's delivery tracking (§4) on real targets: BIOS setup screens, targets that
   sleep and wake, USB 1.1 hubs and KVM switches.

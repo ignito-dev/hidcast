@@ -72,7 +72,9 @@ impl Target {
                 kind: BootloaderKind::NordicDfu,
                 location: p.port_name.clone(),
                 board: supported(p.profile),
-                model: Some(p.profile.name.to_string()),
+                // This bootloader gives no model name (a PCA10059 and its
+                // clones look alike). The window starts a sentence with it.
+                model: Some("An nRF52840 dongle".into()),
                 key: BootKey::Unknown,
             },
         }
@@ -396,6 +398,15 @@ mod tests {
         assert!(drive("nRF52840-nicenano").profile().is_some());
         assert_eq!(board(drive("nRF52840-nicenano")), None);
         assert_eq!(board(drive("something-else")), None);
+        // A Nordic DFU port is its profile's board.
+        let port = DfuPort { port_name: "/dev/cu.usbmodem1".into(), serial_number: None, profile: &board::PCA10059 };
+        match Target::Dfu(port).detected() {
+            Detected::Bootloader { kind: BootloaderKind::NordicDfu, board, model, .. } => {
+                assert_eq!(board.as_deref(), Some("pca10059"));
+                assert_eq!(model.as_deref(), Some("An nRF52840 dongle"));
+            }
+            other => panic!("not a DFU bootloader: {other:?}"),
+        }
     }
 
     /// it must still be there, and still be the board the job is for.
