@@ -21,23 +21,39 @@ pub const PROFILE: &BoardProfile = &board::MDK_DONGLE;
 #[cfg(not(any(feature = "board-nicenano", feature = "board-pca10059", feature = "board-mdkdongle")))]
 compile_error!("enable one board-* feature");
 
-/// GPREGRET value that makes this board's bootloader stay in DFU/UF2 mode.
-pub const fn bootloader_magic() -> u8 {
-    match PROFILE.bootloader {
-        Bootloader::AdafruitUf2 { gpregret_magic, .. } => gpregret_magic,
-        Bootloader::NordicOpenDfu { gpregret_magic, .. } => gpregret_magic,
-    }
-}
-
 /// nRF52840 POWER.GPREGRET (retained across soft reset).
 const POWER_GPREGRET: *mut u32 = 0x4000_051C as *mut u32;
 
 /// Reboot into the board's bootloader (UF2 drive / Nordic DFU).
-/// Safe to call from the panic handler: touches only two registers.
+/// Safe to call from the panic handler: touches only a few registers.
 pub fn reset_to_bootloader() -> ! {
     cortex_m::interrupt::disable();
-    // SAFETY: fixed, always-present MMIO register on nRF52840.
-    unsafe { core::ptr::write_volatile(POWER_GPREGRET, bootloader_magic() as u32) };
+    match PROFILE.bootloader {
+        // Stays in UF2 mode when it finds its magic value in GPREGRET.
+        Bootloader::AdafruitUf2 { gpregret_magic, .. } => {
+            // SAFETY: fixed, always-present MMIO register on nRF52840.
+            unsafe { core::ptr::write_volatile(POWER_GPREGRET, gpregret_magic as u32) };
+        }
+        // Stays in update mode after a pin reset only: pull the reset pin
+        // low through the GPIO the board wires to it.
+        Bootloader::NordicOpenDfu { self_reset, .. } => {
+            let gpio: usize = if self_reset.port == 0 { 0x5000_0000 } else { 0x5000_0300 };
+            const OUTCLR: usize = 0x50C;
+            const PIN_CNF: usize = 0x700;
+            // Output, input buffer disconnected.
+            const OUTPUT: u32 = 0b11;
+            // SAFETY: fixed, always-present MMIO registers on nRF52840; the
+            // pin is used for nothing else.
+            unsafe {
+                core::ptr::write_volatile((gpio + OUTCLR) as *mut u32, 1 << self_reset.pin);
+                core::ptr::write_volatile((gpio + PIN_CNF + 4 * self_reset.pin as usize) as *mut u32, OUTPUT);
+            }
+            // The chip is in reset within microseconds. If it isn't, the
+            // board lacks the wire: restart the firmware then, so it doesn't
+            // hang here.
+            cortex_m::asm::delay(64_000_000 / 100);
+        }
+    }
     cortex_m::peripheral::SCB::sys_reset()
 }
 
@@ -51,7 +67,12 @@ pub fn reset_to_bootloader() -> ! {
 /// Whoever can press the button can also open the case, so this gives away
 /// nothing that physical access doesn't already (the bootloader shows the
 /// flash, key page included, to the computer the board is plugged into).
-/// Nothing on USB or Bluetooth can cause a pin reset.
+/// Nothing on USB or Bluetooth can cause a pin reset, except, on a board
+/// that reaches its bootloader that way, [`reset_to_bootloader`] itself.
+///
+/// A board with the Nordic Open bootloader never gets here after a press:
+/// that bootloader takes every pin reset for itself and stays in update
+/// mode, so there one press is enough.
 ///
 /// The mark has to survive a pin reset, which clears GPREGRET but not RAM.
 /// It lives in the first word of our RAM, which every `memory.x` keeps out

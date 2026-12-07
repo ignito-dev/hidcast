@@ -25,7 +25,7 @@ cd "$(dirname "$0")"
 # the app's build checks what it bundles against that list, so a board
 # missing here doesn't go unnoticed. The other directories in boards/ still
 # build by name.
-supported=(mdkdongle)
+supported=(mdkdongle pca10059)
 
 board="${1:-mdkdongle}"
 shift || true

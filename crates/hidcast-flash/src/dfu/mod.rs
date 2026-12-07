@@ -2,7 +2,8 @@
 //! bootloader. A port of the essentials of `nrfdfu-rs`
 //! (knurling-rs, MIT/Apache-2.0).
 //!
-//! **Not yet tested on hardware**; only against the in-crate mock bootloader.
+//! Tested on a Holyiot-24031 (a PCA10059 clone) from macOS, and against the
+//! in-crate mock bootloader.
 
 pub mod init_packet;
 pub mod slip;
@@ -14,6 +15,10 @@ use crate::error::{Error, Result};
 use crate::flash::Activation;
 
 const PROTOCOL_VERSION: u8 = 1;
+
+/// How many read timeouts (a second each) the answer to the last step may
+/// take.
+const FINAL_EXECUTE_READS: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -169,8 +174,21 @@ impl<T: Read + Write> DfuConnection<T> {
 
     /// Send a request and return the response payload.
     fn request(&mut self, op: OpCode, payload: &[u8]) -> Result<Vec<u8>> {
+        self.request_within(op, payload, 1)
+    }
+
+    /// [`Self::request`], waiting up to `reads` read timeouts (a second each
+    /// on a serial port) for the response.
+    fn request_within(&mut self, op: OpCode, payload: &[u8], reads: u32) -> Result<Vec<u8>> {
         self.send(op, payload)?;
-        let r = self.read_frame()?;
+        let mut left = reads;
+        let r = loop {
+            left -= 1;
+            match self.read_frame() {
+                Err(Error::Timeout { .. }) if left > 0 => {}
+                r => break r?,
+            }
+        };
         if r.len() < 3 || r[0] != OpCode::Response as u8 {
             return Err(Error::Dfu(format!("malformed response {r:02x?}")));
         }
@@ -256,7 +274,9 @@ impl<T: Read + Write> DfuConnection<T> {
             // or a garbled reply means the bootloader is still there and
             // the image is not running.
             let last = done == image.len();
-            match self.request(OpCode::Execute, &[]) {
+            // Before it answers the last one, the bootloader checks the
+            // whole image and saves its settings: over a second for 256 KiB.
+            match self.request_within(OpCode::Execute, &[], if last { FINAL_EXECUTE_READS } else { 1 }) {
                 Ok(_) => {}
                 Err(e) if last && reply_lost(&e) => {
                     log::debug!("final execute: {e} (device probably reset)");

@@ -11,7 +11,15 @@ pub enum Bootloader {
         gpregret_magic: u8,
     },
     /// Nordic nRF5 SDK Open USB bootloader (Secure DFU over CDC ACM).
-    NordicOpenDfu { vid: u16, pid: u16, gpregret_magic: u8 },
+    NordicOpenDfu {
+        vid: u16,
+        pid: u16,
+        /// A GPIO the board wires to the chip's reset pin. This bootloader
+        /// stays in update mode after a pin reset and after nothing else
+        /// (it ignores GPREGRET), so the firmware reaches it by pulling its
+        /// own reset pin low through this one.
+        self_reset: Pin,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,19 +98,55 @@ pub const NICENANO: BoardProfile = BoardProfile {
     reset: ResetControl::Pads,
 };
 
-/// Nordic nRF52840 Dongle (PCA10059) with its stock Open USB bootloader.
-/// Not yet tested on hardware.
+/// Nordic nRF52840 Dongle (PCA10059) and its clones, with Nordic's Open USB
+/// bootloader. Tested on a clone, the Holyiot-24031, set up from macOS; a
+/// PCA10059 itself has not been tried.
+///
+/// The Holyiot-24031 as it arrives (read from its bootloader over DFU):
+/// - nRF52840 (variant AAD0), USB 1915:C00A "nRF52 Connectivity": Nordic's
+///   `ble-connectivity 0.1.0` at 0x23000 on an S132 5.0.0 SoftDevice at
+///   0x1000. Both are overwritten by the first set-up: our init packet asks
+///   for no SoftDevice, and the bootloader then writes from 0x1000.
+/// - Bootloader at 0xE0000, "Open DFU Bootloader", USB 1915:521F, a serial
+///   port. It takes commands only: it can't be asked for the flash, so the
+///   key can't be read back from it the way a UF2 drive shows it.
+/// - Its button is the chip's reset pin, and this bootloader stays in update
+///   mode after every pin reset: one press, a breathing red light, until it
+///   is unplugged or told to abort (it had not timed out after three
+///   minutes). P0.19 is wired to the reset pin so that firmware can press
+///   the button itself.
+/// - Its light is on the PCA10059's pins, all active low: P0.08 red, P1.09
+///   green and P0.12 blue (LD2 there, the one used), and green again on
+///   P0.06 (LD1 there, unused).
+/// - Both crystals are fitted. On the board tested the 32 MHz one runs about
+///   20 ppm fast and the 32.768 kHz one about 100 ppm fast.
+///
+/// A DFU transfer is one image from `app_start` through the key page, and
+/// the bootloader erases and writes all of it, about 0.2 s a page. So the
+/// key page sits straight after the room kept for the application. It can
+/// move when the firmware outgrows that: every write over DFU sends the key
+/// again. The bootloader refuses an image that reaches into the three pages
+/// below itself (from 0xDD000).
 pub const PCA10059: BoardProfile = BoardProfile {
     name: "pca10059",
     match_board_ids: &["PCA10059"],
-    bootloader: Bootloader::NordicOpenDfu { vid: 0x1915, pid: 0x521F, gpregret_magic: 0xB1 },
+    bootloader: Bootloader::NordicOpenDfu {
+        vid: 0x1915,
+        pid: 0x521F,
+        self_reset: Pin { port: 0, pin: 19, active_low: true },
+    },
     app_start: 0x0000_1000,
-    app_end: 0x000D_E000,
-    key_page: 0x000D_E000,
-    // LD2 blue on P0.12 (active low). LD1 green P0.06, LD2 red P0.08 / green P1.09.
-    led: Some(Pin { port: 0, pin: 12, active_low: true }),
-    rgb_led: None,
-    // SW2, the side button.
+    app_end: 0x0004_0000,
+    key_page: 0x0004_0000,
+    // LD1, green (unused: the RGB LED is).
+    led: Some(Pin { port: 0, pin: 6, active_low: true }),
+    // LD2.
+    rgb_led: Some(RgbLed {
+        red: Pin { port: 0, pin: 8, active_low: true },
+        green: Pin { port: 1, pin: 9, active_low: true },
+        blue: Pin { port: 0, pin: 12, active_low: true },
+    }),
+    // The button on the end (SW2 on a PCA10059).
     reset: ResetControl::Button,
 };
 
@@ -151,10 +195,11 @@ pub const MDK_DONGLE: BoardProfile = BoardProfile {
 pub const ALL: &[BoardProfile] = &[NICENANO, PCA10059, MDK_DONGLE];
 
 /// The boards HIDCast supports: the app bundles firmware for these and sets
-/// up only these. For now that is the one board tested end to end from every
-/// host. The nice!nano clone tested can't be found by a Windows host (its
-/// radio is off frequency) and the PCA10059 has never been run.
-pub const SUPPORTED: &[BoardProfile] = &[MDK_DONGLE];
+/// up only these. The MDK dongle is tested end to end from macOS and Windows
+/// hosts; the PCA10059 profile on a Holyiot-24031 from macOS so far. The
+/// nice!nano clone tested can't be found by a Windows host (its radio is off
+/// frequency).
+pub const SUPPORTED: &[BoardProfile] = &[MDK_DONGLE, PCA10059];
 
 /// Is `name` a board in [`SUPPORTED`]?
 pub fn is_supported(name: &str) -> bool {
@@ -193,8 +238,8 @@ mod tests {
             assert!(is_supported(b.name));
         }
         assert!(is_supported("mdkdongle"));
+        assert!(is_supported("pca10059"));
         assert!(!is_supported("nicenano"));
-        assert!(!is_supported("pca10059"));
         assert!(!is_supported("nope"));
     }
 
