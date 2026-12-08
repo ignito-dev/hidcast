@@ -8,13 +8,13 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, WindowExt as _};
+use gpui_kit::component::{Disableable as _, Icon, IconName, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::app::{HidcastView, mono_font};
 use super::theme::{self, Palette, size};
-use super::widgets::{self, CapOn, CapSize, keycap};
+use super::widgets::{self, CapOn, CapSize, Control as _, keycap};
 use crate::controller::editing::{self, MacroDraft, Mods, OS_CHOICES, StepDraft, StepKind};
 use crate::controller::typing;
 use crate::controller::{TargetOs, UiCommand, UiState, copy, target};
@@ -68,8 +68,8 @@ impl HidcastView {
                         .items_center()
                         .gap(px(8.))
                         .child(div().flex_1().min_w_0().text_size(px(size::SMALL)).text_color(theme::red()).line_clamp(2).children(problem))
-                        .child(Button::new("ed-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                        .child(Button::new("ed-save").primary().label("Save").disabled(!ok).on_click(move |_, window, cx| {
+                        .child(Button::new("ed-cancel").ctl().label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("ed-save").ctl().primary().label("Save").disabled(!ok).on_click(move |_, window, cx| {
                             let saved = v2.update(cx, |this, _| {
                                 let set = this.editor.as_ref().map(|e| editing::to_set(&e.drafts));
                                 match set {
@@ -214,20 +214,20 @@ impl HidcastView {
                         )
                     })
                     .child(keycap(d.slot.map(|s| s.to_string()).unwrap_or_else(|| "–".into()), CapSize::Small, CapOn::Surface, p))
-                    .child(Button::new(("ed-up", i)).ghost().xsmall().icon(Icon::new(IconName::ChevronUp)).accessibility_label("Move up").disabled(i == 0).on_click(act(|t, i, _, cx| {
+                    .child(Button::new(("ed-up", i)).ghost().ctl_icon().icon(Icon::new(IconName::ChevronUp)).accessibility_label("Move up").disabled(i == 0).on_click(act(|t, i, _, cx| {
                         if let Some(e) = t.editor.as_mut() {
                             e.drafts.swap(i - 1, i);
                         }
                         cx.notify();
                     })))
-                    .child(Button::new(("ed-down", i)).ghost().xsmall().icon(Icon::new(IconName::ChevronDown)).accessibility_label("Move down").disabled(i + 1 == n).on_click(act(|t, i, _, cx| {
+                    .child(Button::new(("ed-down", i)).ghost().ctl_icon().icon(Icon::new(IconName::ChevronDown)).accessibility_label("Move down").disabled(i + 1 == n).on_click(act(|t, i, _, cx| {
                         if let Some(e) = t.editor.as_mut() {
                             e.drafts.swap(i, i + 1);
                         }
                         cx.notify();
                     })))
-                    .child(Button::new(("ed-edit", i)).outline().xsmall().label("Edit").on_click(act(|t, i, w, cx| t.edit_macro(i, w, cx))))
-                    .child(Button::new(("ed-del", i)).ghost().xsmall().icon(Icon::new(IconName::Delete)).accessibility_label("Delete macro").on_click(act(|t, i, _, cx| {
+                    .child(Button::new(("ed-edit", i)).outline().ctl().label("Edit").on_click(act(|t, i, w, cx| t.edit_macro(i, w, cx))))
+                    .child(Button::new(("ed-del", i)).ghost().ctl_icon().icon(Icon::new(IconName::Delete)).accessibility_label("Delete macro").on_click(act(|t, i, _, cx| {
                         if let Some(e) = t.editor.as_mut() {
                             e.drafts.remove(i);
                         }
@@ -236,7 +236,7 @@ impl HidcastView {
             );
         }
         let view = cx.entity().downgrade();
-        col.child(div().flex().mt(px(12.)).child(Button::new("ed-add").outline().small().icon(Icon::new(IconName::Plus)).label("Add macro").on_click(move |_, window, cx| {
+        col.child(div().flex().mt(px(12.)).child(Button::new("ed-add").outline().ctl().icon(Icon::new(IconName::Plus)).label("Add macro").on_click(move |_, window, cx| {
             let _ = view.update(cx, |this, cx| {
                 let Some(e) = this.editor.as_mut() else { return };
                 let name = editing::new_name(&e.drafts);
@@ -261,7 +261,7 @@ impl HidcastView {
         let line = |l: &'static str, right: AnyElement| div().flex().items_center().gap(px(12.)).min_h(px(32.)).child(label(l)).child(div().flex_1().min_w_0().child(right));
 
         let view = cx.entity().downgrade();
-        let back = Button::new("ed-back").ghost().small().icon(Icon::new(IconName::ChevronLeft)).label("All macros").on_click(move |_, _, cx| {
+        let back = Button::new("ed-back").ghost().ctl_ghost().icon(Icon::new(IconName::ChevronLeft)).label("All macros").on_click(move |_, _, cx| {
             let _ = view.update(cx, |this, cx| {
                 if let Some(e) = this.editor.as_mut() {
                     e.open = None;
@@ -276,7 +276,7 @@ impl HidcastView {
         let slot = d.slot;
         let slot_menu = Button::new("ed-slot")
             .outline()
-            .small()
+            .ctl()
             .dropdown_caret(true)
             .label(slot.map(|s| format!("Key {s}")).unwrap_or_else(|| "None".into()))
             .dropdown_menu(move |mut menu, _, _| {
@@ -331,7 +331,7 @@ impl HidcastView {
         let mut add = div().flex().flex_wrap().gap(px(8.)).mt(px(4.));
         for k in StepKind::OFFERED {
             let view = cx.entity().downgrade();
-            add = add.child(Button::new(SharedString::from(format!("ed-add-{}", k.label()))).ghost().small().icon(Icon::new(IconName::Plus)).label(k.label()).on_click(move |_, window, cx| {
+            add = add.child(Button::new(SharedString::from(format!("ed-add-{}", k.label()))).ghost().ctl_ghost().icon(Icon::new(IconName::Plus)).label(k.label()).on_click(move |_, window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     this.with_draft(true, window, cx, |d| d.steps.push(StepDraft::new(k)));
                     if k == StepKind::Keys
@@ -351,7 +351,7 @@ impl HidcastView {
         let view = cx.entity().downgrade();
         let test = Button::new("ed-test")
             .outline()
-            .small()
+            .ctl()
             .icon(Icon::new(IconName::Play))
             .label("Test run…")
             .disabled(!can_test)
@@ -393,7 +393,7 @@ impl HidcastView {
     ) -> Div {
         let view = cx.entity().downgrade();
         let kind = st.kind;
-        let kind_menu = Button::new(("ed-kind", j)).ghost().xsmall().dropdown_caret(true).label(kind.label()).dropdown_menu(move |mut menu, _, _| {
+        let kind_menu = Button::new(("ed-kind", j)).ghost().ctl_ghost().dropdown_caret(true).label(kind.label()).dropdown_menu(move |mut menu, _, _| {
             for k in StepKind::OFFERED {
                 let v = view.clone();
                 menu = menu.item(PopupMenuItem::new(k.label()).checked(k == kind).on_click(move |_, window, cx| {
@@ -418,7 +418,7 @@ impl HidcastView {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(div().flex_1().child(Input::new(&f).small().aria_label(kind.label())))
+                        .child(div().flex_1().child(Input::new(&f).aria_label(kind.label())))
                         .when(kind == StepKind::Wait, |d| d.child(div().text_color(p.muted).child("ms"))),
                 );
                 if kind == StepKind::Type {
@@ -489,7 +489,7 @@ impl HidcastView {
                         }
                     });
                 let view = cx.entity().downgrade();
-                let as_text = Button::new(("ed-astext", j)).ghost().xsmall().label("Type it").tooltip("Type the combination as text, such as Ctrl+Alt+Del").on_click(move |_, window, cx| {
+                let as_text = Button::new(("ed-astext", j)).ghost().ctl_ghost().label("Type it").tooltip("Type the combination as text, such as Ctrl+Alt+Del").on_click(move |_, window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         let Some(e) = this.editor.as_mut() else { return };
                         e.capturing = None;
@@ -539,9 +539,9 @@ impl HidcastView {
                     .child(div().w(px(18.)).text_color(p.muted).font_features(theme::tabular()).child(format!("{}", j + 1)))
                     .child(kind_menu)
                     .child(div().flex_1())
-                    .child(Button::new(("st-up", j)).ghost().xsmall().icon(Icon::new(IconName::ChevronUp)).accessibility_label("Move step up").disabled(j == 0).on_click(act(|d, j| d.steps.swap(j - 1, j))))
-                    .child(Button::new(("st-down", j)).ghost().xsmall().icon(Icon::new(IconName::ChevronDown)).accessibility_label("Move step down").disabled(j + 1 == n).on_click(act(|d, j| d.steps.swap(j, j + 1))))
-                    .child(Button::new(("st-del", j)).ghost().xsmall().icon(Icon::new(IconName::Delete)).accessibility_label("Delete step").on_click(act(|d, j| {
+                    .child(Button::new(("st-up", j)).ghost().ctl_icon().icon(Icon::new(IconName::ChevronUp)).accessibility_label("Move step up").disabled(j == 0).on_click(act(|d, j| d.steps.swap(j - 1, j))))
+                    .child(Button::new(("st-down", j)).ghost().ctl_icon().icon(Icon::new(IconName::ChevronDown)).accessibility_label("Move step down").disabled(j + 1 == n).on_click(act(|d, j| d.steps.swap(j, j + 1))))
+                    .child(Button::new(("st-del", j)).ghost().ctl_icon().icon(Icon::new(IconName::Delete)).accessibility_label("Delete step").on_click(act(|d, j| {
                         d.steps.remove(j);
                     }))),
             )
@@ -591,8 +591,8 @@ impl HidcastView {
                         .flex()
                         .justify_end()
                         .gap(px(8.))
-                        .child(Button::new("test-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                        .child(Button::new("test-run").primary().label("Run now").disabled(problem.is_some()).on_click(move |_, window, cx| {
+                        .child(Button::new("test-cancel").ctl().label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("test-run").ctl().primary().label("Run now").disabled(problem.is_some()).on_click(move |_, window, cx| {
                             c.send(UiCommand::TestMacro(mm.clone()));
                             window.close_dialog(cx);
                         })),

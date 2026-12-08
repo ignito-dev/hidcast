@@ -23,6 +23,7 @@ use gpui_kit::*;
 
 use super::app::{HidcastView, Mode};
 use super::theme::{self, Palette, size};
+use super::widgets::Control as _;
 use crate::controller::{UiCommand, copy};
 use crate::qr::{QUIET, Qr};
 
@@ -62,7 +63,7 @@ impl HidcastView {
                 let paired = this.state.pairing.as_ref().is_some_and(|v| v.connected);
                 (this.pair_body(token, &p), paired.then(|| copy::quit_app(this.state.platform)))
             });
-            let quit = quit.map(|label| Button::new("pair-quit").outline().label(label).on_click(|_, _, cx| cx.quit()));
+            let quit = quit.map(|label| Button::new("pair-quit").ctl().outline().label(label).on_click(|_, _, cx| cx.quit()));
             let (v2, v3) = (view.clone(), view.clone());
             dialog
                 .w(px(440.))
@@ -73,7 +74,7 @@ impl HidcastView {
                 .on_close(move |_, _, cx| {
                     let _ = v2.update(cx, |this, _| this.end_pairing(token));
                 })
-                .footer(div().flex().justify_end().gap(px(8.)).children(quit).child(Button::new("pair-done").primary().label("Done").on_click(
+                .footer(div().flex().justify_end().gap(px(8.)).children(quit).child(Button::new("pair-done").ctl().primary().label("Done").on_click(
                     move |_, window, cx| {
                         let _ = v3.update(cx, |this, _| this.end_pairing(token));
                         window.close_dialog(cx);
