@@ -154,6 +154,8 @@ pub struct HidcastView {
     focus: FocusHandle,
     /// The primary button.
     primary_focus: FocusHandle,
+    /// Where the body is scrolled to (its pill reads it).
+    body_scroll: ScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -195,6 +197,7 @@ impl HidcastView {
             demo_dialog: None,
             focus: cx.focus_handle(),
             primary_focus: cx.focus_handle(),
+            body_scroll: ScrollHandle::default(),
             state,
             _subs: subs,
         }
@@ -331,6 +334,8 @@ impl HidcastView {
             match which {
                 "clipboard" => self.open_type_preview(DEMO_CLIP.to_string(), Source::Clipboard, window, cx),
                 "type-text" => self.open_type_preview(DEMO_FILE.to_string(), Source::File("restart-pumps.sh".into()), window, cx),
+                // Longer than the preview shows at once: its box scrolls.
+                "type-text-long" => self.open_type_preview(DEMO_FILE.repeat(3), Source::File("restart-pumps.sh".into()), window, cx),
                 "confirm" => self.open_confirm("Login".into(), false, window, cx),
                 "focus" => self.primary_focus.focus(window, cx),
                 "more" => self.more_keys = true,
@@ -449,7 +454,7 @@ impl Render for HidcastView {
             .text_size(px(size::BODY))
             .bg(p.surface)
             .child(self.header(&s, local, &p, cx))
-            .child(div().id("body").flex_1().min_h_0().overflow_y_scroll().child(body))
+            .child(widgets::scroll_body("body", &self.body_scroll, MARGIN, body).flex_1().min_h_0())
             .child(if local { self.usb_footer(&s, &p).into_any_element() } else { self.footer(&s, &p).into_any_element() })
     }
 }

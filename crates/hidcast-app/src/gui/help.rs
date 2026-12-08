@@ -25,13 +25,11 @@ impl HidcastView {
     pub(super) fn open_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity().downgrade();
         let p = Palette::get(cx);
-        window.open_dialog(cx, move |dialog, window, cx| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             let Some(v) = view.upgrade() else { return dialog };
+            // Taller than the window, the sheet scrolls its body, as the
+            // settings do.
             let body = help_body(&v.read(cx).state, &p);
-            // Scroll inside the sheet when it is taller than the window, as
-            // the settings do.
-            let room = (window.viewport_size().height - px(super::settings::SHEET_CHROME)).max(px(120.));
-            let body = div().id("help-scroll").max_h(room).overflow_y_scroll().child(body);
             dialog
                 .w(px(460.))
                 .bg(p.raised)

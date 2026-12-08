@@ -160,7 +160,8 @@ impl HidcastView {
             None => self.macro_list(p, cx).into_any_element(),
             Some(i) => self.macro_page(i, p, window, cx).into_any_element(),
         };
-        div().id("editor-scroll").max_h(px(470.)).overflow_y_scroll().pr(px(4.)).child(inner).into_any_element()
+        // Longer than the window has room for, the sheet scrolls it.
+        inner
     }
 
     fn macro_list(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
