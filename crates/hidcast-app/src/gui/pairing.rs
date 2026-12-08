@@ -1,15 +1,22 @@
 //! "Pair a phone…": the QR code that HIDCast on a phone scans to add a
-//! saved receiver.
+//! saved receiver. Opened from the settings, and from the view of a
+//! receiver plugged into this computer.
 //!
 //! The QR code is the receiver's key: it stays valid for as long as the
 //! receiver keeps that key, whatever happens to this dialog. The dialog
 //! says so, and closes itself after [`OPEN_FOR`].
+//!
+//! While it is open this computer keeps off the receiver, so the phone can
+//! connect as soon as it has scanned (the controller does that, and says so
+//! in [`PairingView`](crate::controller::PairingView)). When the receiver
+//! is plugged in here and reports that a phone connected, the QR code makes
+//! way for that news.
 
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::{Icon, IconName, WindowExt as _};
 use gpui_kit::*;
 
 use super::app::{HidcastView, Mode};
@@ -34,7 +41,7 @@ pub struct PairDialog {
 }
 
 impl HidcastView {
-    /// Open the dialog for a saved receiver, on top of Settings.
+    /// Open the dialog for a saved receiver, on top of whatever is showing.
     pub(super) fn open_pair_phone(&mut self, dev_id: u64, name: String, window: &mut Window, cx: &mut Context<Self>) {
         self.pair_token += 1;
         let token = self.pair_token;
@@ -91,10 +98,26 @@ impl HidcastView {
     fn pair_body(&mut self, token: u64, p: &Palette) -> AnyElement {
         let room = |text: &str, color: Hsla| div().h(px(QR_ROOM)).flex().items_center().justify_center().text_color(color).child(text.to_string());
         let column = div().flex().flex_col().items_center().gap(px(14.));
-        let invite = self.state.pairing.as_ref().map(|v| (v.invite.0.clone(), v.name.clone()));
-        let (Some((text, name)), Some(dialog)) = (invite, self.pairing.as_mut().filter(|d| d.token == token)) else {
+        let platform = self.state.platform;
+        let (Some(view), Some(dialog)) = (self.state.pairing.clone(), self.pairing.as_mut().filter(|d| d.token == token)) else {
             // The controller answers within a frame or two.
             return column.child(room("", p.muted)).into_any_element();
+        };
+        let name = view.name;
+        // A phone connected: the QR code has done its work. The news takes
+        // its place, at its size, so the dialog doesn't jump.
+        let Some(text) = view.invite.map(|i| i.0).filter(|_| !view.connected) else {
+            dialog.qr = None;
+            let news = div()
+                .h(px(QR_ROOM))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .child(Icon::new(IconName::CircleCheck).size(px(44.)).text_color(theme::green()))
+                .child(div().text_size(px(size::TITLE)).font_weight(FontWeight::SEMIBOLD).child(copy::PAIR_CONNECTED));
+            return column.child(news).child(div().text_center().text_color(p.muted).child(copy::pair_connected(&name, platform))).into_any_element();
         };
         if dialog.qr.as_ref().is_none_or(|(made_from, _)| *made_from != text) {
             dialog.qr = Some((text.clone(), Qr::new(&text).ok().map(Rc::new)));
@@ -106,6 +129,7 @@ impl HidcastView {
         column
             .child(code)
             .child(div().text_center().child(copy::PAIR_SCAN))
+            .children(view.link_paused.then(|| div().text_center().text_size(px(size::SMALL)).text_color(p.muted).child(copy::pair_paused(platform))))
             .child(div().text_center().text_size(px(size::SMALL)).text_color(p.muted).child(copy::pair_warning(&name)))
             .into_any_element()
     }

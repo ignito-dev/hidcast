@@ -37,6 +37,11 @@ pub mod request {
     pub const ENTER_BOOTLOADER: u8 = 0x02;
     /// OUT, no data: blink the LED.
     pub const IDENTIFY: u8 = 0x03;
+    /// IN: one byte, the receiver's Bluetooth link ([`super::LinkState`]).
+    /// Firmware 0.2.11 and later; older firmware stalls it. Release firmware
+    /// answers it too: it tells whoever is on USB only what the receiver's
+    /// light already shows.
+    pub const GET_LINK: u8 = 0x04;
     /// OUT, wValue = 0..=1: test mode that types a fixed string on the HID
     /// keyboard (bring-up only; compiled out of release firmware).
     pub const TEST_TYPE: u8 = 0x10;
@@ -50,6 +55,39 @@ pub mod request {
     /// **Dev firmware only**.
     pub const GET_CLOCK_SAMPLE: u8 = 0x12;
 }
+
+/// The receiver's Bluetooth link, as [`request::GET_LINK`] reports it: the
+/// states its light shows. The host app reads it from a receiver plugged
+/// into its own computer, to tell when another controller (a phone that was
+/// just given the key) has connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LinkState {
+    /// Bluetooth is not running (yet), or failed to start.
+    Idle = 0,
+    /// Nothing is connected: any controller can connect.
+    Advertising = 1,
+    /// Something is connected and has not proved that it holds the key.
+    Connected = 2,
+    /// A controller that holds the key is connected.
+    SessionActive = 3,
+}
+
+impl LinkState {
+    /// Decode a `GET_LINK` reply. `None`: empty, or a state this version
+    /// doesn't know.
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        match *data.first()? {
+            0 => Some(LinkState::Idle),
+            1 => Some(LinkState::Advertising),
+            2 => Some(LinkState::Connected),
+            3 => Some(LinkState::SessionActive),
+            _ => None,
+        }
+    }
+}
+
+pub const LINK_STATE_LEN: usize = 1;
 
 /// Firmware build flavor, see `firmware/build.sh`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,6 +359,15 @@ pub const BLE_MID_CARRIER_MHZ: f64 = 2440.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_state_round_trips_and_refuses_the_unknown() {
+        for l in [LinkState::Idle, LinkState::Advertising, LinkState::Connected, LinkState::SessionActive] {
+            assert_eq!(LinkState::decode(&[l as u8]), Some(l));
+        }
+        assert_eq!(LinkState::decode(&[]), None);
+        assert_eq!(LinkState::decode(&[4]), None);
+    }
 
     fn info(flavor: Option<Flavor>) -> DeviceInfo {
         DeviceInfo { target_os: None, ..info_os(flavor, None) }

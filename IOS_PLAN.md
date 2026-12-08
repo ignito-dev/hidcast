@@ -176,7 +176,11 @@ another number is reported as another version of HIDCast.
 one implementation and one test vector.
 
 - Settings → Receiver has **"Pair a phone…"** (`gui/pairing.rs`), which works without the dongle
-  plugged in. It shows the QR code with "This QR code is the key: anyone who scans or
+  plugged in, and so does the view of a receiver plugged into the computer. While the dialog is
+  open the desktop drops its own Bluetooth link to that receiver (one connection at a time), so
+  the phone connects right after the scan. A receiver on the computer's USB reports its link
+  (`GET_LINK`, firmware 0.2.11), and the dialog then says "Phone connected" in place of the QR
+  code. It shows the QR code with "This QR code is the key: anyone who scans or
   photographs it can control <receiver>, until its receiver is given a new key." It closes
   itself after 5 minutes. Closing the dialog only takes the invite off the screen: a copy that
   was photographed or saved stays valid.

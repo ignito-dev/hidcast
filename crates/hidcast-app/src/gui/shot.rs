@@ -121,6 +121,8 @@ pub const PHASES: &[&str] = &[
     "settings-target",
     "receivers",
     "pair-qr",
+    "usb-pair",
+    "usb-pair-connected",
     "hotkey-record",
     "macro-editor",
     "macro-step-edit",
@@ -270,6 +272,7 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
                 "settings-backup" => Some("settings"),
                 "receivers" => Some("receivers"),
                 "pair-qr" => Some("pair-qr"),
+                "usb-pair" | "usb-pair-connected" => Some("usb-pair"),
                 _ => None,
             };
             let sizes: &[(f32, f32, &str)] = if also_min(phase) {

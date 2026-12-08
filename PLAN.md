@@ -395,6 +395,8 @@ someone plugs them into a host again. So:
   age, to show what they run and to decide whether and how to update them, so
   `DeviceInfo::decode` keeps a decoder for each older layout and reports the missing fields as
   unknown. Those decoders stay for as long as such receivers may be out there.
+- **New USB requests get new numbers.** `GET_LINK` (0x04, firmware 0.2.11) reports the Bluetooth
+  link. Older firmware stalls a request it doesn't know, and the app takes that as "can't say".
 - `PROTO_VERSION` (1) is in `Hello`, `Challenge` and the advertisement; a mismatch is rejected.
 - The pairing invite format has its own version byte and fixed test vector (§6b).
 

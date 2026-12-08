@@ -383,6 +383,9 @@ the measured error.
 - **Deploy release firmware.** The released apps bundle it, and so does the quick start above
   (`FLAVOR=release ./firmware/build.sh all`). `hidcast flash --firmware
   firmware/dist/release/hidcast-<board>.bin` writes a release image whatever else is built.
+  - Over USB, release firmware tells the computer it is plugged into what it is (version,
+    board, key ID) and, from 0.2.11, what its Bluetooth link is doing, which its light shows
+    anyway. It blinks its light when asked. Nothing else.
   - Release firmware refuses bootloader requests over USB, so the target PC can't use them.
     `hidcast flash --update` reaches the bootloader over an authenticated Bluetooth session
     instead, when the dongle is plugged into this computer.
@@ -402,13 +405,21 @@ the measured error.
   passwords for as long as they like, and the keys stay valid until each receiver is given a
   new one (**Replace key…**), so pick a long password and keep the file somewhere safe. A
   forgotten password can't be recovered.
-- **Pairing a phone hands it the receiver's key.** Settings → **Receiver → Pair a phone…** (or
-  `hidcast receivers share NAME`, in a terminal) shows a QR code for HIDCast on the phone to
-  scan. The QR code is the key, in the clear: anyone who scans or photographs it, or sees it in
-  a screen share, can control that computer until the receiver is given a new key (**Replace
-  key…**). So show it only where nobody else can see the screen. It needs no dongle on USB.
+- **Pairing a phone hands it the receiver's key.** **Pair a phone…**, in the view of a receiver
+  plugged into this computer and in Settings → **Receiver** (or `hidcast receivers share NAME`,
+  in a terminal), shows a QR code for HIDCast on the phone to scan. The QR code is the key, in
+  the clear: anyone who scans or photographs it, or sees it in a screen share, can control that
+  computer until the receiver is given a new key (**Replace key…**). So show it only where
+  nobody else can see the screen. It needs no dongle on USB.
   Closing the dialog, which it also does by itself after 5 minutes, only takes the QR code off
   the screen; a copy of it stays valid.
+  - A receiver takes one Bluetooth connection at a time. While the dialog is open the app
+    drops its own connection to that receiver, so the phone can connect as soon as it has
+    scanned, and connects again when the dialog closes (once the phone has let go).
+  - With the receiver plugged into this computer (firmware 0.2.11 or later), the dialog says
+    **Phone connected** when a controller that holds the key connects, and takes the QR code
+    off the screen. The receiver tells the app over USB; a receiver plugged in elsewhere
+    can't, so the dialog then just shows the QR code.
 - No forward secrecy: anyone who obtains the key could decrypt recorded traffic.
 
 Details are in PLAN.md §4.
@@ -433,7 +444,7 @@ moves weekly).
   `released.png` is `released-windows-light.png`, `controlling.png` is `captured-light.png`.
   (CI's `screenshots` job makes the same renders when CI is run by hand.)
 - A dongle plugged into this computer gets a panel in the window: set up a new one (name + target
-  keyboard layout), or update / identify / rename / re-key / forget one. Take control is disabled
+  keyboard layout), or update / identify / rename / re-key / forget one, or pair a phone with it. Take control is disabled
   while the selected receiver itself is plugged in here (it would loop). The firmware it writes is
   the one bundled at build time (`embed-firmware`, on by default: `firmware/dist/hidcast-<board>.bin`
   plus its `.flavor` / `.version`, or `$HIDCAST_FIRMWARE_DIR`), so rebuild the app after
