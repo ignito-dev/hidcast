@@ -1,0 +1,4 @@
+# Shell scripts and git hooks run under bash on every OS, Git Bash included:
+# keep them LF even where core.autocrlf would turn them into CRLF.
+*.sh text eol=lf
+.githooks/* text eol=lf
