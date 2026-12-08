@@ -129,6 +129,7 @@ pub const PHASES: &[&str] = &[
     "macro-step-edit",
     "send-keys-recent",
     "type-text",
+    "type-text-long",
     "type-text-sending",
 ];
 
@@ -272,6 +273,7 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
                 "macro-editor" => Some("macro-editor"),
                 "macro-step-edit" => Some("macro-step-edit"),
                 "type-text" => Some("type-text"),
+                "type-text-long" => Some("type-text-long"),
                 "settings-keys" => Some("settings-keys"),
                 "keys-save" => Some("keys-save"),
                 "keys-load" => Some("keys-load"),
