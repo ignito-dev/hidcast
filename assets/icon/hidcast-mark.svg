@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="241.5 231.5 772 772" width="772" height="772">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="241.25 240.5 760 760" width="760" height="760">
   <title>HIDCast</title>
   <!-- Logomark without the app-icon tile. The keycap uses currentColor so it
        adapts to light/dark; its arrows are cut out of the face, so the base
@@ -13,6 +13,13 @@
         <path d="M 564.8,738.7 Q 573.7,747.7 564.8,756.7 L 536.6,782 C 531,787 523.8,784.5 523.8,777.3 V 718.2 C 523.8,710.8 531,708.6 536.6,713.5 Z"/>
       </g>
     </mask>
+    <mask id="usb-holes" maskUnits="userSpaceOnUse" x="907" y="282" width="94" height="128">
+      <rect x="907" y="282" width="94" height="128" fill="#FFFFFF"/>
+      <g fill="#000000">
+        <rect x="952" y="305" width="24" height="24" rx="4"/>
+        <rect x="952" y="363" width="24" height="24" rx="4"/>
+      </g>
+    </mask>
   </defs>
   <rect x="241.5" y="567.5" width="422.5" height="426.5" rx="101" fill="currentColor" fill-opacity="0.45"/>
   <rect x="261.5" y="567.5" width="382" height="357" rx="84" fill="currentColor" mask="url(#keycap-arrows)"/>
@@ -23,11 +30,9 @@
     <circle cx="741.9" cy="462.2" r="19"/>
   </g>
 
-  <rect x="752" y="241" width="261.5" height="197.5" rx="48" fill="#3D7DFA"/>
-  <g fill="#E3ECFF">
-    <path d="M 774.5,291 H 777.5 A 128,128 0 0 1 905.5,419 H 887.5 A 110,110 0 0 0 777.5,309 H 774.5 Z"/>
-    <path d="M 774.5,333 H 777.5 A 86,86 0 0 1 863.5,419 H 845.5 A 68,68 0 0 0 777.5,351 H 774.5 Z"/>
-    <path d="M 774.5,375 H 778.5 A 44,44 0 0 1 822.5,419 H 804.5 A 26,26 0 0 0 778.5,393 H 774.5 Z"/>
-  </g>
-  <rect x="827.8" y="453.5" width="121" height="21.5" rx="10.75" fill="#3D7DFA"/>
+  <!-- The receiver: a stubby USB dongle with the Bluetooth symbol. Its plug
+       is currentColor, as the keycap is, with the two contact holes cut out. -->
+  <rect x="907" y="282" width="94" height="128" rx="15" fill="currentColor" fill-opacity="0.45" mask="url(#usb-holes)"/>
+  <rect x="775" y="247" width="152" height="198" rx="37" fill="#3D7DFA"/>
+  <path d="M 823 321.5 L 881 370.5 L 851 395 V 297 L 881 321.5 L 823 370.5" fill="none" stroke="#F3F6FC" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
