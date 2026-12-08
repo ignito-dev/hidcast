@@ -21,8 +21,8 @@ use super::settings::HotkeyRec;
 use super::typetext::Source;
 use super::overlay;
 use super::route::{self, Route, RouteMode};
-use super::theme::{self, Palette, size};
-use super::widgets::{self, CapOn, CapSize, keycap, keycaps};
+use super::theme::{self, Palette, Signal, size};
+use super::widgets::{self, CapOn, CapSize, Control as _, keycap, keycaps};
 use crate::controller::macros::{SoftKeyEntry, soft_key_groups, soft_keys};
 use crate::controller::typing::TypeOptions;
 use crate::controller::target::OVERRIDE_CHOICES;
@@ -36,28 +36,33 @@ use hidcast_link::Layout;
 
 const FLOW_MS: f32 = 380.;
 
-/// The hero's fixed geometry (px). The sum, [`hero::H`], is the same in
-/// every state: nothing below the hero moves when the state changes.
+/// The hero panel's fixed geometry (px). The sum, [`hero::H`], is the same
+/// in every state: nothing below the hero moves when the state changes.
 pub mod hero {
-    pub const TOP: f32 = 12.;
+    use super::widgets::PANEL_EDGE;
+    /// Between the panel's edge and what is in it.
+    pub const PAD: f32 = 14.;
+    pub const TOP: f32 = PAD;
     pub const ROUTE: f32 = super::route::NODE_H;
-    pub const HEADING_GAP: f32 = 18.;
+    pub const HEADING_GAP: f32 = 12.;
     pub const HEADING: f32 = 28.;
     pub const DETAIL_GAP: f32 = 4.;
     /// One sentence (two lines at most).
     pub const DETAIL: f32 = 40.;
     /// With the detail's free second line (the sentence is one line as a
-    /// rule) the button has the same space above it as below.
-    pub const BUTTON_GAP: f32 = KEYS_GAP - DETAIL / 2.;
+    /// rule) the button has more space above it than below.
+    pub const BUTTON_GAP: f32 = 4.;
     pub const BUTTON: f32 = 44.;
-    pub const KEYS_GAP: f32 = 26.;
-    /// The shortcut that does what the button does, in small.
-    pub const KEYS: f32 = 22.;
-    pub const BOTTOM: f32 = 4.;
-    pub const H: f32 = TOP + ROUTE + HEADING_GAP + HEADING + DETAIL_GAP + DETAIL + BUTTON_GAP + BUTTON + KEYS_GAP + KEYS + BOTTOM;
+    pub const KEYS_GAP: f32 = PAD;
+    /// The strip along the panel's bottom: the shortcut that does what the
+    /// button does, in small, as the legend under a console's button.
+    pub const KEYS: f32 = 36.;
+    pub const H: f32 = 2. * PANEL_EDGE + TOP + ROUTE + HEADING_GAP + HEADING + DETAIL_GAP + DETAIL + BUTTON_GAP + BUTTON + KEYS_GAP + KEYS;
 }
-/// The captured frame's width, reserved in every state.
-pub const FRAME: f32 = 3.;
+/// The window's side margin (px): the panels' distance from its edges.
+pub const MARGIN: f32 = 12.;
+/// The header's height (px).
+pub const HEADER: f32 = 44.;
 
 /// Sends commands to the controller (a no-op for canned states).
 #[derive(Clone, Default)]
@@ -404,8 +409,6 @@ impl Render for HidcastView {
         }
         let p = Palette::get(cx);
         let s = self.state.clone();
-        let captured = banner::is_captured(&s.phase);
-
         let local = usb_view::ui_mode(&s) == UiMode::LocalReceiver;
         let body: AnyElement = if local {
             self.usb_view(&s, &p, window, cx).into_any_element()
@@ -420,8 +423,6 @@ impl Render for HidcastView {
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);
         }
-        // An offscreen render has no window to round its corners.
-        let corner = if self.mode == Mode::Shot { 0. } else { super::native::window_corner_radius() };
         div()
             .id("hidcast")
             .track_focus(&self.focus)
@@ -440,27 +441,10 @@ impl Render for HidcastView {
             .flex_col()
             .text_color(p.text)
             .text_size(px(size::BODY))
-            // A 3 px frame round the whole window, reserved in every state:
-            // blue while captured, the surface colour otherwise, so the
-            // content never moves when it appears. It is the window's own
-            // background showing round the content, so its outer edge is
-            // the window's, rounded corners included; the content's bottom
-            // corners are rounded to match, which keeps the frame 3 px wide
-            // round the corner instead of cut off by it.
-            .bg(if captured { theme::control() } else { p.surface })
-            .p(px(FRAME))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .bg(p.surface)
-                    .rounded_b(px((corner - FRAME).max(0.)))
-                    .child(self.header(&s, local, &p, cx))
-                    .child(div().id("body").flex_1().min_h_0().overflow_y_scroll().child(body))
-                    .child(if local { self.usb_footer(&s, &p).into_any_element() } else { self.footer(&s, &p).into_any_element() }),
-            )
+            .bg(p.surface)
+            .child(self.header(&s, local, &p, cx))
+            .child(div().id("body").flex_1().min_h_0().overflow_y_scroll().child(body))
+            .child(if local { self.usb_footer(&s, &p).into_any_element() } else { self.footer(&s, &p).into_any_element() })
     }
 }
 
@@ -549,37 +533,55 @@ impl HidcastView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(10.))
-            .pl(px(6.))
-            .child(img(assets::mark(p.dark)).size(px(34.)))
-            .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child("HIDCast"));
+            .gap(px(9.))
+            .child(img(assets::mark(p.dark)).size(px(30.)))
+            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("HIDCast"));
+
+        // One bar for what the header can do: the receiver's controls, then
+        // settings, with a short line between each.
+        let mut tools: Vec<AnyElement> = Vec::new();
+        if !local && !s.receivers.is_empty() {
+            tools.push(picker.into_any_element());
+        }
+        if !local && s.target.is_some() {
+            tools.push(
+                div()
+                    .id("signal")
+                    .px(px(8.))
+                    .py(px(6.))
+                    .when(!s.link_up, |d| d.opacity(0.45))
+                    .child(widgets::signal_bars(bars, p))
+                    .tooltip(move |window, cx| Tooltip::new(sig_tip.clone()).build(window, cx))
+                    .into_any_element(),
+            );
+        }
+        if local_running || (!local && s.target.is_some()) {
+            tools.push(identify.into_any_element());
+        }
+        tools.push(
+            Button::new("settings-btn")
+                .ghost()
+                .icon(IconName::Settings)
+                .tooltip("Settings")
+                .accessibility_label("Settings")
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
+                .into_any_element(),
+        );
+        let mut bar = widgets::well(p).flex().flex_none().items_center().gap(px(2.)).p(px(2.)).rounded(px(theme::radius::CONTROL + 3.)).bg(p.raised);
+        for (i, tool) in tools.into_iter().enumerate() {
+            bar = bar.when(i > 0, |d| d.child(div().flex_none().w(px(1.)).h(px(14.)).bg(p.hairline))).child(tool);
+        }
 
         div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(4.))
-            .h(px(52.))
-            .pl(px(16.))
-            .pr(px(12.))
+            .gap(px(8.))
+            .h(px(HEADER))
+            .px(px(MARGIN))
             .child(brand)
             .child(div().flex_1())
-            .when(!local && !s.receivers.is_empty(), |d| d.child(picker))
-            .when(!local && s.target.is_some(), |d| {
-                d.child(
-                    div()
-                        .id("signal")
-                        .px(px(8.))
-                        .py(px(6.))
-                        .when(!s.link_up, |d| d.opacity(0.45))
-                        .child(widgets::signal_bars(bars, p))
-                        .tooltip(move |window, cx| Tooltip::new(sig_tip.clone()).build(window, cx)),
-                )
-            })
-            .when(local_running || (!local && s.target.is_some()), |d| d.child(identify))
-            .child(Button::new("settings-btn").ghost().icon(IconName::Settings).tooltip("Settings").accessibility_label("Settings").on_click(cx.listener(
-                |this, _, window, cx| this.open_settings(window, cx),
-            )))
+            .child(bar)
     }
 
 }
@@ -588,28 +590,57 @@ impl HidcastView {
 
 impl HidcastView {
     fn main(&mut self, s: &UiState, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The console: the hero panel (the connection and the one action),
+        // then the tools as one group of rows, each named in the same
+        // column.
         div()
             .flex()
             .flex_col()
-            .px(px(24.))
-            .pb(px(20.))
+            // At least as high as the window has room: the tools' group
+            // takes what the hero leaves, so the macros have the room down
+            // to the footer and no bare ground shows under them.
+            .min_h_full()
+            .px(px(MARGIN))
+            .pt(px(BODY_TOP))
+            .pb(px(MARGIN))
             .child(self.hero(s, p))
             .child(self.notices(s, p))
-            .child(div().mt(px(20.)).child(widgets::hairline(p)))
-            .child(self.type_text(s, p, window, cx))
-            .child(widgets::hairline(p))
-            .child(self.send_keys(s, p, cx))
-            .child(widgets::hairline(p))
-            .child(self.macros(s, p, window, cx))
+            .child(
+                widgets::group(p)
+                    .flex_grow(1.)
+                    .flex_shrink_0()
+                    .mt(px(12.))
+                    .child(self.type_text(s, p, window, cx))
+                    .child(widgets::hairline(p))
+                    .child(self.send_keys(s, p, cx))
+                    .child(widgets::hairline(p))
+                    .child(self.macros(s, p, window, cx)),
+            )
     }
 
-    /// The hero: route diagram, heading, the detail box (one sentence), the
-    /// primary button and, in small, the shortcut that does the same (in
-    /// the command layer: the keys that may follow). Every slot has a fixed height,
-    /// so the hero is [`hero::H`] tall in every state and nothing below it
-    /// moves when the state changes.
+    /// What the hero panel signals: lit while in control, red when control
+    /// came back on its own, is about to, or the receiver refused the key.
+    fn hero_signal(s: &UiState) -> Signal {
+        let captured = banner::is_captured(&s.phase);
+        if matches!(s.phase, Phase::AutoReleased { .. }) || (captured && !s.link_up) || (s.phase == Phase::Searching && s.link_refused) {
+            Signal::Fault
+        } else if captured {
+            Signal::Live
+        } else {
+            Signal::Calm
+        }
+    }
+
+    /// The hero panel: the route diagram, the state (a light, the heading,
+    /// one sentence), the primary button and, on the strip under it, the
+    /// shortcut that does the same (in the command layer: the keys that may
+    /// follow). The panel's colour is the state ([`Self::hero_signal`]).
+    /// Every slot has a fixed height, so the hero is [`hero::H`] tall in
+    /// every state and nothing below it moves when the state changes.
     fn hero(&self, s: &UiState, p: &Palette) -> impl IntoElement {
         let captured = banner::is_captured(&s.phase);
+        let signal = Self::hero_signal(s);
+        let look = p.panel(signal);
         let mode = match s.phase {
             Phase::Captured | Phase::CommandLayer => RouteMode::Captured,
             Phase::Released | Phase::Pending | Phase::AutoReleased { .. } if s.link_up => RouteMode::Released,
@@ -622,6 +653,7 @@ impl HidcastView {
             reduced_motion: self.reduced_motion,
             link_ok: s.link_up,
             cable: if s.link_refused && !s.link_up { route::Cable::NoKey } else { route::Cable::Grey },
+            signal,
         };
         let target = s.target.clone().unwrap_or_else(|| "Receiver".into());
 
@@ -634,6 +666,17 @@ impl HidcastView {
             p,
         ));
         let (title, tone) = copy::hero_heading(s);
+        // The state's light, in its own slot before the heading: a tick or
+        // a warning sign where the heading has one, else a light as the
+        // receiver's own (lit in the panel's colour).
+        let lamp: AnyElement = match tone {
+            copy::Tone::Ok => Icon::new(IconName::CircleCheck).size(px(20.)).text_color(theme::green()).into_any_element(),
+            copy::Tone::Problem => Icon::new(IconName::TriangleAlert).size(px(20.)).text_color(theme::red()).into_any_element(),
+            copy::Tone::Plain => match p.signal(signal) {
+                Some(c) => widgets::light(c, true).into_any_element(),
+                None => widgets::light(p.cap_edge, false).into_any_element(),
+            },
+        };
         let heading = div()
             .flex()
             .flex_none()
@@ -644,8 +687,7 @@ impl HidcastView {
             .text_size(px(size::TITLE))
             .font_weight(FontWeight::SEMIBOLD)
             .line_height(px(hero::HEADING))
-            .when(tone == copy::Tone::Ok, |d| d.child(Icon::new(IconName::CircleCheck).size(px(20.)).flex_none().text_color(theme::green())))
-            .when(tone == copy::Tone::Problem, |d| d.child(Icon::new(IconName::TriangleAlert).size(px(20.)).flex_none().text_color(theme::red())))
+            .child(div().flex().flex_none().items_center().justify_center().size(px(20.)).child(lamp))
             .child(div().min_w_0().truncate().child(title));
 
         // The one primary action. While in control it can't be clicked (the
@@ -672,12 +714,15 @@ impl HidcastView {
             .large()
             .label(label)
             .h(px(hero::BUTTON))
-            .w(px(260.))
+            .w_full()
+            .rounded(px(theme::radius::WELL))
             .text_size(px(size::HEADING))
             .disabled(!enabled)
+            // In control it stands by: a bar in the panel's own colour.
+            .when(captured, |b| b.bg(look.deck).border_1().border_color(look.seam))
             .when_some(disabled_why, |b, why| b.tooltip(why))
             .on_click(move |_, _, _| cmd.send(if pending { UiCommand::Release } else { UiCommand::Capture }));
-        let button_slot = div().flex().flex_none().items_center().justify_center().h(px(hero::BUTTON)).mt(px(hero::BUTTON_GAP)).child(btn);
+        let button_slot = div().flex().flex_none().items_center().h(px(hero::BUTTON)).mt(px(hero::BUTTON_GAP)).child(btn);
 
         // The shortcut that does the same, in small under the button.
         let mut caps = s.hotkey_caps.keys.clone();
@@ -688,7 +733,19 @@ impl HidcastView {
         let command = s.phase == Phase::CommandLayer && s.link_up;
         let does = if captured { copy::RETURN_CONTROL } else { label };
         let usable = captured || enabled;
-        let keys = div().flex().flex_none().items_center().h(px(hero::KEYS)).mt(px(hero::KEYS_GAP)).overflow_hidden().text_size(px(size::SMALL));
+        let keys = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(hero::KEYS))
+            .mt(px(hero::KEYS_GAP))
+            .px(px(hero::PAD))
+            .overflow_hidden()
+            .rounded_b(px(widgets::panel_inner_radius()))
+            .border_t_1()
+            .border_color(look.seam)
+            .bg(look.deck)
+            .text_size(px(size::SMALL));
         let keys = if command {
             // The shortcut was pressed: the one key that may follow, each
             // with what it does. In the text colour, as it is what to read now.
@@ -697,26 +754,33 @@ impl HidcastView {
             }))
         } else {
             keys.gap(px(6.))
-                .text_color(p.muted)
+                // In control, the way back is what there is to read.
+                .text_color(if in_control { p.text } else { p.muted })
                 .when(!usable, |d| d.opacity(0.5))
                 .child(format!("{does}:"))
                 .child(keycaps(&caps, CapSize::Small, CapOn::Surface, p))
                 .when(in_control, |d| d.child("then").child(keycap("Esc", CapSize::Small, CapOn::Surface, p)))
         };
 
-        div()
-            .id("hero")
+        let face = div()
             .flex()
             .flex_col()
             .flex_none()
-            .h(px(hero::H))
-            .overflow_hidden()
+            .px(px(hero::PAD))
             .pt(px(hero::TOP))
             .child(route_slot)
             .child(heading)
             .child(self.detail(s, p))
-            .child(button_slot)
-            .child(keys)
+            .child(button_slot);
+        // In control the panel's edge breathes as the receiver's light does,
+        // from the moment control was taken.
+        let breath = if signal == Signal::Live && !self.reduced_motion { theme::breath(self.flow.at.elapsed().as_secs_f32()) } else { 1. };
+        widgets::panel_lit(
+            signal,
+            breath,
+            p,
+            div().id("hero").flex().flex_col().flex_none().h(px(hero::H - 2. * widgets::PANEL_EDGE)).child(face).child(keys),
+        )
     }
 
     /// The hero's fixed-height box under the heading: one sentence.
@@ -749,7 +813,8 @@ impl HidcastView {
             lines.push((e.clone(), true));
         }
         let cmd = self.cmd.clone();
-        div().flex().flex_col().gap(px(8.)).when(!lines.is_empty(), |d| d.mt(px(16.))).children(lines.into_iter().enumerate().map(
+        let ground = if lines.is_empty() { div() } else { widgets::notice(Signal::Fault, p).mt(px(12.)) };
+        ground.flex().flex_col().gap(px(8.)).children(lines.into_iter().enumerate().map(
             move |(i, (text, dismiss))| {
                 let c = cmd.clone();
                 div()
@@ -763,7 +828,7 @@ impl HidcastView {
                         d.child(
                             Button::new(("dismiss", i))
                                 .ghost()
-                                .xsmall()
+                                .ctl_ghost()
                                 .label("Dismiss")
                                 .on_click(move |_, _, _| c.send(UiCommand::ClearError)),
                         )
@@ -777,9 +842,11 @@ impl HidcastView {
     fn soft_button(&self, id: impl Into<ElementId>, k: &SoftKeyEntry, enabled: bool, blocked: Option<&'static str>) -> Button {
         let cmd = self.cmd.clone();
         let keys = k.chord.clone();
+        // A key of the other computer's keyboard: shaped as one.
         Button::new(id)
             .outline()
-            .small()
+            .ctl_key()
+            .border_b_2()
             .label(k.label.clone())
             .disabled(!enabled || blocked.is_some())
             .when(blocked.is_none() && !k.hint.is_empty(), |b| b.tooltip(k.hint.clone()))
@@ -798,24 +865,25 @@ impl HidcastView {
         let mut col = div()
             .flex()
             .flex_col()
-            .py(px(20.))
-            .child(widgets::heading("Send keys", p))
+            .flex_1()
+            .min_w_0()
             // Why every button below is off, where it can't be missed.
-            .when_some(blocked, |d, why| d.child(div().mt(px(6.)).text_color(p.muted).child(why)))
+            .when_some(blocked, |d, why| d.child(div().flex().items_center().min_h(px(widgets::TOOL_LINE_H)).pb(px(4.)).text_color(p.muted).child(why)))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(8.))
-                    .mt(px(12.))
+                    .items_center()
+                    .gap(px(4.))
+                    .min_h(px(widgets::TOOL_LINE_H))
                     .children(primary.iter().map(|k| self.soft_button(SharedString::from(format!("sk-{}", k.label)), k, on, blocked))),
             );
         let open = self.more_keys;
         col = col.child(
-            div().flex().mt(px(10.)).ml(px(-8.)).child(
+            div().flex().mt(px(6.)).ml(px(-8.)).child(
                 Button::new("more-keys")
                     .ghost()
-                    .small()
+                    .ctl_ghost()
                     .icon(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }))
                     .label("More keys")
                     .aria_expanded(open)
@@ -837,8 +905,8 @@ impl HidcastView {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(8.))
-                        .mt(px(14.))
+                        .gap(px(6.))
+                        .mt(px(10.))
                         .child(div().text_size(px(size::SMALL)).text_color(p.muted).child(title))
                         .child(div().flex().flex_wrap().gap(px(6.)).children(keys.into_iter().map(|k| {
                             self.soft_button(SharedString::from(format!("sk-{}-{}", k.group, k.label)), k, on, blocked)
@@ -846,31 +914,33 @@ impl HidcastView {
                 );
             }
         }
-        col
+        tool_row(widgets::tool_label("Send keys", p).into_any_element(), col)
     }
 
     fn macros(&mut self, s: &UiState, p: &Palette, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let target = s.target.as_deref().map(copy::target_phrase).unwrap_or_else(|| "this receiver".into());
         let view = cx.entity().downgrade();
-        let edit = Button::new("macros-edit").ghost().small().label("Edit").on_click(move |_, window, cx| {
+        let edit = Button::new("macros-edit").outline().ctl().label("Edit").on_click(move |_, window, cx| {
             let _ = view.update(cx, |this, cx| this.open_macro_editor(None, window, cx));
         });
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .pt(px(20.))
-            .child(div().flex().items_center().justify_between().child(widgets::heading("Macros", p)).child(div().mr(px(-8.)).child(edit)));
+        // The tool's name with its one command under it, then the macros
+        // as rows in the tools' column.
+        let label = div().flex().flex_col().flex_none().gap(px(4.)).child(widgets::tool_label("Macros", p)).child(div().flex().child(edit));
+        let mut list = div().flex().flex_col().flex_1().min_w_0();
         if s.macros.is_empty() {
-            col = col.child(div().mt(px(6.)).text_color(p.muted).child(format!("No macros for {target} yet. Choose Edit to add one.")));
+            list = list.child(
+                div().flex().items_center().min_h(px(widgets::TOOL_LINE_H)).text_color(p.muted).child(format!("No macros for {target} yet. Choose Edit to add one.")),
+            );
         }
-        let mut list = div().flex().flex_col().mt(px(8.));
         for (i, m) in s.macros.iter().enumerate() {
             if i > 0 {
                 list = list.child(div().h(px(1.)).bg(p.hairline));
             }
             list = list.child(self.macro_row(i, m, s, p, cx));
         }
-        col.child(list)
+        // A row is taller than the label's line: the first row's text sits
+        // on that line all the same.
+        tool_row(label.into_any_element(), list.mt(px(-(MACRO_ROW - widgets::TOOL_LINE_H) / 2.)))
     }
 
     fn macro_row(&self, i: usize, m: &MacroView, s: &UiState, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -882,7 +952,7 @@ impl HidcastView {
             .flex()
             .items_center()
             .gap(px(12.))
-            .min_h(px(44.))
+            .min_h(px(MACRO_ROW))
             .child(div().flex_1().min_w_0().truncate().child(m.name.clone()))
             .when_some(m.slot, |d, n| {
                 d.child(
@@ -908,7 +978,7 @@ impl HidcastView {
                         .child(div().flex_1().h(px(4.)).rounded_full().bg(p.hairline).child(div().h_full().rounded_full().bg(p.text).w(relative(f))))
                         .child(div().text_size(px(size::SMALL)).text_color(p.muted).font_features(theme::tabular()).child(format!("{}/{}", pr.done, pr.total))),
                 )
-                .child(Button::new(("cancel", i)).outline().small().label("Cancel").on_click(move |_, _, _| cmd.send(UiCommand::CancelMacro)));
+                .child(Button::new(("cancel", i)).outline().ctl().label("Cancel").on_click(move |_, _, _| cmd.send(UiCommand::CancelMacro)));
         } else {
             let blocked = copy::send_blocked(s).filter(|_| s.link_up);
             let tip = match (&m.problem, blocked) {
@@ -924,7 +994,7 @@ impl HidcastView {
             row = row.child(
                 Button::new(("run", i))
                     .outline()
-                    .small()
+                    .ctl()
                     .label("Run")
                     .disabled(!ok)
                     .tooltip(tip)
@@ -941,6 +1011,20 @@ impl HidcastView {
         row
     }
 }
+
+/// A macro's row (px).
+const MACRO_ROW: f32 = 38.;
+/// Above the first panel of the body (px): room for the light a live panel
+/// throws, which the scrolling body would otherwise cut off at its top.
+pub const BODY_TOP: f32 = widgets::PANEL_GLOW + 4.;
+
+/// One tool of the group under the hero: its name in the label column,
+/// what it offers in the column next to it.
+fn tool_row(label: AnyElement, tools: Div) -> Div {
+    div().flex().items_start().gap(px(TOOL_GAP)).px(px(hero::PAD)).py(px(12.)).child(label).child(tools)
+}
+/// Between a tool's label column and its controls (px).
+pub const TOOL_GAP: f32 = 6.;
 
 // ----------------------------------------------------------------- dialogs ---
 
@@ -995,7 +1079,7 @@ impl HidcastView {
                         .flex()
                         .justify_end()
                         .gap(px(8.))
-                        .child(Button::new("confirm-cancel").label("Cancel").on_click(move |_, window, cx| {
+                        .child(Button::new("confirm-cancel").ctl().label("Cancel").on_click(move |_, window, cx| {
                             d1.set(true);
                             if from_controller {
                                 c1.send(UiCommand::DismissConfirm);
@@ -1003,7 +1087,7 @@ impl HidcastView {
                             let _ = v1.update(cx, |this, _| this.confirming = None);
                             window.close_dialog(cx);
                         }))
-                        .child(Button::new("confirm-run").primary().label("Run").on_click(move |_, window, cx| {
+                        .child(Button::new("confirm-run").ctl().primary().label("Run").on_click(move |_, window, cx| {
                             d2.set(true);
                             c2.send(UiCommand::RunMacro(n1.clone()));
                             let _ = v2.update(cx, |this, _| this.confirming = None);
@@ -1051,8 +1135,8 @@ impl HidcastView {
                         .flex()
                         .justify_end()
                         .gap(px(8.))
-                        .child(Button::new("ks-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                        .child(Button::new("ks-go").primary().label("Move keys").on_click(move |_, window, cx| {
+                        .child(Button::new("ks-cancel").ctl().label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("ks-go").ctl().primary().label("Move keys").on_click(move |_, window, cx| {
                             c.send(UiCommand::SetKeyStore(to));
                             window.close_dialog(cx);
                         })),
@@ -1142,13 +1226,13 @@ impl HidcastView {
                                         .flex()
                                         .gap(px(8.))
                                         .mt(px(8.))
-                                        .child(Button::new("allow").primary().small().label("Allow…").on_click(move |_, _, _| {
+                                        .child(Button::new("allow").primary().ctl().label("Allow…").on_click(move |_, _, _| {
                                             cmd.send(UiCommand::RequestPermissions)
                                         }))
                                         .child(
                                             Button::new("open-privacy")
                                                 .outline()
-                                                .small()
+                                                .ctl()
                                                 .label("Open Privacy & Security")
                                                 .on_click(move |_, _, cx| cx.open_url(PREFS_PRIVACY)),
                                         ),
@@ -1173,33 +1257,39 @@ impl HidcastView {
                         "If it still fails, quit and reopen HIDCast."
                     }))
                     .child(div().flex().mt(px(8.)).child(
-                        Button::new("recheck").primary().label("Check again").on_click(move |_, _, _| cmd.send(UiCommand::RecheckPermissions)),
+                        Button::new("recheck").ctl().primary().label("Check again").on_click(move |_, _, _| cmd.send(UiCommand::RecheckPermissions)),
                     )),
             ),
         );
-        div()
+        // What it is about on the panel, what to do as a group of steps.
+        let intro = div()
             .flex()
             .flex_col()
-            .px(px(28.))
-            .pt(px(20.))
-            .pb(px(24.))
+            .p(px(hero::PAD + 4.))
             .child(div().text_size(px(size::TITLE)).font_weight(FontWeight::SEMIBOLD).line_height(relative(1.2)).child("Allow HIDCast to use the keyboard and mouse"))
             .child(div().mt(px(6.)).text_color(p.muted).child(format!(
                 "To send your keyboard and mouse to a receiver, HIDCast needs these permissions. Until then, they stay with {host}."
-            )))
-            .child(list)
+            )));
+        div()
+            .flex()
+            .flex_col()
+            .px(px(MARGIN))
+            .pt(px(BODY_TOP))
+            .pb(px(MARGIN))
+            .child(widgets::panel(Signal::Calm, p, intro))
+            .child(widgets::group(p).mt(px(12.)).p(px(hero::PAD + 4.)).child(list.mt(px(0.))))
     }
 
     fn empty(&self, s: &UiState, p: &Palette, _cx: &mut Context<Self>) -> impl IntoElement {
         let host = copy::host(s.platform);
         let cmd = self.cmd.clone();
-        div()
+        let content = div()
             .flex()
             .flex_col()
             .items_center()
-            .px(px(40.))
-            .pt(px(72.))
-            .pb(px(24.))
+            .px(px(28.))
+            .pt(px(56.))
+            .pb(px(48.))
             .child(img(assets::mark(p.dark)).size(px(56.)))
             .child(div().mt(px(20.)).text_size(px(size::TITLE)).font_weight(FontWeight::SEMIBOLD).child("No receivers yet"))
             .child(
@@ -1214,8 +1304,9 @@ impl HidcastView {
                 div()
                     .flex()
                     .mt(px(24.))
-                    .child(Button::new("rescan").outline().label("Search again").on_click(move |_, _, _| cmd.send(UiCommand::Rescan))),
-            )
+                    .child(Button::new("rescan").ctl().outline().label("Search again").on_click(move |_, _, _| cmd.send(UiCommand::Rescan))),
+            );
+        div().flex().flex_col().px(px(MARGIN)).pt(px(BODY_TOP)).pb(px(MARGIN)).child(widgets::panel(Signal::Calm, p, content))
     }
 }
 
@@ -1313,9 +1404,8 @@ impl TargetSettings {
         let (cmd, id) = (self.cmd.clone(), self.dev_id);
         ButtonGroup::new(("target-os", id))
             .outline()
-            .small()
             .children(OVERRIDE_CHOICES.iter().enumerate().map(|(i, o)| {
-                Button::new(("os", i)).label(copy::os_choice(*o)).selected(self.os_override == *o)
+                Button::new(("os", i)).ctl_seg().label(copy::os_choice(*o)).selected(self.os_override == *o)
             }))
             .on_click(move |ix: &Vec<usize>, _, _| {
                 if let Some(&i) = ix.first() {

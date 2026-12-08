@@ -97,8 +97,10 @@ impl Render for OverlayView {
     }
 }
 
-/// The pill's shape, in `bg`.
+/// The pill's shape, in `bg`: lit from above, with a fine bright edge, as
+/// the live panel in the window.
 fn shape(bg: Hsla) -> Div {
+    let white = theme::on_control();
     div()
         .flex()
         .items_center()
@@ -106,7 +108,9 @@ fn shape(bg: Hsla) -> Div {
         .h(px(40.))
         .px(px(16.))
         .rounded_full()
-        .bg(bg)
+        .bg(linear_gradient(180., linear_color_stop(theme::mix(bg, white, 0.13), 0.), linear_color_stop(bg, 1.)))
+        .border_1()
+        .border_color(theme::mix(bg, white, 0.3))
         .text_color(theme::on_control())
         .text_size(px(size::BODY))
         .font_weight(FontWeight::SEMIBOLD)

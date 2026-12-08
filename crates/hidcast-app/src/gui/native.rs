@@ -104,27 +104,6 @@ pub fn bare(window: &Window) -> Box<dyn FnOnce()> {
     }
 }
 
-/// The radius (pt) the system rounds a window's bottom corners with: what
-/// is drawn right into a corner is cut off along it. 0: square corners.
-pub fn window_corner_radius() -> f32 {
-    #[cfg(target_os = "macos")]
-    {
-        // macOS 26 made windows rounder (16 pt for one without a toolbar).
-        if objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion().majorVersion >= 26 { 16. } else { 10. }
-    }
-    // Windows 11. Windows 10 has square corners: the frame's inner corners
-    // are then rounder than they need to be, which shows as nothing more
-    // than a slightly thicker corner.
-    #[cfg(windows)]
-    {
-        8.
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        0.
-    }
-}
-
 #[cfg(target_os = "macos")]
 const ICON_PNG: &[u8] = include_bytes!("../../../../assets/icon/png/hidcast-512.png");
 

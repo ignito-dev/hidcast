@@ -9,13 +9,13 @@ use std::path::Path;
 
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, WindowExt as _};
+use gpui_kit::component::{Disableable as _, Icon, IconName, WindowExt as _};
 use gpui_kit::base::Selectable as _;
 use gpui_kit::*;
 
 use super::app::{HidcastView, mono_font};
 use super::theme::{self, Palette, size};
-use super::widgets;
+use super::widgets::{self, Control as _};
 use crate::controller::typing::{self, Size, Speed, TypeOptions};
 use crate::controller::{UiCommand, UiState, copy};
 
@@ -71,10 +71,10 @@ impl HidcastView {
             Some(t) => self.typing_progress(t, p),
             None => self.type_sources(s, p, window, cx),
         };
-        div().flex().flex_col().py(px(14.)).child(div().h(px(ROW_H)).flex_none().flex().items_center().gap(px(10.)).child(row))
+        div().flex().flex_col().px(px(super::app::hero::PAD)).py(px(10.)).child(div().h(px(ROW_H)).flex_none().flex().items_center().gap(px(10.)).child(row))
     }
 
-    fn type_sources(&mut self, s: &UiState, _p: &Palette, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn type_sources(&mut self, s: &UiState, p: &Palette, _window: &mut Window, cx: &mut Context<Self>) -> Div {
         // Also off while the target can't take anything (asleep, not there).
         let blocked = copy::send_blocked(s).filter(|_| s.link_up);
         let on = s.link_up && s.macro_progress.is_none() && blocked.is_none();
@@ -87,7 +87,7 @@ impl HidcastView {
         let view = cx.entity().downgrade();
         let clip = Button::new("type-clipboard")
             .outline()
-            .small()
+            .ctl()
             .icon(Icon::new(IconName::Copy))
             .label("Clipboard")
             .disabled(!on)
@@ -101,7 +101,7 @@ impl HidcastView {
         let view = cx.entity().downgrade();
         let file = Button::new("type-file")
             .outline()
-            .small()
+            .ctl()
             .icon(Icon::new(IconName::File))
             .label("File…")
             .disabled(!on)
@@ -112,7 +112,7 @@ impl HidcastView {
         let view = cx.entity().downgrade();
         let text = Button::new("type-snippet")
             .outline()
-            .small()
+            .ctl()
             .label("Text…")
             .disabled(!on)
             .tooltip(why.map(str::to_string).unwrap_or(tip))
@@ -123,8 +123,8 @@ impl HidcastView {
             .flex()
             .flex_1()
             .items_center()
-            .gap(px(8.))
-            .child(div().mr(px(4.)).font_weight(FontWeight::SEMIBOLD).child("Type text"))
+            .gap(px(super::app::TOOL_GAP))
+            .child(widgets::tool_label("Type text", p))
             .child(clip)
             .child(file)
             .child(text)
@@ -154,8 +154,8 @@ impl HidcastView {
                         .flex()
                         .justify_end()
                         .gap(px(8.))
-                        .child(Button::new("snippet-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                        .child(Button::new("snippet-next").primary().label("Next").on_click(move |_, window, cx| {
+                        .child(Button::new("snippet-cancel").ctl().label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("snippet-next").ctl().primary().label("Next").on_click(move |_, window, cx| {
                             let t = f.read(cx).value().to_string();
                             window.close_dialog(cx);
                             let _ = v.update(cx, |this, cx| this.open_type_preview(t, Source::Snippet, window, cx));
@@ -173,7 +173,7 @@ impl HidcastView {
             .flex_1()
             .items_center()
             .gap(px(12.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Typing…"))
+            .child(widgets::tool_label("Typing…", p).mr(px(super::app::TOOL_GAP - 12.)))
             .child(div().flex_1().h(px(6.)).rounded_full().bg(p.hairline).child(div().h_full().rounded_full().bg(p.text).w(relative(f))))
             .child(
                 div()
@@ -185,7 +185,7 @@ impl HidcastView {
             .child(
                 Button::new("type-stop")
                     .danger()
-                    .small()
+                    .ctl()
                     .label("Stop")
                     .tooltip("Stop typing now and let go of every key")
                     .on_click(move |_, _, _| cmd.send(UiCommand::CancelMacro)),
@@ -317,8 +317,8 @@ impl HidcastView {
                         .flex()
                         .justify_end()
                         .gap(px(8.))
-                        .child(Button::new("type-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                        .child(Button::new("type-go").primary().label(label).disabled(!ok).on_click(move |_, window, cx| {
+                        .child(Button::new("type-cancel").ctl().label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("type-go").ctl().primary().label(label).disabled(!ok).on_click(move |_, window, cx| {
                             if let Some((_, c)) = &cmd {
                                 c.send(UiCommand::TypeText { text: t.clone(), options: opts, skip_unsupported: skip });
                             }
@@ -395,9 +395,8 @@ fn options(view: WeakEntity<HidcastView>, o: TypeOptions, p: &Palette) -> Div {
     let v = view.clone();
     let speed = ButtonGroup::new("type-speed")
         .outline()
-        .xsmall()
         .children(Speed::ALL.iter().enumerate().map(|(i, s)| {
-            Button::new(("speed", i)).label(format!("{} · {} ms", s.label(), s.key_delay().as_millis())).selected(o.speed == *s)
+            Button::new(("speed", i)).ctl_seg().label(format!("{} · {} ms", s.label(), s.key_delay().as_millis())).selected(o.speed == *s)
         }))
         .on_click(move |ix: &Vec<usize>, _, cx| {
             if let Some(&i) = ix.first() {
@@ -407,9 +406,8 @@ fn options(view: WeakEntity<HidcastView>, o: TypeOptions, p: &Palette) -> Div {
     let v = view.clone();
     let lines = ButtonGroup::new("type-lines")
         .outline()
-        .xsmall()
-        .child(Button::new("lines-enter").label("Enter after each").selected(!o.skip_blank_lines))
-        .child(Button::new("lines-skip").label("Skip blank lines").selected(o.skip_blank_lines))
+        .child(Button::new("lines-enter").ctl_seg().label("Enter after each").selected(!o.skip_blank_lines))
+        .child(Button::new("lines-skip").ctl_seg().label("Skip blank lines").selected(o.skip_blank_lines))
         .on_click(move |ix: &Vec<usize>, _, cx| {
             if let Some(&i) = ix.first() {
                 apply(&v, cx, |n| n.skip_blank_lines = i == 1);
@@ -418,8 +416,7 @@ fn options(view: WeakEntity<HidcastView>, o: TypeOptions, p: &Palette) -> Div {
     let v = view;
     let wait = ButtonGroup::new("type-wait")
         .outline()
-        .xsmall()
-        .children(LINE_WAITS.iter().enumerate().map(|(i, ms)| Button::new(("wait", i)).label(wait_label(*ms)).selected(o.line_wait_ms == *ms)))
+        .children(LINE_WAITS.iter().enumerate().map(|(i, ms)| Button::new(("wait", i)).ctl_seg().label(wait_label(*ms)).selected(o.line_wait_ms == *ms)))
         .on_click(move |ix: &Vec<usize>, _, cx| {
             if let Some(&i) = ix.first() {
                 apply(&v, cx, |n| n.line_wait_ms = LINE_WAITS[i]);

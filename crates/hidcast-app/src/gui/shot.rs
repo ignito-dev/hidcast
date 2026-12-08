@@ -174,25 +174,29 @@ impl Shot<'_> {
         let i = (y * self.w + x) * 4;
         [self.px[i], self.px[i + 1], self.px[i + 2]]
     }
-    /// Top of the "Send keys" heading: the first inked row in the left
-    /// third below the second full-width hairline under the header (the
-    /// first one sits above "Type text"). The hero's red banner and route
-    /// borders, and the snippet field's border, never span the width in
-    /// the hairline colour, so they can't be mistaken for one.
+    /// Top of the "Send keys" label: the first inked row in the tool
+    /// group's label column below the second full-width hairline under the
+    /// header (the first is the group's top edge, above "Type text"; the
+    /// second is the line between "Type text" and "Send keys"). `bg` is the
+    /// group's own colour. The hero panel's edge and the line above its
+    /// legend strip are never the hairline colour, and the route's borders
+    /// never span the width, so they can't be mistaken for one.
     fn send_keys_top(&self, bg: [u8; 3], hairline: [u8; 3]) -> Option<usize> {
         let (x0, x1) = (self.w / 10, self.w * 9 / 10);
         let is_line = |y: usize| (x0..x1).all(|x| self.at(x, y) == hairline);
         let first = (self.h / 8..self.h).find(|&y| is_line(y))?;
         let after = (first..self.h).find(|&y| !is_line(y))?;
         let line = (after..self.h).find(|&y| is_line(y))?;
-        let (l0, l1) = (self.w / 20, self.w / 3);
+        let (l0, l1) = (self.w / 20, self.w / 5);
         (line + 2..self.h).find(|&y| (l0..l1).any(|x| self.at(x, y) != bg))
     }
-    /// First inked (row, column) of the header text, skipping the frame.
-    fn header_ink(&self, bg: [u8; 3], frame: usize) -> Option<(usize, usize)> {
-        let (x0, x1) = (frame + 2, self.w / 2);
-        let y = (frame + 2..self.h / 10).find(|&y| (x0..x1).any(|x| self.at(x, y) != bg))?;
-        let x = (x0..x1).find(|&x| (frame + 2..self.h / 10).any(|y| self.at(x, y) != bg))?;
+    /// First (row, column) of the header's wordmark: of anything there in
+    /// the text colour `ink`. Not "anything that isn't the background":
+    /// while in control, the light of the hero panel is on the header.
+    fn header_ink(&self, ink: [u8; 3]) -> Option<(usize, usize)> {
+        let (x1, y1) = (self.w / 2, self.h / 12);
+        let y = (0..y1).find(|&y| (0..x1).any(|x| self.at(x, y) == ink))?;
+        let x = (0..x1).find(|&x| (0..y1).any(|y| self.at(x, y) == ink))?;
         Some((y, x))
     }
 }
@@ -246,7 +250,7 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
             let c = c.to_rgb();
             [(c.r * 255.).round() as u8, (c.g * 255.).round() as u8, (c.b * 255.).round() as u8]
         };
-        let (bg, hairline) = (rgb(pal.surface), rgb(pal.hairline));
+        let (group, hairline, ink) = (rgb(pal.raised), rgb(pal.hairline), rgb(pal.text));
         // (phase, size) -> "Send keys" top / header ink, physical px.
         let mut tops: Vec<Geometry> = Vec::new();
         // (phase, size) -> the receiver view's intro hairline, physical px.
@@ -296,13 +300,11 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
                 if HERO_STATES.contains(phase) {
                     let im = Shot { w: img.0, h: img.1, px: &img.2 };
                     let scale = im.w / w as usize;
-                    let frame = (super::app::FRAME as usize) * scale;
-                    tops.push((format!("{phase}{suffix}"), im.send_keys_top(bg, hairline), im.header_ink(bg, frame), scale));
+                    tops.push((format!("{phase}{suffix}"), im.send_keys_top(group, hairline), im.header_ink(ink), scale));
                 }
                 if USB_STATES.contains(phase) {
                     let im = Shot { w: img.0, h: img.1, px: &img.2 };
-                    let frame = (super::app::FRAME as usize) * (im.w / w as usize);
-                    usb_lines.push((format!("{phase}{suffix}"), im.header_ink(bg, frame)));
+                    usb_lines.push((format!("{phase}{suffix}"), im.header_ink(ink)));
                 }
             }
             if crate::controller::banner::is_captured(&state.phase) {
