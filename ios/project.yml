@@ -29,7 +29,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.ignito.hidcast
         PRODUCT_NAME: HIDCast
-        MARKETING_VERSION: "0.3.10"
+        MARKETING_VERSION: "0.3.11"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"

@@ -335,6 +335,7 @@ impl HidcastView {
                 "focus" => self.primary_focus.focus(window, cx),
                 "more" => self.more_keys = true,
                 "settings" => self.open_settings(window, cx),
+                "help" => self.open_help(window, cx),
                 "hotkey-record" => {
                     self.open_settings(window, cx);
                     super::settings::demo_recording(self, window, cx, Some("“A” on its own would stop working for typing. Add Ctrl, Alt or ⌘/Win."));
@@ -428,6 +429,11 @@ impl Render for HidcastView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &super::FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &super::FocusPrev, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &super::Help, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.open_help(window, cx);
+                }
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 let usable = this.state.link_up && this.state.typing.is_none() && this.state.macro_progress.is_none();
                 if usable && let Some(path) = paths.paths().first() {
@@ -453,7 +459,7 @@ impl Render for HidcastView {
 impl HidcastView {
     /// The logo and wordmark, then what belongs to the receiver: the picker,
     /// its signal and "identify" (remote view), or "identify" alone for a
-    /// running receiver plugged in here (`local`), then settings.
+    /// running receiver plugged in here (`local`), then help and settings.
     fn header(&self, s: &UiState, local: bool, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let cmd = self.cmd.clone();
         // The ones the last search found come first: with many saved, the
@@ -538,7 +544,7 @@ impl HidcastView {
             .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("HIDCast"));
 
         // One bar for what the header can do: the receiver's controls, then
-        // settings, with a short line between each.
+        // help and settings, with a short line between each.
         let mut tools: Vec<AnyElement> = Vec::new();
         if !local && !s.receivers.is_empty() {
             tools.push(picker.into_any_element());
@@ -558,6 +564,15 @@ impl HidcastView {
         if local_running || (!local && s.target.is_some()) {
             tools.push(identify.into_any_element());
         }
+        tools.push(
+            Button::new("help-btn")
+                .ghost()
+                .icon(Icon::empty().path(assets::ICON_HELP))
+                .tooltip("Help (F1)")
+                .accessibility_label("Help")
+                .on_click(cx.listener(|this, _, window, cx| this.open_help(window, cx)))
+                .into_any_element(),
+        );
         tools.push(
             Button::new("settings-btn")
                 .ghost()
