@@ -24,25 +24,30 @@
 //! Every colour is much dimmer while the computer it is plugged into is
 //! asleep or hasn't started USB.
 //!
-//! A board with one LED blinks patterns instead:
+//! A board with one LED (the nice!nano and its clones) has one colour, so it
+//! moves the same way where it can and differently where the RGB boards
+//! rely on colour alone:
 //!
-//! | Pattern                            | Meaning                                  |
+//! | Motion                             | Meaning                                  |
 //! |------------------------------------|------------------------------------------|
-//! | slow blink (0.5 s on / 0.5 s off)  | key page blank/invalid (unprovisioned)   |
-//! | short blip every 2 s               | provisioned, BLE advertising             |
-//! | double blink every second          | provisioned, BLE idle/unavailable, or a  |
-//! |                                    | central is connected but no session yet  |
-//! | on, with a short off-blink every 2 s | session active                         |
-//! | fast blink (10 Hz)                 | identify (2 s); 0.3 s burst = auth fail; |
-//! |                                    | 3 s = the update window                  |
+//! | slow blink (0.5 s on / 0.5 s off)  | not set up (no key)                      |
+//! | slow breathing                     | set up, waiting for the app              |
+//! | quick breathing                    | the app is connecting (no session yet)   |
+//! | steady                             | linked to the app, in control or not     |
+//! | a short flicker                    | a key press or release arrived           |
+//! | double blink every second          | Bluetooth did not start                  |
+//! | fast blink (10 Hz)                 | identify (2 s); 0.3 s = a connection was |
+//! |                                    | refused; 3 s = the update window         |
+//!
+//! It is dimmer too while the computer it is plugged into is asleep.
 //!
 //! The LED loop also feeds the hardware watchdog, so it runs in `main`.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use embassy_futures::select::{Either, Either3, select, select3};
+use embassy_futures::select::{Either, select};
 use embassy_nrf::Peri;
-use embassy_nrf::gpio::{AnyPin, Level, Output, OutputDrive};
+use embassy_nrf::gpio::{AnyPin, Level};
 use embassy_nrf::peripherals::PWM0;
 use embassy_nrf::pwm::{DutyCycle, Prescaler, SimpleConfig, SimplePwm};
 use embassy_nrf::wdt::WatchdogHandle;
@@ -62,7 +67,6 @@ enum Flash {
 }
 
 static FLASH: Signal<CriticalSectionRawMutex, (Flash, u32)> = Signal::new();
-static STATE_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static LINK: AtomicU8 = AtomicU8::new(Link::Idle as u8);
 /// The app said its keyboard and mouse control the target now
 /// (`HostMsg::Controlling`). Only means something in a session.
@@ -111,9 +115,7 @@ pub fn set_link(l: Link) {
     if l != Link::SessionActive {
         CONTROLLED.store(false, Ordering::Relaxed);
     }
-    if LINK.swap(l as u8, Ordering::Relaxed) != l as u8 {
-        STATE_CHANGED.signal(());
-    }
+    LINK.store(l as u8, Ordering::Relaxed);
 }
 
 /// Frames left of the flicker for a key that arrived ([`key_activity`]).
@@ -130,9 +132,7 @@ pub fn key_activity() {
 
 /// The app is controlling the target computer (blue), or stopped (green).
 pub fn set_controlled(on: bool) {
-    if CONTROLLED.swap(on, Ordering::Relaxed) != on {
-        STATE_CHANGED.signal(());
-    }
+    CONTROLLED.store(on, Ordering::Relaxed);
 }
 
 /// How long the LED shows the update window (and the window stays open)
@@ -141,7 +141,8 @@ const UPDATE_WINDOW: Duration = Duration::from_secs(3);
 
 enum Hw {
     None,
-    Single { out: Output<'static>, active_low: bool },
+    /// One LED, on PWM channel 0.
+    Single { pwm: SimplePwm<'static>, active_low: bool },
     Rgb { pwm: SimplePwm<'static>, active_low: bool },
 }
 
@@ -153,18 +154,19 @@ const PWM_TOP: u16 = 1000;
 /// Peak on-time of a full-scale colour channel, of [`PWM_TOP`]. The LED is
 /// bright; this is plenty on a desk.
 const PEAK: u32 = 400;
+/// Peak on-time of a single LED: all of it, a plain indicator LED is not
+/// bright.
+const SINGLE_PEAK: u32 = PWM_TOP as u32;
 /// Brightness, of 255, while the target computer is asleep or not there.
 const DIM: u32 = 40;
 
 impl Led {
-    /// `pwm`: drives an RGB LED; unused on a board with a single LED.
+    /// `pwm`: drives the board's RGB LED, or its single LED.
     pub fn new(pwm: Peri<'static, PWM0>) -> Self {
         // SAFETY (all `steal`s): the LED pins are used by nothing else; they
         // come from the board profile so clones only need a profile change.
         let pin = |p: Pin| unsafe { AnyPin::steal(p.port * 32 + p.pin) };
-        if let Some(rgb) = PROFILE.rgb_led {
-            // One polarity for the whole LED (a common anode or cathode).
-            let active_low = rgb.red.active_low;
+        let config = |active_low: bool| {
             let off = if active_low { Level::High } else { Level::Low };
             let mut config = SimpleConfig::default();
             config.max_duty = PWM_TOP;
@@ -172,52 +174,106 @@ impl Led {
             config.ch0_idle_level = off;
             config.ch1_idle_level = off;
             config.ch2_idle_level = off;
-            let pwm = SimplePwm::new_3ch(pwm, pin(rgb.red), pin(rgb.green), pin(rgb.blue), &config);
-            let mut led = Led(Hw::Rgb { pwm, active_low });
-            led.set_rgb([0, 0, 0], 0, 255);
-            return led;
-        }
-        match PROFILE.led {
-            Some(p) => {
-                let off = if p.active_low { Level::High } else { Level::Low };
-                Led(Hw::Single { out: Output::new(pin(p), off, OutputDrive::Standard), active_low: p.active_low })
+            config
+        };
+        let mut led = if let Some(rgb) = PROFILE.rgb_led {
+            // One polarity for the whole LED (a common anode or cathode).
+            let active_low = rgb.red.active_low;
+            let pwm = SimplePwm::new_3ch(pwm, pin(rgb.red), pin(rgb.green), pin(rgb.blue), &config(active_low));
+            Led(Hw::Rgb { pwm, active_low })
+        } else if let Some(p) = PROFILE.led {
+            let pwm = SimplePwm::new_1ch(pwm, pin(p), &config(p.active_low));
+            Led(Hw::Single { pwm, active_low: p.active_low })
+        } else {
+            Led(Hw::None)
+        };
+        led.show([0, 0, 0], 0, 255);
+        led
+    }
+
+    /// Does the light have colours?
+    fn is_rgb(&self) -> bool {
+        matches!(self.0, Hw::Rgb { .. })
+    }
+
+    /// `colour` scaled by `level` and `dim` (both of 255). A single LED
+    /// has no colour: it shows `level` and `dim`.
+    fn show(&mut self, colour: [u8; 3], level: u32, dim: u32) {
+        // Normal polarity: the pin is low for the first `on` counts of a
+        // period, which lights an active-low LED. Inverted: high for them.
+        let duty = |on: u16, active_low: bool| if active_low { DutyCycle::normal(on) } else { DutyCycle::inverted(on) };
+        match &mut self.0 {
+            Hw::None => {}
+            Hw::Single { pwm, active_low } => {
+                let on = (level as u64 * dim as u64 * SINGLE_PEAK as u64 / (255 * 255)) as u16;
+                pwm.set_duty(0, duty(on, *active_low));
             }
-            None => Led(Hw::None),
+            Hw::Rgb { pwm, active_low } => {
+                let mut duties = [DutyCycle::normal(0); 4];
+                for (d, c) in duties.iter_mut().zip(colour) {
+                    let on = (c as u64 * level as u64 * dim as u64 * PEAK as u64 / (255 * 255 * 255)) as u16;
+                    *d = duty(on, *active_low);
+                }
+                pwm.set_all_duties(duties);
+            }
         }
-    }
-
-    fn set(&mut self, on: bool) {
-        if let Hw::Single { out, active_low } = &mut self.0 {
-            if on != *active_low { out.set_high() } else { out.set_low() }
-        }
-    }
-
-    /// `colour` scaled by `level` and `dim` (both of 255).
-    fn set_rgb(&mut self, colour: [u8; 3], level: u32, dim: u32) {
-        let Hw::Rgb { pwm, active_low } = &mut self.0 else { return };
-        let mut duty = [DutyCycle::normal(0); 4];
-        for (d, c) in duty.iter_mut().zip(colour) {
-            let on = (c as u64 * level as u64 * dim as u64 * PEAK as u64 / (255 * 255 * 255)) as u16;
-            // Normal polarity: the pin is low for the first `on` counts of a
-            // period, which lights an active-low LED. Inverted: high for them.
-            *d = if *active_low { DutyCycle::normal(on) } else { DutyCycle::inverted(on) };
-        }
-        pwm.set_all_duties(duty);
     }
 }
 
 /// Runs forever: shows the state and pets the watchdog (every wait is far
 /// below the 2 s WDT timeout). `update_window`: this boot followed a press of
 /// the reset button, see [`board::update_window`].
-pub async fn run(led: Led, wdt: Option<WatchdogHandle>, provisioned: bool, update_window: bool) -> ! {
-    let window = update_window.then(|| Instant::now() + UPDATE_WINDOW);
-    match led.0 {
-        Hw::Rgb { .. } => run_rgb(led, wdt, provisioned, window).await,
-        _ => run_single(led, wdt, provisioned, window).await,
+pub async fn run(mut led: Led, mut wdt: Option<WatchdogHandle>, provisioned: bool, update_window: bool) -> ! {
+    let mut window = update_window.then(|| Instant::now() + UPDATE_WINDOW);
+    let rgb = led.is_rgb();
+    let start = Instant::now();
+    let mut flash: Option<(Flash, Instant)> = None;
+    loop {
+        if let Some(w) = &mut wdt {
+            w.pet();
+        }
+        let now = Instant::now();
+        if window.is_some_and(|until| now >= until) {
+            window = None;
+            board::close_update_window();
+        }
+        if flash.is_some_and(|(_, until)| now >= until) {
+            flash = None;
+        }
+        // The target computer takes no keys now: asleep, off, or a charger.
+        let status = crate::usb::status();
+        let ready = status.usb_configured && !status.usb_suspended;
+        let (colour, motion, dim) = match (flash, window) {
+            (Some((Flash::Identify, _)), _) => (WHITE, Motion::Blink, 255),
+            (Some((Flash::Refused, _)), _) => (RED, Motion::Blink, 255),
+            // One LED can't turn magenta, and its quick breathing already
+            // says "connecting".
+            (None, Some(_)) => (MAGENTA, if rgb { QUICK } else { Motion::Blink }, 255),
+            (None, None) => {
+                let (c, m) = if rgb { base_look(provisioned) } else { (WHITE, single_motion(provisioned)) };
+                (c, m, if ready { 255 } else { DIM })
+            }
+        };
+        let t_ms = now.duration_since(start).as_millis() as u32;
+        // Bluetooth takes a moment to start: no fault shown until it had its chance.
+        let starting = t_ms < BLE_START_MS && provisioned && LINK.load(Ordering::Relaxed) == Link::Idle as u8;
+        let dim = if starting && flash.is_none() && window.is_none() { 0 } else { dim };
+        let mut level = level(motion, t_ms);
+        // A key arrived: for a moment the opposite of where the light is,
+        // so it shows at the bright end and at the dim end alike.
+        let left = FLICKER.load(Ordering::Relaxed);
+        if left > 0 {
+            FLICKER.store(left - 1, Ordering::Relaxed);
+            if flash.is_none() && window.is_none() {
+                level = if level < 128 { 255 } else { 0 };
+            }
+        }
+        led.show(colour, level, dim);
+        if let Either::Second((kind, ms)) = select(Timer::after(FRAME), FLASH.wait()).await {
+            flash = Some((kind, Instant::now() + Duration::from_millis(ms as u64)));
+        }
     }
 }
-
-// ---------------------------------------------------------------- RGB ---
 
 const AMBER: [u8; 3] = [255, 100, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
@@ -233,6 +289,12 @@ enum Motion {
     Breathe { period_ms: u32 },
     /// 10 Hz.
     Blink,
+    /// On. One LED only, like the two below.
+    Steady,
+    /// 0.5 s on, 0.5 s off.
+    SlowBlink,
+    /// Two short blinks every second.
+    Double,
 }
 
 const SLOW: Motion = Motion::Breathe { period_ms: 4000 };
@@ -240,14 +302,12 @@ const QUICK: Motion = Motion::Breathe { period_ms: 800 };
 
 /// Brightness (of 255) at `t_ms`.
 fn level(motion: Motion, t_ms: u32) -> u32 {
+    let on = |lit: bool| if lit { 255 } else { 0 };
     match motion {
-        Motion::Blink => {
-            if t_ms % 100 < 50 {
-                255
-            } else {
-                0
-            }
-        }
+        Motion::Blink => on(t_ms % 100 < 50),
+        Motion::Steady => 255,
+        Motion::SlowBlink => on(t_ms % 1000 < 500),
+        Motion::Double => on(matches!(t_ms % 1000, 0..80 | 200..280)),
         Motion::Breathe { period_ms } => {
             /// The dimmest point: visibly on.
             const FLOOR: u32 = 12;
@@ -275,110 +335,21 @@ fn base_look(provisioned: bool) -> ([u8; 3], Motion) {
     }
 }
 
+/// What one LED does where the RGB one shows [`base_look`]: the same motion
+/// for waiting and connecting, and another one where that would leave two
+/// states looking alike without the colour.
+fn single_motion(provisioned: bool) -> Motion {
+    if !provisioned {
+        return Motion::SlowBlink;
+    }
+    match Link::from_u8(LINK.load(Ordering::Relaxed)) {
+        Link::Idle => Motion::Double,
+        Link::Advertising => SLOW,
+        Link::Connected => QUICK,
+        Link::SessionActive => Motion::Steady,
+    }
+}
+
 const FRAME: Duration = Duration::from_millis(20);
 /// How long after boot "Bluetooth not running" is not yet a fault to show.
 const BLE_START_MS: u32 = 2000;
-
-async fn run_rgb(mut led: Led, mut wdt: Option<WatchdogHandle>, provisioned: bool, mut window: Option<Instant>) -> ! {
-    let start = Instant::now();
-    let mut flash: Option<(Flash, Instant)> = None;
-    loop {
-        if let Some(w) = &mut wdt {
-            w.pet();
-        }
-        let now = Instant::now();
-        if window.is_some_and(|until| now >= until) {
-            window = None;
-            board::close_update_window();
-        }
-        if flash.is_some_and(|(_, until)| now >= until) {
-            flash = None;
-        }
-        // The target computer takes no keys now: asleep, off, or a charger.
-        let status = crate::usb::status();
-        let ready = status.usb_configured && !status.usb_suspended;
-        let (colour, motion, dim) = match (flash, window) {
-            (Some((Flash::Identify, _)), _) => (WHITE, Motion::Blink, 255),
-            (Some((Flash::Refused, _)), _) => (RED, Motion::Blink, 255),
-            (None, Some(_)) => (MAGENTA, QUICK, 255),
-            (None, None) => {
-                let (c, m) = base_look(provisioned);
-                (c, m, if ready { 255 } else { DIM })
-            }
-        };
-        let t_ms = now.duration_since(start).as_millis() as u32;
-        // Bluetooth takes a moment to start: no red until it had its chance.
-        let starting = t_ms < BLE_START_MS && provisioned && LINK.load(Ordering::Relaxed) == Link::Idle as u8;
-        let dim = if starting && flash.is_none() && window.is_none() { 0 } else { dim };
-        let mut level = level(motion, t_ms);
-        // A key arrived: for a moment the opposite of where the breath is,
-        // so it shows at the bright end and at the dim end alike.
-        let left = FLICKER.load(Ordering::Relaxed);
-        if left > 0 {
-            FLICKER.store(left - 1, Ordering::Relaxed);
-            if flash.is_none() && window.is_none() {
-                level = if level < 128 { 255 } else { 0 };
-            }
-        }
-        led.set_rgb(colour, level, dim);
-        if let Either::Second((kind, ms)) = select(Timer::after(FRAME), FLASH.wait()).await {
-            flash = Some((kind, Instant::now() + Duration::from_millis(ms as u64)));
-        }
-    }
-}
-
-// ------------------------------------------------------------- one LED ---
-
-const SLOW_BLINK: &[(bool, u16)] = &[(true, 500), (false, 500)];
-const DOUBLE: &[(bool, u16)] = &[(true, 80), (false, 120), (true, 80), (false, 720)];
-const FAST: &[(bool, u16)] = &[(true, 50), (false, 50)];
-/// Steps stay well below the 2 s watchdog timeout (it is petted per step).
-const ADVERTISING: &[(bool, u16)] = &[(true, 100), (false, 950), (false, 950)];
-const ACTIVE: &[(bool, u16)] = &[(true, 950), (true, 950), (false, 100)];
-
-fn base_pattern(provisioned: bool) -> &'static [(bool, u16)] {
-    if !provisioned {
-        return SLOW_BLINK;
-    }
-    match Link::from_u8(LINK.load(Ordering::Relaxed)) {
-        Link::Idle | Link::Connected => DOUBLE,
-        Link::Advertising => ADVERTISING,
-        Link::SessionActive => ACTIVE,
-    }
-}
-
-async fn run_single(mut led: Led, mut wdt: Option<WatchdogHandle>, provisioned: bool, mut window: Option<Instant>) -> ! {
-    // The update window shows as the fast blink.
-    let mut fast_until: Option<Instant> = window;
-    loop {
-        let now = Instant::now();
-        if window.is_some_and(|until| now >= until) {
-            window = None;
-            board::close_update_window();
-        }
-        let pattern = match fast_until {
-            Some(t) if now < t => FAST,
-            _ => {
-                fast_until = None;
-                base_pattern(provisioned)
-            }
-        };
-        for &(on, ms) in pattern {
-            if let Some(w) = &mut wdt {
-                w.pet();
-            }
-            led.set(on);
-            match select3(Timer::after(Duration::from_millis(ms as u64)), FLASH.wait(), STATE_CHANGED.wait()).await {
-                Either3::First(()) => {}
-                Either3::Second((_, ms)) => {
-                    let until = Instant::now() + Duration::from_millis(ms as u64);
-                    // Never cut the update window's blink short.
-                    fast_until = Some(fast_until.map_or(until, |t| t.max(until)));
-                    break;
-                }
-                // Restart with the new pattern (unless blinking fast).
-                Either3::Third(()) => break,
-            }
-        }
-    }
-}

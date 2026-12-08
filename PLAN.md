@@ -373,14 +373,17 @@ breathes in a colour per state, driven by PWM0 at 4 kHz and updated every 20 ms:
 | Red, fast blink | A failed authentication (0.3 s) |
 
 Every colour is much dimmer while USB is suspended or not configured. A board with a single LED
-blinks patterns instead:
+(`led` in its profile and no `rgb_led`: the nice!nano) is driven the same way, by one PWM
+channel, and dims the same way. It breathes where that tells the states apart and blinks where
+the RGB boards rely on colour (firmware 0.2.12; before that it blinked on and off, undimmed):
 
-| Pattern | Meaning |
+| Light | Meaning |
 |---|---|
-| Slow blink | No valid key page |
-| Short blip every 2 s | Advertising |
-| Double blink every second | Bluetooth not running, or a central is connected without a session |
-| On, with a short off-blink every 2 s | Session active |
+| Slow blink (0.5 s on, 0.5 s off) | No valid key page |
+| Slow breathing | Advertising |
+| Quick breathing | A central is connected without a session |
+| Steady, a short flicker per key | Session active |
+| Double blink every second | Bluetooth not running |
 | Fast blink | Identify (2 s); a 0.3 s burst is a failed authentication; 3 s is the update window |
 
 ### Compatibility rules

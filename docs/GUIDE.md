@@ -301,6 +301,23 @@ linked whether or not the app was in control.
 Every colour is much dimmer while the computer the dongle is plugged into is asleep, off, or
 not a computer (a charger).
 
+A board with a single light (the nice!nano and its clones, from firmware 0.2.12) has one colour.
+It moves like the others where it can, and differently where they rely on colour:
+
+| Light | Meaning |
+|---|---|
+| slow blink, on and off | not set up: no key yet |
+| slow breathing | set up, waiting for the app |
+| quick breathing | the app is connecting |
+| steady | linked to the app, in control or not |
+| a short flicker | a key press or release arrived from the app |
+| two short blinks a second | Bluetooth did not start (USB only) |
+| fast blink | identify (2 s), a refused connection (0.3 s), or the 3 seconds for update mode |
+
+It is dimmer too while the computer it is plugged into is asleep. On the SuperMini clones this
+is the red light. Their blue light belongs to the battery charger and blinks when no battery is
+connected: the firmware can't switch it.
+
 **The button** restarts the dongle. Press it again while the light is pink (3 seconds) and the
 dongle starts in update mode instead: it shows up as a `UF2BOOT` drive and the window can write
 firmware and a key to it. Normally you don't need the button: the window and `hidcast flash

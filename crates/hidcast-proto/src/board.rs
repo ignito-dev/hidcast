@@ -92,7 +92,8 @@ pub const NICENANO: BoardProfile = BoardProfile {
     app_start: 0x0002_6000,
     app_end: 0x000A_C000,
     key_page: 0x000A_C000,
-    // Blue user LED on P0.15 (active high) on nice!nano v2; clones may differ.
+    // The user LED on P0.15 (active high): blue on a nice!nano v2, red on the
+    // SuperMini clones, whose blue LED is the battery charger's.
     led: Some(Pin { port: 0, pin: 15, active_low: false }),
     rgb_led: None,
     reset: ResetControl::Pads,
