@@ -90,6 +90,9 @@ FLAVOR=release ./firmware/build.sh all      # release firmware for every support
 HIDCAST_FIRMWARE_DIR=firmware/dist/release cargo run -p hidcast-app --release
 ```
 
+On Windows, see [Windows: update, build and run](docs/WINDOWS.md) for the PowerShell version
+and the one-time setup.
+
 The app bundles the firmware it finds when it is built, and writes that to the dongles it sets
 up, so the firmware comes first. `FLAVOR=release` matters: without it the firmware is a
 development build, which lets the computer it is plugged into restart it into its bootloader and
