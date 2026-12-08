@@ -501,18 +501,23 @@ pub fn pair_warning(name: &str) -> String {
 /// Under the QR code: where to scan it.
 pub const PAIR_SCAN: &str = "Scan it in HIDCast on the phone, under Add a receiver.";
 
-/// Under the QR code, when this computer dropped its own link for it
-/// ([`super::PairingView::link_paused`]).
-pub fn pair_paused(p: KeyPlatform) -> String {
-    format!("{} has let go of the receiver so that the phone can connect, and connects again when this closes.", host_title(p))
+/// In place of the QR code once a phone has connected.
+pub const PAIR_CONNECTED: &str = "Paired with your phone";
+
+/// Under [`PAIR_CONNECTED`]: what to do next. `name`: the receiver, which
+/// is plugged into this computer (only then is a connection seen at all).
+/// It either moves to the computer to control, or stays to control this
+/// one from the phone. For that HIDCast has to go: it would take the
+/// receiver's one connection back from the phone, and capture what the
+/// receiver types here.
+pub fn pair_connected(name: &str, p: KeyPlatform) -> String {
+    let (host, quit) = (host(p), if p == KeyPlatform::Mac { "quit" } else { "close" });
+    format!("Unplug “{name}” and plug it into the computer you want to control. To control {host} from the phone, leave it plugged in and {quit} HIDCast.")
 }
 
-/// In place of the QR code once a phone has connected.
-pub const PAIR_CONNECTED: &str = "Phone connected";
-
-/// Under [`PAIR_CONNECTED`]. `name`: the receiver.
-pub fn pair_connected(name: &str, p: KeyPlatform) -> String {
-    format!("“{name}” is on the phone now. A receiver takes one connection at a time, so {} can use it again once the phone disconnects.", host(p))
+/// The button that ends the app, next to [`pair_connected`].
+pub fn quit_app(p: KeyPlatform) -> &'static str {
+    if p == KeyPlatform::Mac { "Quit HIDCast" } else { "Close HIDCast" }
 }
 
 /// In the dialog that asks for a backup's password to load it.

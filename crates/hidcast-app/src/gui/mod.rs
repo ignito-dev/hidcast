@@ -496,7 +496,10 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             s.local_device = known((0, 2, 0), Flavor::Release, ResetInfo::default());
             let (dev_id, name) = (0x0102_0304_0506_0708, "HIDCast 2".to_string());
             let connected = phase == "usb-pair-connected";
-            let invite = (!connected).then(|| InviteText(hidcast_core::pairing::create_invite(dev_id, &[0x11; 32], &name)));
+            // The controller drops the invite once a phone has connected.
+            // The window was open before that and remembers how big the QR
+            // code was; a shot has no before, so it gets the invite to go by.
+            let invite = Some(InviteText(hidcast_core::pairing::create_invite(dev_id, &[0x11; 32], &name)));
             s.pairing = Some(PairingView { dev_id, name, invite, link_paused: true, connected });
         }
         "settings-backup" => s.key_store.backup_result = Some(Ok("Added 2 receivers. 1 receiver was already saved here.".into())),
