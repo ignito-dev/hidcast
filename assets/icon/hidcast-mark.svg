@@ -17,17 +17,17 @@
   <rect x="241.5" y="567.5" width="422.5" height="426.5" rx="101" fill="currentColor" fill-opacity="0.45"/>
   <rect x="261.5" y="567.5" width="382" height="357" rx="84" fill="currentColor" mask="url(#keycap-arrows)"/>
 
-  <g fill="#FEA711">
+  <g fill="#3D7DFA">
     <circle cx="646.7" cy="547.8" r="18.8" fill-opacity="0.4"/>
     <circle cx="694.3" cy="505.1" r="19" fill-opacity="0.7"/>
     <circle cx="741.9" cy="462.2" r="19"/>
   </g>
 
-  <rect x="752" y="241" width="261.5" height="197.5" rx="48" fill="#FEA511"/>
-  <g fill="#FCEBD5">
+  <rect x="752" y="241" width="261.5" height="197.5" rx="48" fill="#3D7DFA"/>
+  <g fill="#E3ECFF">
     <path d="M 774.5,291 H 777.5 A 128,128 0 0 1 905.5,419 H 887.5 A 110,110 0 0 0 777.5,309 H 774.5 Z"/>
     <path d="M 774.5,333 H 777.5 A 86,86 0 0 1 863.5,419 H 845.5 A 68,68 0 0 0 777.5,351 H 774.5 Z"/>
     <path d="M 774.5,375 H 778.5 A 44,44 0 0 1 822.5,419 H 804.5 A 26,26 0 0 0 778.5,393 H 774.5 Z"/>
   </g>
-  <rect x="827.8" y="453.5" width="121" height="21.5" rx="10.75" fill="#FEA511"/>
+  <rect x="827.8" y="453.5" width="121" height="21.5" rx="10.75" fill="#3D7DFA"/>
 </svg>

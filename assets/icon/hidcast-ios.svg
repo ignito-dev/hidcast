@@ -17,8 +17,8 @@
       <stop offset="1" stop-color="#f4f5f8"/>
     </linearGradient>
     <linearGradient id="screen-fill" x1="752" y1="241" x2="1013.5" y2="438.5" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#fea511"/>
-      <stop offset="1" stop-color="#ffa610"/>
+      <stop offset="0" stop-color="#3d7dfa"/>
+      <stop offset="1" stop-color="#3f80fc"/>
     </linearGradient>
   </defs>
   <rect id="charcoal-tile" x="121.5" y="121.5" width="1011" height="1011" fill="url(#tile-fill)"/>
@@ -35,18 +35,18 @@
     </g>
 
     <g id="connection-dots">
-      <circle id="dot-near-key" cx="646.7" cy="547.8" r="18.8" fill="#9b6e21"/>
-      <circle id="dot-middle" cx="694.3" cy="505.1" r="19" fill="#ce8a19"/>
-      <circle id="dot-near-screen" cx="741.9" cy="462.2" r="19" fill="#fea711"/>
+      <circle id="dot-near-key" cx="646.7" cy="547.8" r="18.8" fill="#274686"/>
+      <circle id="dot-middle" cx="694.3" cy="505.1" r="19" fill="#3162c0"/>
+      <circle id="dot-near-screen" cx="741.9" cy="462.2" r="19" fill="#3d7dfa"/>
     </g>
 
     <g id="cast-screen">
       <rect id="screen" x="752" y="241" width="261.5" height="197.5" rx="48" fill="url(#screen-fill)"/>
-      <g id="cast-arcs" fill="#fcebd5">
+      <g id="cast-arcs" fill="#e3ecff">
         <path id="cast-outer-arc" d="M 774.5,291 H 777.5 A 128,128 0 0 1 905.5,419 H 887.5 A 110,110 0 0 0 777.5,309 H 774.5 Z"/>
         <path id="cast-middle-arc" d="M 774.5,333 H 777.5 A 86,86 0 0 1 863.5,419 H 845.5 A 68,68 0 0 0 777.5,351 H 774.5 Z"/>
         <path id="cast-inner-arc" d="M 774.5,375 H 778.5 A 44,44 0 0 1 822.5,419 H 804.5 A 26,26 0 0 0 778.5,393 H 774.5 Z"/>
       </g>
-      <rect id="screen-stand" x="827.8" y="453.5" width="121" height="21.5" rx="10.75" fill="#fea511"/>
+      <rect id="screen-stand" x="827.8" y="453.5" width="121" height="21.5" rx="10.75" fill="#3d7dfa"/>
     </g>
 </svg>
