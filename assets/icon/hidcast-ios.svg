@@ -16,7 +16,7 @@
       <stop offset="0" stop-color="#f5f6f8"/>
       <stop offset="1" stop-color="#f4f5f8"/>
     </linearGradient>
-    <linearGradient id="screen-fill" x1="752" y1="241" x2="1013.5" y2="438.5" gradientUnits="userSpaceOnUse">
+    <linearGradient id="dongle-fill" x1="775" y1="247" x2="927" y2="445" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#3d7dfa"/>
       <stop offset="1" stop-color="#3f80fc"/>
     </linearGradient>
@@ -37,16 +37,18 @@
     <g id="connection-dots">
       <circle id="dot-near-key" cx="646.7" cy="547.8" r="18.8" fill="#274686"/>
       <circle id="dot-middle" cx="694.3" cy="505.1" r="19" fill="#3162c0"/>
-      <circle id="dot-near-screen" cx="741.9" cy="462.2" r="19" fill="#3d7dfa"/>
+      <circle id="dot-near-dongle" cx="741.9" cy="462.2" r="19" fill="#3d7dfa"/>
     </g>
 
-    <g id="cast-screen">
-      <rect id="screen" x="752" y="241" width="261.5" height="197.5" rx="48" fill="url(#screen-fill)"/>
-      <g id="cast-arcs" fill="#e3ecff">
-        <path id="cast-outer-arc" d="M 774.5,291 H 777.5 A 128,128 0 0 1 905.5,419 H 887.5 A 110,110 0 0 0 777.5,309 H 774.5 Z"/>
-        <path id="cast-middle-arc" d="M 774.5,333 H 777.5 A 86,86 0 0 1 863.5,419 H 845.5 A 68,68 0 0 0 777.5,351 H 774.5 Z"/>
-        <path id="cast-inner-arc" d="M 774.5,375 H 778.5 A 44,44 0 0 1 822.5,419 H 804.5 A 26,26 0 0 0 778.5,393 H 774.5 Z"/>
+    <g id="bluetooth-usb-dongle">
+      <!-- The original stubby dongle casing rotated by 90 degrees;
+           the Bluetooth symbol is kept upright for legibility. -->
+      <rect id="usb-connector" x="907" y="282" width="94" height="128" rx="15" fill="#eef1f6"/>
+      <g id="usb-connector-holes" fill="#191d25">
+        <rect x="952" y="305" width="24" height="24" rx="4"/>
+        <rect x="952" y="363" width="24" height="24" rx="4"/>
       </g>
-      <rect id="screen-stand" x="827.8" y="453.5" width="121" height="21.5" rx="10.75" fill="#3d7dfa"/>
+      <rect id="dongle-casing" x="775" y="247" width="152" height="198" rx="37" fill="url(#dongle-fill)"/>
+      <path id="bluetooth-symbol" d="M 823 321.5 L 881 370.5 L 851 395 V 297 L 881 321.5 L 823 370.5" fill="none" stroke="#f3f6fc" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
     </g>
 </svg>
