@@ -7,7 +7,7 @@
 
 use embassy_usb::control::{InResponse, OutResponse, Recipient, Request, RequestType};
 use embassy_usb::Handler;
-use hidcast_proto::usb::{DeviceInfo, Flavor, request};
+use hidcast_proto::usb::{DeviceInfo, Flavor, LinkState, request};
 
 use crate::board::PROFILE;
 use crate::{keypage, led};
@@ -62,6 +62,16 @@ pub fn device_info() -> DeviceInfo {
         target_os: Some(super::os::target_os()),
         lf_clock: Some(crate::clock::chosen()),
         lf_crystal_ppm: crate::clock::crystal_ppm(),
+    }
+}
+
+/// The Bluetooth link for `GET_LINK`: what the light shows.
+fn link_state() -> LinkState {
+    match led::link() {
+        led::Link::Idle => LinkState::Idle,
+        led::Link::Advertising => LinkState::Advertising,
+        led::Link::Connected => LinkState::Connected,
+        led::Link::SessionActive => LinkState::SessionActive,
     }
 }
 
@@ -120,6 +130,13 @@ impl Handler for VendorHandler {
                 Ok(s) => InResponse::Accepted(s),
                 Err(_) => InResponse::Rejected,
             },
+            // Release builds too: it says no more than the light does. The
+            // app asks a receiver plugged into its own computer, to see a
+            // phone connect while it shows the pairing QR code.
+            request::GET_LINK if !buf.is_empty() => {
+                buf[0] = link_state() as u8;
+                InResponse::Accepted(&buf[..1])
+            }
             // Dev builds: the raw enumeration fingerprint, for tuning the
             // OS classifier (it reveals nothing the target PC doesn't know).
             #[cfg(feature = "test-mode")]

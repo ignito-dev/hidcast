@@ -808,6 +808,9 @@ struct FakeUsb {
     flavor: Mutex<Option<Flavor>>,
     /// The firmware version the board runs (the bundled one is 0.2.0).
     version: Mutex<(u8, u8, u8)>,
+    /// What the board says its Bluetooth link does (`None`: firmware too
+    /// old to say).
+    link: Mutex<Option<LinkState>>,
 }
 
 /// How often the fake's waits look again.
@@ -831,6 +834,7 @@ impl FakeUsb {
             board_dev_id: Mutex::new(None),
             flavor: Mutex::new(Some(Flavor::Release)),
             version: Mutex::new((0, 1, 0)),
+            link: Mutex::new(None),
         })
     }
     fn info(&self) -> FwInfo {
@@ -877,6 +881,13 @@ impl FakeUsb {
         *self.at.lock().unwrap() = At::Unplugged;
         self.others.lock().unwrap().clear();
     }
+    fn set_link(&self, l: Option<LinkState>) {
+        *self.link.lock().unwrap() = l;
+    }
+    /// How many times the board was asked what its link does.
+    fn link_asks(&self) -> usize {
+        self.calls().iter().filter(|c| *c == "link-state").count()
+    }
     fn fail_writes(&self, e: WriteError) {
         *self.write_error.lock().unwrap() = Some(e);
     }
@@ -916,6 +927,11 @@ impl LocalUsb for FakeUsb {
     fn identify(&self, _: Option<&str>) -> Result<(), String> {
         self.log("identify");
         Ok(())
+    }
+    fn link_state(&self, serial: Option<&str>) -> Option<LinkState> {
+        self.log("link-state");
+        assert_eq!(serial, Some("S"), "asked of the board being paired");
+        *self.link.lock().unwrap()
     }
     fn enter_bootloader_usb(&self, _: Option<&str>) -> Result<(), UsbBootloaderError> {
         self.log("usb-bootloader");
@@ -1734,15 +1750,167 @@ fn pairing_a_phone_makes_an_invite_for_the_saved_key() {
     let s = wait(&r.h, "invite", |s| s.pairing.is_some());
     let p = s.pairing.clone().unwrap();
     assert_eq!((p.dev_id, p.name.as_str()), (ID, "bench-1"));
-    let got = hidcast_core::pairing::open_invite(&p.invite.0).unwrap();
+    let invite = p.invite.expect("an invite").0;
+    let got = hidcast_core::pairing::open_invite(&invite).unwrap();
     assert_eq!((got.dev_id, got.psk, got.name.as_str()), (ID, PSK, "bench-1"));
-    assert!(!format!("{s:?}").contains(&p.invite.0), "an invite in a log");
+    assert!(!format!("{s:?}").contains(&invite), "an invite in a log");
     r.h.send(UiCommand::EndPairing);
     wait(&r.h, "gone", |s| s.pairing.is_none());
     // A receiver that isn't saved here: an error, no dialog left waiting.
     r.h.send(UiCommand::PairPhone(ID + 1));
     let s = wait(&r.h, "refused", |s| s.last_error.is_some());
     assert_eq!(s.pairing, None);
+}
+
+/// A receiver takes one connection at a time, so while the invite is on the
+/// screen this computer keeps off it: the phone can connect as soon as it
+/// has scanned. Closing the dialog connects again.
+#[test]
+fn pairing_lets_go_of_the_receiver_until_the_dialog_closes() {
+    let r = rig();
+    wait(&r.h, "released", |s| s.phase == Phase::Released);
+    assert!(r.mock.is_connected());
+    let before = copy::AlertView::of(&r.h.state());
+    r.h.send(UiCommand::PairPhone(ID));
+    let s = wait(&r.h, "let go", |s| s.pairing.as_ref().is_some_and(|p| p.link_paused) && !s.link_up);
+    assert!(!s.pairing.as_ref().unwrap().connected);
+    assert_eq!(copy::pill_alert(&before, &copy::AlertView::of(&s)), None, "asked for: not a lost connection");
+    let end = Instant::now() + Duration::from_secs(5);
+    while r.mock.is_connected() {
+        assert!(Instant::now() < end, "still connected to the receiver");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // It stays away for as long as the dialog is open, and that is not a
+    // receiver that can't be found (`search_long_after` is 400 ms here).
+    let connects = r.mock.connects();
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(r.mock.connects(), connects, "connected again while the invite is shown");
+    let s = r.h.state();
+    assert!(!s.link_up && !s.search_long, "{s:#?}");
+    assert_eq!(s.last_error, None);
+
+    r.h.send(UiCommand::EndPairing);
+    let s = wait(&r.h, "connected again", |s| s.pairing.is_none() && s.link_up);
+    assert_eq!(s.phase, Phase::Released);
+    assert!(!s.search_long);
+    assert!(r.mock.connects() > connects);
+}
+
+/// Of two saved receivers, an invite for the one that is not in use leaves
+/// the link to the other alone.
+#[test]
+fn pairing_another_receiver_keeps_the_link() {
+    let other = ReceiverInfo { dev_id: OTHER, psk: [9; 32], name: "bench-2".into(), ..Default::default() };
+    let r = rig_full(Arc::new(Granted), vec![], |_| {}, Arc::new(Fixed(vec![bench1(), other])), Arc::new(local::NoLocalUsb));
+    wait(&r.h, "released", |s| s.phase == Phase::Released && s.target_dev_id == Some(ID));
+    let connects = r.mock.connects();
+    r.h.send(UiCommand::PairPhone(OTHER));
+    let s = wait(&r.h, "invite", |s| s.pairing.is_some());
+    assert!(!s.pairing.as_ref().unwrap().link_paused);
+    std::thread::sleep(Duration::from_millis(100));
+    r.h.send(UiCommand::EndPairing);
+    let s = wait(&r.h, "gone", |s| s.pairing.is_none());
+    assert!(s.link_up);
+    assert_eq!(r.mock.connects(), connects, "the link was never touched");
+}
+
+/// The receiver plugged into this computer says what its link does. Once it
+/// has been seen with nothing connected, a session on it is the phone's:
+/// the dialog says so, and the QR code (the key) goes off the screen.
+#[test]
+fn a_phone_connecting_shows_in_the_pairing_dialog() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    // This computer's own session, as the receiver still reports it for a
+    // moment after the link is dropped.
+    usb.set_link(Some(LinkState::SessionActive));
+    let r = rig_cfg(
+        KeyPlatform::Other,
+        Arc::new(Granted),
+        vec![],
+        |_| {},
+        MemStore::with(vec![bench1()]),
+        usb.clone(),
+        Arc::new(NoAppStore),
+        FakeSession::default(),
+        |c| c.pair_poll = Duration::from_millis(10),
+    );
+    wait(&r.h, "known and connected", |s| s.link_up && s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    assert_eq!(usb.link_asks(), 0, "nothing is asked while no invite is shown");
+    r.h.send(UiCommand::PairPhone(ID));
+    wait(&r.h, "invite", |s| s.pairing.as_ref().is_some_and(|p| p.link_paused));
+    let asked = |n: usize| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while usb.link_asks() < n {
+            assert!(Instant::now() < end, "the receiver was not asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // A session before the receiver was ever free is not a phone.
+    asked(3);
+    let s = r.h.state();
+    assert!(!s.pairing.as_ref().unwrap().connected, "this computer's own session taken for a phone");
+    assert!(s.pairing.as_ref().unwrap().invite.is_some());
+    // Free, then something connects without the key yet: still not it.
+    usb.set_link(Some(LinkState::Advertising));
+    asked(usb.link_asks() + 2);
+    usb.set_link(Some(LinkState::Connected));
+    asked(usb.link_asks() + 2);
+    assert!(!r.h.state().pairing.unwrap().connected);
+    // The phone's session.
+    usb.set_link(Some(LinkState::SessionActive));
+    let s = wait(&r.h, "phone connected", |s| s.pairing.as_ref().is_some_and(|p| p.connected));
+    let p = s.pairing.unwrap();
+    assert_eq!(p.invite, None, "the key is off the screen");
+    assert_eq!(p.name, "bench-1");
+    // Nothing more to find out.
+    let n = usb.link_asks();
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(usb.link_asks() <= n + 1, "still asking after the phone connected");
+    r.h.send(UiCommand::EndPairing);
+    wait(&r.h, "closed", |s| s.pairing.is_none());
+}
+
+/// Firmware from before 0.2.11 can't say what its link does: it is asked a
+/// few times, then left alone, and the dialog just shows the QR code.
+#[test]
+fn pairing_with_old_firmware_stops_asking() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Release));
+    let r = rig_cfg(
+        KeyPlatform::Other,
+        Arc::new(Granted),
+        vec![],
+        |_| {},
+        MemStore::with(vec![bench1()]),
+        usb.clone(),
+        Arc::new(NoAppStore),
+        FakeSession::default(),
+        |c| c.pair_poll = Duration::from_millis(5),
+    );
+    wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::PairPhone(ID));
+    wait(&r.h, "invite", |s| s.pairing.is_some());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(usb.link_asks(), 4);
+    let p = r.h.state().pairing.unwrap();
+    assert!(!p.connected && p.invite.is_some());
+}
+
+/// A setup or update owns the link and may change the key: no invite then.
+#[test]
+fn no_pairing_during_a_receiver_update() {
+    let usb = FakeUsb::new();
+    usb.plug_running(Some(ID), Some(Flavor::Dev));
+    usb.ignores_restart.store(true, Ordering::SeqCst);
+    let r = local_rig(MemStore::with(vec![bench1()]), usb.clone());
+    wait(&r.h, "known", |s| s.local_device.as_ref().is_some_and(|d| d.kind == LocalKind::Known));
+    r.h.send(UiCommand::UpdateLocal);
+    wait(&r.h, "updating", |s| s.local_job.as_ref().is_some_and(|j| j.running()));
+    r.h.send(UiCommand::PairPhone(ID));
+    let s = wait(&r.h, "refused", |s| s.last_error.is_some() || s.pairing.is_some());
+    assert_eq!(s.pairing, None);
+    assert!(s.last_error.unwrap().contains("setup or update"));
 }
 
 #[test]

@@ -41,8 +41,9 @@ so no receiver is saved.
 
 ## Adding a receiver
 
-On the computer that set the receiver up, HIDCast's Settings → **Pair a phone…** (or
-`hidcast receivers share NAME`) shows a QR code. In the app, **Add a receiver** opens the camera
+On the computer that set the receiver up, HIDCast's **Pair a phone…** (in the view of a receiver
+plugged into it, and in Settings; or `hidcast receivers share NAME`) shows a QR code. While it
+is shown, that computer keeps off the receiver, so the phone can connect at once. In the app, **Add a receiver** opens the camera
 on it, and the phone asks for a name. The QR code is the receiver's key: anyone who scans or
 photographs it can control that computer. The camera is only used on that screen.
 

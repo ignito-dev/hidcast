@@ -351,6 +351,12 @@ impl HidcastView {
                         self.open_pair_phone(id, name, window, cx);
                     }
                 }
+                // From the view of the receiver plugged in here.
+                "usb-pair" => {
+                    if let Some(v) = self.state.pairing.clone() {
+                        self.open_pair_phone(v.dev_id, v.name, window, cx);
+                    }
+                }
                 // As in use: on top of Settings.
                 "receivers" => {
                     self.open_settings(window, cx);

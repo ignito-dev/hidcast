@@ -396,6 +396,16 @@ impl HidcastView {
             let n = n4.clone();
             let _ = view.update(cx, |v, cx| v.confirm_forget(n, UiCommand::ForgetLocal, window, cx));
         });
+        // The moment to add a phone: the receiver is at hand, and while it
+        // is plugged in here it can say when the phone has connected.
+        let pair = d.dev_id().map(|id| {
+            let (view, n5) = (cx.entity().downgrade(), name.clone());
+            let button = Button::new("pair-phone").outline().small().label("Pair a phone…").on_click(move |_, window, cx| {
+                let n = n5.clone();
+                let _ = view.update(cx, |v, cx| v.open_pair_phone(id, n, window, cx));
+            });
+            row("Phone", div().flex().child(button), p)
+        });
         let settings = d.dev_id().map(|id| TargetSettings::stored(&self.cmd, id, d.os_override));
         let name_row = div().flex().items_center().gap(px(6.)).child(div().truncate().min_w_0().child(name.clone())).child(rename);
         col.gap(px(16.))
@@ -403,7 +413,8 @@ impl HidcastView {
                 section("Receiver", p)
                     .child(row("Name", name_row, p))
                     .child(row("Target keyboard", div().flex().child(layout), p))
-                    .when_some(settings, |c, t| c.child(t.row(|l, v| row(l, v, p)))),
+                    .when_some(settings, |c, t| c.child(t.row(|l, v| row(l, v, p))))
+                    .children(pair),
             )
             .child(section("Firmware", p).child(row("Installed", firmware, p)).children(fault))
             .child(section("Key", p).child(div().flex().flex_wrap().items_center().gap(px(8.)).child(replace).child(forget)))

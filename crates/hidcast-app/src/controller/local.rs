@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use hidcast_link::{Connector, Layout, Link, LinkConfig, LinkEvent};
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::keypage::KeyPage;
-use hidcast_proto::usb::{Flavor, ResetInfo};
+use hidcast_proto::usb::{Flavor, LinkState, ResetInfo};
 
 use super::{KeyPlatform, Radio, ReceiverInfo, ReceiverSource, copy};
 
@@ -146,6 +146,9 @@ pub trait LocalUsb: Send + Sync + 'static {
     fn bundled(&self, board: &str) -> Option<BundledInfo>;
     /// Blink a running receiver's light (USB request).
     fn identify(&self, serial: Option<&str>) -> Result<(), String>;
+    /// A running receiver's Bluetooth link (USB `GET_LINK`). `None`: its
+    /// firmware is too old to say (before 0.2.11), or it could not be asked.
+    fn link_state(&self, serial: Option<&str>) -> Option<LinkState>;
     /// USB `ENTER_BOOTLOADER` (dev firmware only).
     fn enter_bootloader_usb(&self, serial: Option<&str>) -> Result<(), UsbBootloaderError>;
     /// Wait for the bootloader of `start`, a running `board` receiver that
@@ -178,6 +181,9 @@ impl LocalUsb for NoLocalUsb {
     }
     fn identify(&self, _: Option<&str>) -> Result<(), String> {
         Err(NO_USB.into())
+    }
+    fn link_state(&self, _: Option<&str>) -> Option<LinkState> {
+        None
     }
     fn enter_bootloader_usb(&self, _: Option<&str>) -> Result<(), UsbBootloaderError> {
         Err(UsbBootloaderError::Failed(NO_USB.into()))
