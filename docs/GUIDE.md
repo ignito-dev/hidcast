@@ -53,6 +53,9 @@ says "Board not supported" for it.
 
 ## Quick start (from source)
 
+On Windows, [WINDOWS.md](WINDOWS.md) has the same steps for PowerShell, from `git pull` to the
+running app.
+
 ```sh
 # 0. Prerequisites: Rust stable, plus
 rustup target add thumbv7em-none-eabihf && rustup component add llvm-tools
