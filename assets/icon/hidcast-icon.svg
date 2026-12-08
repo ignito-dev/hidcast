@@ -1,58 +1,100 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <title>HIDCast</title>
-  <!-- App icon (macOS, Windows, Linux, README). The artwork is drawn in its own
-       121.5..1132.5 square and scaled onto the macOS icon grid: an 824 px body
-       at 100,100. hidcast-ios.svg is the same artwork full-bleed. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-labelledby="title desc">
+  <title id="title">HIDCast</title>
+  <desc id="desc">A white directional keycap linked by three blue dots to a compact horizontal Bluetooth USB dongle, on a charcoal rounded square.</desc>
+  <!-- App icon (macOS, Windows, Linux, README). The artwork is drawn on a
+       1248 canvas with its tile at 35,35 (1174 x 1173) and scaled onto the
+       macOS icon grid: an 824 px body at 100,100. The corners and margins are
+       transparent. hidcast-ios.svg is the same artwork full-bleed. -->
   <defs>
-    <linearGradient id="tile-fill" x1="627" y1="121.5" x2="627" y2="1131" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#181c24"/>
-      <stop offset="1" stop-color="#191d25"/>
+    <radialGradient id="tile" cx="44%" cy="41%" r="76%">
+      <stop offset="0" stop-color="#111721"/>
+      <stop offset="1" stop-color="#141b27"/>
+    </radialGradient>
+    <linearGradient id="key-base" x1="0" y1="0" x2="0.12" y2="1">
+      <stop offset="0" stop-color="#e2e6ee"/>
+      <stop offset=".55" stop-color="#c4cbd7"/>
+      <stop offset="1" stop-color="#a2adbd"/>
     </linearGradient>
-    <linearGradient id="key-base-fill" x1="452.5" y1="567" x2="452.5" y2="994" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#eef0f2"/>
-      <stop offset="0.24" stop-color="#b8bdc5"/>
-      <stop offset="1" stop-color="#b3b8bf"/>
+    <radialGradient id="key-bevel" cx="54%" cy="87%" r="57%">
+      <stop offset="0" stop-color="#7e8c9f" stop-opacity=".16"/>
+      <stop offset="1" stop-color="#f3f6fc" stop-opacity=".14"/>
+    </radialGradient>
+    <linearGradient id="key-face" x1="0" y1="0" x2=".85" y2="1">
+      <stop offset="0" stop-color="#fcfcfe"/>
+      <stop offset=".57" stop-color="#f3f3f8"/>
+      <stop offset="1" stop-color="#e9ebf2"/>
     </linearGradient>
-    <linearGradient id="key-face-fill" x1="261.5" y1="567" x2="643.5" y2="924.5" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#f5f6f8"/>
-      <stop offset="1" stop-color="#f4f5f8"/>
+    <linearGradient id="arrows" x1="0" y1="0" x2=".8" y2="1">
+      <stop offset="0" stop-color="#a6aebd"/>
+      <stop offset=".55" stop-color="#909aaa"/>
+      <stop offset="1" stop-color="#929bab"/>
     </linearGradient>
-    <linearGradient id="dongle-fill" x1="775" y1="247" x2="927" y2="445" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#3d7dfa"/>
-      <stop offset="1" stop-color="#3f80fc"/>
+    <linearGradient id="plug-edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f9fafc"/>
+      <stop offset=".65" stop-color="#e0e5ec"/>
+      <stop offset="1" stop-color="#8e9aac"/>
     </linearGradient>
+    <linearGradient id="plug-face" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#dfe2e9"/>
+      <stop offset="1" stop-color="#cfd5df"/>
+    </linearGradient>
+    <linearGradient id="plug-holes" x1="0" y1="0" x2=".75" y2="1">
+      <stop offset="0" stop-color="#3e4857"/>
+      <stop offset="1" stop-color="#252e3b"/>
+    </linearGradient>
+    <linearGradient id="dongle-base" x1="0" y1="0" x2=".8" y2="1">
+      <stop offset="0" stop-color="#0088e9"/>
+      <stop offset="1" stop-color="#0041b2"/>
+    </linearGradient>
+    <linearGradient id="dongle-face" x1=".13" y1="0" x2=".85" y2="1">
+      <stop offset="0" stop-color="#12b8f7"/>
+      <stop offset=".23" stop-color="#0b91fa"/>
+      <stop offset=".62" stop-color="#0373f0"/>
+      <stop offset="1" stop-color="#005ce4"/>
+    </linearGradient>
+    <linearGradient id="dongle-rim" x1="0" y1="0" x2=".35" y2=".8">
+      <stop offset="0" stop-color="#68e2ff" stop-opacity=".78"/>
+      <stop offset=".5" stop-color="#21b0ff" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#21b0ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="dot-small" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0877e7"/><stop offset="1" stop-color="#0055d1"/></linearGradient>
+    <linearGradient id="dot-mid" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#09a0f7"/><stop offset="1" stop-color="#087bea"/></linearGradient>
+    <linearGradient id="dot-large" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#12bcfa"/><stop offset="1" stop-color="#079df2"/></linearGradient>
   </defs>
-  <g transform="translate(100 100) scale(0.815035) translate(-121.5 -121.5)">
-    <rect id="charcoal-tile" x="121.5" y="121.5" width="1011" height="1011" rx="230" fill="url(#tile-fill)"/>
-    <rect x="122.1" y="122.1" width="1009.8" height="1009.8" rx="229.4" fill="none" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="1.2"/>
-
+  <g transform="translate(100 100.35) scale(0.701874) translate(-35 -35)">
+    <g id="background">
+      <rect x="35" y="35" width="1174" height="1173" rx="272" fill="url(#tile)"/>
+    </g>
     <g id="directional-keycap">
-      <rect id="keycap-base" x="241.5" y="567.5" width="422.5" height="426.5" rx="101" fill="url(#key-base-fill)"/>
-      <rect id="keycap-face" x="261.5" y="567.5" width="382" height="357" rx="84" fill="url(#key-face-fill)"/>
-      <g id="direction-arrows" fill="#acb1b9">
-        <path id="arrow-up" d="M 443.4,635.1 Q 452,626.7 460.6,635.1 L 486.3,663.7 C 491.1,669 489.1,675.8 482,675.8 H 422 C 414.9,675.8 412.9,669 417.7,663.7 Z"/>
-        <path id="arrow-down" d="M 443.4,859.8 Q 452,868.2 460.6,859.8 L 486.3,831.2 C 491.1,825.9 489.1,819.6 482,819.6 H 422 C 414.9,819.6 412.9,825.9 417.7,831.2 Z"/>
-        <path id="arrow-left" d="M 339.5,738.7 Q 330.6,747.7 339.5,756.7 L 367.7,782 C 373.3,787 380.4,784.5 380.4,777.3 V 718.2 C 380.4,710.8 373.3,708.6 367.7,713.5 Z"/>
-        <path id="arrow-right" d="M 564.8,738.7 Q 573.7,747.7 564.8,756.7 L 536.6,782 C 531,787 523.8,784.5 523.8,777.3 V 718.2 C 523.8,710.8 531,708.6 536.6,713.5 Z"/>
+      <path d="M286 561 H516 C584 561 636 616 636 686 V921 C636 991 583 1044 515 1044 H286 C216 1044 166 991 166 921 V686 C166 616 218 561 286 561Z" fill="url(#key-base)"/>
+      <path d="M286 561 H516 C584 561 636 616 636 686 V921 C636 991 583 1044 515 1044 H286 C216 1044 166 991 166 921 V686 C166 616 218 561 286 561Z" fill="url(#key-bevel)"/>
+      <rect x="193" y="561" width="416" height="404" rx="94" fill="url(#key-face)"/>
+      <path d="M195 650 C197 601 235 563 286 562 H515" fill="none" stroke="#fff" stroke-opacity=".66" stroke-width="3" stroke-linecap="round"/>
+      <g id="direction-arrows" fill="url(#arrows)">
+        <path d="M393 631 Q401 623 409 631 L442 669 Q448 675 444 681 Q441 686 434 686 H368 Q360 686 357 681 Q354 675 360 669Z"/>
+        <path d="M273 754 L309 720 Q315 714 321 718 Q326 721 326 728 V797 Q326 804 321 807 Q315 810 309 804 L273 771 Q265 763 273 754Z"/>
+        <path d="M529 754 L493 720 Q487 714 481 718 Q476 721 476 728 V797 Q476 804 481 807 Q487 810 493 804 L529 771 Q537 763 529 754Z"/>
+        <path d="M393 895 L360 857 Q354 851 357 845 Q360 840 368 840 H434 Q441 840 444 845 Q448 851 442 857 L409 895 Q401 902 393 895Z"/>
       </g>
     </g>
-
     <g id="connection-dots">
-      <circle id="dot-near-key" cx="646.7" cy="547.8" r="18.8" fill="#274686"/>
-      <circle id="dot-middle" cx="694.3" cy="505.1" r="19" fill="#3162c0"/>
-      <circle id="dot-near-dongle" cx="741.9" cy="462.2" r="19" fill="#3d7dfa"/>
+      <circle cx="595.5" cy="547" r="20.5" fill="url(#dot-small)"/>
+      <circle cx="640" cy="504.5" r="23" fill="url(#dot-mid)"/>
+      <circle cx="691.5" cy="455.5" r="25.8" fill="url(#dot-large)"/>
     </g>
-
     <g id="bluetooth-usb-dongle">
-      <!-- The original stubby dongle casing rotated by 90 degrees;
-           the Bluetooth symbol is kept upright for legibility. -->
-      <rect id="usb-connector" x="907" y="282" width="94" height="128" rx="15" fill="#eef1f6"/>
-      <g id="usb-connector-holes" fill="#191d25">
-        <rect x="952" y="305" width="24" height="24" rx="4"/>
-        <rect x="952" y="363" width="24" height="24" rx="4"/>
+      <g id="usb-connector">
+        <rect x="939" y="230" width="167" height="175" rx="21" fill="url(#plug-edge)"/>
+        <path d="M944 244 H1085 Q1097 244 1097 256 V380 Q1097 392 1085 392 H944Z" fill="url(#plug-face)"/>
+        <rect x="1019.5" y="263" width="40.5" height="31" rx="4.5" fill="url(#plug-holes)"/>
+        <rect x="1019.5" y="343.5" width="40.5" height="31" rx="4.5" fill="url(#plug-holes)"/>
       </g>
-      <rect id="dongle-casing" x="775" y="247" width="152" height="198" rx="37" fill="url(#dongle-fill)"/>
-      <path id="bluetooth-symbol" d="M 823 321.5 L 881 370.5 L 851 395 V 297 L 881 321.5 L 823 370.5" fill="none" stroke="#f3f6fc" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+      <g id="dongle-casing">
+        <rect x="711" y="188" width="262" height="267" rx="75" fill="url(#dongle-base)"/>
+        <rect x="711" y="182" width="262" height="253" rx="74" fill="url(#dongle-face)"/>
+        <rect x="712.5" y="183.5" width="259" height="250" rx="72.5" fill="none" stroke="url(#dongle-rim)" stroke-width="3"/>
+      </g>
+      <path id="bluetooth-symbol" d="M795 270 L889 353 L841.5 394 L841.5 230 L889 270 L795 353" fill="none" stroke="#fbfdff" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
     </g>
   </g>
 </svg>

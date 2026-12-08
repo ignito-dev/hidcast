@@ -1,38 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="241.25 240.5 760 760" width="760" height="760">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="166 143 940 940" width="940" height="940">
   <title>HIDCast</title>
   <!-- Logomark without the app-icon tile. The keycap uses currentColor so it
        adapts to light/dark; its arrows are cut out of the face, so the base
-       (currentColor at 45%) shows through them. -->
+       (currentColor at 45%) shows through them. The dongle's plug is
+       currentColor too, with its two contact holes cut out. -->
   <defs>
-    <mask id="keycap-arrows" maskUnits="userSpaceOnUse" x="241.5" y="567.5" width="422.5" height="426.5">
-      <rect x="241.5" y="567.5" width="422.5" height="426.5" fill="#FFFFFF"/>
+    <mask id="keycap-arrows" maskUnits="userSpaceOnUse" x="166" y="561" width="470" height="483">
+      <rect x="166" y="561" width="470" height="483" fill="#FFFFFF"/>
       <g fill="#000000">
-        <path d="M 443.4,635.1 Q 452,626.7 460.6,635.1 L 486.3,663.7 C 491.1,669 489.1,675.8 482,675.8 H 422 C 414.9,675.8 412.9,669 417.7,663.7 Z"/>
-        <path d="M 443.4,859.8 Q 452,868.2 460.6,859.8 L 486.3,831.2 C 491.1,825.9 489.1,819.6 482,819.6 H 422 C 414.9,819.6 412.9,825.9 417.7,831.2 Z"/>
-        <path d="M 339.5,738.7 Q 330.6,747.7 339.5,756.7 L 367.7,782 C 373.3,787 380.4,784.5 380.4,777.3 V 718.2 C 380.4,710.8 373.3,708.6 367.7,713.5 Z"/>
-        <path d="M 564.8,738.7 Q 573.7,747.7 564.8,756.7 L 536.6,782 C 531,787 523.8,784.5 523.8,777.3 V 718.2 C 523.8,710.8 531,708.6 536.6,713.5 Z"/>
+        <path d="M393 631 Q401 623 409 631 L442 669 Q448 675 444 681 Q441 686 434 686 H368 Q360 686 357 681 Q354 675 360 669Z"/>
+        <path d="M273 754 L309 720 Q315 714 321 718 Q326 721 326 728 V797 Q326 804 321 807 Q315 810 309 804 L273 771 Q265 763 273 754Z"/>
+        <path d="M529 754 L493 720 Q487 714 481 718 Q476 721 476 728 V797 Q476 804 481 807 Q487 810 493 804 L529 771 Q537 763 529 754Z"/>
+        <path d="M393 895 L360 857 Q354 851 357 845 Q360 840 368 840 H434 Q441 840 444 845 Q448 851 442 857 L409 895 Q401 902 393 895Z"/>
       </g>
     </mask>
-    <mask id="usb-holes" maskUnits="userSpaceOnUse" x="907" y="282" width="94" height="128">
-      <rect x="907" y="282" width="94" height="128" fill="#FFFFFF"/>
+    <mask id="usb-holes" maskUnits="userSpaceOnUse" x="939" y="230" width="167" height="175">
+      <rect x="939" y="230" width="167" height="175" fill="#FFFFFF"/>
       <g fill="#000000">
-        <rect x="952" y="305" width="24" height="24" rx="4"/>
-        <rect x="952" y="363" width="24" height="24" rx="4"/>
+        <rect x="1019.5" y="263" width="40.5" height="31" rx="4.5"/>
+        <rect x="1019.5" y="343.5" width="40.5" height="31" rx="4.5"/>
       </g>
     </mask>
+    <linearGradient id="dongle-base" x1="0" y1="0" x2=".8" y2="1">
+      <stop offset="0" stop-color="#0088e9"/>
+      <stop offset="1" stop-color="#0041b2"/>
+    </linearGradient>
+    <linearGradient id="dongle-face" x1=".13" y1="0" x2=".85" y2="1">
+      <stop offset="0" stop-color="#12b8f7"/>
+      <stop offset=".23" stop-color="#0b91fa"/>
+      <stop offset=".62" stop-color="#0373f0"/>
+      <stop offset="1" stop-color="#005ce4"/>
+    </linearGradient>
+    <linearGradient id="dongle-rim" x1="0" y1="0" x2=".35" y2=".8">
+      <stop offset="0" stop-color="#68e2ff" stop-opacity=".78"/>
+      <stop offset=".5" stop-color="#21b0ff" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#21b0ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="dot-small" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0877e7"/><stop offset="1" stop-color="#0055d1"/></linearGradient>
+    <linearGradient id="dot-mid" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#09a0f7"/><stop offset="1" stop-color="#087bea"/></linearGradient>
+    <linearGradient id="dot-large" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#12bcfa"/><stop offset="1" stop-color="#079df2"/></linearGradient>
   </defs>
-  <rect x="241.5" y="567.5" width="422.5" height="426.5" rx="101" fill="currentColor" fill-opacity="0.45"/>
-  <rect x="261.5" y="567.5" width="382" height="357" rx="84" fill="currentColor" mask="url(#keycap-arrows)"/>
+  <path d="M286 561 H516 C584 561 636 616 636 686 V921 C636 991 583 1044 515 1044 H286 C216 1044 166 991 166 921 V686 C166 616 218 561 286 561Z" fill="currentColor" fill-opacity="0.45"/>
+  <rect x="193" y="561" width="416" height="404" rx="94" fill="currentColor" mask="url(#keycap-arrows)"/>
 
-  <g fill="#3D7DFA">
-    <circle cx="646.7" cy="547.8" r="18.8" fill-opacity="0.4"/>
-    <circle cx="694.3" cy="505.1" r="19" fill-opacity="0.7"/>
-    <circle cx="741.9" cy="462.2" r="19"/>
+  <g id="connection-dots">
+    <circle cx="595.5" cy="547" r="20.5" fill="url(#dot-small)"/>
+    <circle cx="640" cy="504.5" r="23" fill="url(#dot-mid)"/>
+    <circle cx="691.5" cy="455.5" r="25.8" fill="url(#dot-large)"/>
   </g>
 
-  <!-- The receiver: a stubby USB dongle with the Bluetooth symbol. Its plug
-       is currentColor, as the keycap is, with the two contact holes cut out. -->
-  <rect x="907" y="282" width="94" height="128" rx="15" fill="currentColor" fill-opacity="0.45" mask="url(#usb-holes)"/>
-  <rect x="775" y="247" width="152" height="198" rx="37" fill="#3D7DFA"/>
-  <path d="M 823 321.5 L 881 370.5 L 851 395 V 297 L 881 321.5 L 823 370.5" fill="none" stroke="#F3F6FC" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="939" y="230" width="167" height="175" rx="21" fill="currentColor" fill-opacity="0.45" mask="url(#usb-holes)"/>
+  <g id="dongle-casing">
+    <rect x="711" y="188" width="262" height="267" rx="75" fill="url(#dongle-base)"/>
+    <rect x="711" y="182" width="262" height="253" rx="74" fill="url(#dongle-face)"/>
+    <rect x="712.5" y="183.5" width="259" height="250" rx="72.5" fill="none" stroke="url(#dongle-rim)" stroke-width="3"/>
+  </g>
+  <path id="bluetooth-symbol" d="M795 270 L889 353 L841.5 394 L841.5 230 L889 270 L795 353" fill="none" stroke="#fbfdff" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
