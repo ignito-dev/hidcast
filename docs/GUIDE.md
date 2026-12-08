@@ -415,11 +415,14 @@ the measured error.
   the screen; a copy of it stays valid.
   - A receiver takes one Bluetooth connection at a time. While the dialog is open the app
     drops its own connection to that receiver, so the phone can connect as soon as it has
-    scanned, and connects again when the dialog closes (once the phone has let go).
+    scanned, and connects again when the dialog closes (once the phone has let go). The
+    dialog doesn't mention it.
   - With the receiver plugged into this computer (firmware 0.2.11 or later), the dialog says
-    **Phone connected** when a controller that holds the key connects, and takes the QR code
-    off the screen. The receiver tells the app over USB; a receiver plugged in elsewhere
-    can't, so the dialog then just shows the QR code.
+    **Paired with your phone** when a controller that holds the key connects, and takes the
+    QR code off the screen. It then says what comes next: move the receiver to the computer
+    to control, or leave it plugged in and close HIDCast (there is a button) to control this
+    computer from the phone. The receiver tells the app over USB; a receiver plugged in
+    elsewhere can't, so the dialog then just shows the QR code.
 - No forward secrecy: anyone who obtains the key could decrypt recorded traffic.
 
 Details are in PLAN.md §4.
