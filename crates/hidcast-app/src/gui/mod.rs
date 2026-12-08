@@ -11,6 +11,7 @@ mod app;
 mod assets;
 pub mod audio;
 mod editor;
+mod help;
 mod native;
 mod overlay;
 mod pairing;
@@ -78,7 +79,7 @@ pub struct GuiArgs {
     pub gui_shots: Option<PathBuf>,
 }
 
-actions!(hidcast, [Quit, FocusNext, FocusPrev]);
+actions!(hidcast, [Quit, FocusNext, FocusPrev, Help]);
 
 pub fn run(a: GuiArgs) -> Result<()> {
     let hotkey_from_args = a.hotkey.is_some();
@@ -183,6 +184,7 @@ pub fn run(a: GuiArgs) -> Result<()> {
         theme::apply(app::is_dark(cx.window_appearance()), cx);
         cx.bind_keys([KeyBinding::new(if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" }, Quit, None)]);
         cx.bind_keys([KeyBinding::new("tab", FocusNext, None), KeyBinding::new("shift-tab", FocusPrev, None)]);
+        cx.bind_keys([KeyBinding::new("f1", Help, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus(vec![Menu::new("HIDCast").items([MenuItem::action("Quit HIDCast", Quit)])]);
 
