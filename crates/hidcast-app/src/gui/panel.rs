@@ -507,18 +507,17 @@ impl HidcastView {
     pub(super) fn open_receivers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity().downgrade();
         let p = Palette::get(cx);
-        window.open_dialog(cx, move |dialog, window, cx| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             let Some(v) = view.upgrade() else { return dialog };
             // Rebuilt from the live state on every frame: a forgotten
             // receiver's row goes at once.
             let body = v.update(cx, |this, cx| this.saved_receivers(&p, cx));
             let body = body.unwrap_or_else(|| div().text_color(p.muted).child("No receiver is saved on this computer.").into_any_element());
-            let room = (window.viewport_size().height - px(super::settings::SHEET_CHROME)).max(px(120.));
             dialog
                 .w(px(420.))
                 .bg(p.raised)
                 .title(div().text_size(px(size::HEADING)).font_weight(FontWeight::SEMIBOLD).child("Receivers saved on this computer"))
-                .child(div().id("receivers-scroll").max_h(room).overflow_y_scroll().child(body))
+                .child(body)
                 .footer(div().flex().justify_end().child(Button::new("receivers-done").ctl().primary().label("Done").on_click(|_, window, cx| window.close_dialog(cx))))
         });
     }

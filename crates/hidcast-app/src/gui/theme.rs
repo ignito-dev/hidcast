@@ -14,6 +14,7 @@
 //! panels on it, and wells sunk into the panels. A panel carries its state
 //! as a [`Signal`]: its tint, its edge and its glow ([`PanelLook`]).
 
+use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
@@ -34,6 +35,17 @@ pub struct Palette {
     /// ground, so it reads without glaring on either.
     pub accent: Hsla,
 }
+
+impl Palette {
+    /// The pill at the edge of what scrolls: a grey that shows on the
+    /// ground and on a sheet alike, and is no louder than a keycap's edge.
+    pub fn scroll_pill(&self) -> Hsla {
+        mix(self.cap_edge, self.muted, SCROLL_PILL)
+    }
+}
+
+/// How far the scroll pill is from a keycap's edge towards the muted text.
+const SCROLL_PILL: f32 = 0.4;
 
 pub fn hex(v: u32) -> Hsla {
     rgb(v).into()
@@ -230,6 +242,10 @@ pub fn apply(dark: bool, cx: &mut App) {
         // Depth where there is some: buttons are keys on the console, and
         // dialogs and menus float over it.
         t.shadow = true;
+        // What scrolls says so: its pill is there whenever there is more
+        // than fits, not only under the pointer or while scrolling (the
+        // system's habit, which leaves nothing to see in a still window).
+        t.scrollbar_mode = ScrollbarMode::Always;
         let c = &mut t.colors;
         c.background = p.surface;
         c.foreground = p.text;
@@ -269,6 +285,10 @@ pub fn apply(dark: bool, cx: &mut App) {
         c.progress_bar = p.text;
         c.overlay = hsla(0., 0., 0., if dark { 0.45 } else { 0.25 });
         c.window_border = p.hairline;
+        // The scroll pill, in the gutter beside the content: no track.
+        c.scrollbar = transparent_black();
+        c.scrollbar_thumb = p.scroll_pill();
+        c.scrollbar_thumb_hover = p.muted;
     });
 }
 

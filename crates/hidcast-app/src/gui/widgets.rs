@@ -1,6 +1,7 @@
 //! Small presentational pieces: the console's panels, groups and wells,
 //! keycaps, status lights, signal bars, lamps.
 
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -333,4 +334,45 @@ pub fn part_title(text: impl Into<SharedString>, p: &Palette) -> Div {
 /// The single hairline between sections.
 pub fn hairline(p: &Palette) -> Div {
     div().h(px(1.)).w_full().bg(p.hairline)
+}
+
+/// The window's body: `content` scrolling up and down, with a pill at the
+/// window's edge while more than `margin` of it is out of view. `margin` is
+/// the bare ground under the last panel: with only that hidden there is
+/// nothing to scroll to, and a pill the height of the window would say
+/// there is.
+pub fn scroll_body(id: &'static str, handle: &ScrollHandle, margin: f32, content: impl IntoElement) -> Div {
+    let pill = PastMargin { handle: handle.clone(), margin: px(margin) };
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(div().id(id).size_full().track_scroll(handle).overflow_y_scroll().child(content))
+        .child(div().absolute().inset_0().child(Scrollbar::vertical(&pill).id((ElementId::from(id), "pill")).viewport_from_layout()))
+}
+
+/// A scroll handle, as its pill sees it: nothing to scroll while no more
+/// than `margin` is out of view.
+#[derive(Clone)]
+struct PastMargin {
+    handle: ScrollHandle,
+    margin: Pixels,
+}
+
+impl ScrollbarHandle for PastMargin {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.handle.bounds()
+    }
+    fn offset(&self) -> Point<Pixels> {
+        self.handle.offset()
+    }
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.handle.set_offset(offset);
+    }
+    fn content_size(&self) -> Size<Pixels> {
+        let view = self.handle.bounds().size;
+        let more = self.handle.max_offset();
+        size(view.width + more.x, view.height + if more.y > self.margin { more.y } else { px(0.) })
+    }
 }

@@ -10,6 +10,7 @@ use std::path::Path;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Icon, IconName, WindowExt as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::base::Selectable as _;
 use gpui_kit::*;
 
@@ -357,20 +358,22 @@ fn preview(text: &str, bad: &[usize], p: &Palette) -> impl IntoElement {
     }
     if cut {
         shown.push_str("\n…");
+    } else if shown.ends_with('\n') {
+        // The mark of the last line break is shown; an empty line after
+        // it would only make a short text scroll.
+        shown.pop();
     }
     let style = HighlightStyle { background_color: Some(theme::red().opacity(0.28)), font_weight: Some(FontWeight::BOLD), ..Default::default() };
-    div()
-        .id("type-preview")
+    // The box stays; the text scrolls in it, with a pill at its edge.
+    let text = div()
         .max_h(px(170.))
-        .overflow_y_scroll()
+        .overflow_y_scrollbar()
+        .id("type-preview")
         .p(px(12.))
-        .rounded(px(8.))
-        .bg(p.surface)
-        .border_1()
-        .border_color(p.hairline)
         .font_family(mono_font())
         .text_size(px(size::SMALL))
-        .child(StyledText::new(shown).with_highlights(ranges.into_iter().map(move |r| (r, style))))
+        .child(StyledText::new(shown).with_highlights(ranges.into_iter().map(move |r| (r, style))));
+    div().rounded(px(8.)).bg(p.surface).border_1().border_color(p.hairline).overflow_hidden().child(text)
 }
 
 /// Change the options and save them for this receiver.
