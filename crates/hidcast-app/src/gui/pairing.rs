@@ -7,10 +7,12 @@
 //! says so, and closes itself after [`OPEN_FOR`].
 //!
 //! While it is open this computer keeps off the receiver, so the phone can
-//! connect as soon as it has scanned (the controller does that, and says so
-//! in [`PairingView`](crate::controller::PairingView)). When the receiver
-//! is plugged in here and reports that a phone connected, the QR code makes
-//! way for that news.
+//! connect as soon as it has scanned. The controller does that, and the
+//! dialog doesn't mention it: whoever pairs a phone has no reason to know
+//! that this computer was connected (the owner's decision, 8 December 2026).
+//! When the receiver is plugged in here and reports that a phone connected,
+//! the QR code makes way for that news and for what to do next, in a dialog
+//! of the same size.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -38,6 +40,9 @@ pub struct PairDialog {
     token: u64,
     /// The drawn QR code, and the text it was made from.
     qr: Option<(String, Option<Rc<Qr>>)>,
+    /// The side (px) of the card the QR code was drawn on. It outlives the
+    /// code: what replaces it takes the same room.
+    side: Option<f32>,
 }
 
 impl HidcastView {
@@ -45,13 +50,19 @@ impl HidcastView {
     pub(super) fn open_pair_phone(&mut self, dev_id: u64, name: String, window: &mut Window, cx: &mut Context<Self>) {
         self.pair_token += 1;
         let token = self.pair_token;
-        self.pairing = Some(PairDialog { token, qr: None });
+        self.pairing = Some(PairDialog { token, qr: None, side: None });
         self.cmd.send(UiCommand::PairPhone(dev_id));
         let view = cx.entity().downgrade();
         let p = Palette::get(cx);
         window.open_dialog(cx, move |dialog, _, cx| {
             let Some(v) = view.upgrade() else { return dialog };
-            let body = v.update(cx, |this, _| this.pair_body(token, &p));
+            let (body, quit) = v.update(cx, |this, _| {
+                // Paired: the next step may be to control this computer
+                // from the phone, which takes closing HIDCast.
+                let paired = this.state.pairing.as_ref().is_some_and(|v| v.connected);
+                (this.pair_body(token, &p), paired.then(|| copy::quit_app(this.state.platform)))
+            });
+            let quit = quit.map(|label| Button::new("pair-quit").outline().label(label).on_click(|_, _, cx| cx.quit()));
             let (v2, v3) = (view.clone(), view.clone());
             dialog
                 .w(px(440.))
@@ -62,10 +73,12 @@ impl HidcastView {
                 .on_close(move |_, _, cx| {
                     let _ = v2.update(cx, |this, _| this.end_pairing(token));
                 })
-                .footer(div().flex().justify_end().child(Button::new("pair-done").primary().label("Done").on_click(move |_, window, cx| {
-                    let _ = v3.update(cx, |this, _| this.end_pairing(token));
-                    window.close_dialog(cx);
-                })))
+                .footer(div().flex().justify_end().gap(px(8.)).children(quit).child(Button::new("pair-done").primary().label("Done").on_click(
+                    move |_, window, cx| {
+                        let _ = v3.update(cx, |this, _| this.end_pairing(token));
+                        window.close_dialog(cx);
+                    },
+                )))
         });
         if self.mode == Mode::Shot {
             return;
@@ -95,50 +108,68 @@ impl HidcastView {
         true
     }
 
+    /// The dialog has one size from the moment it opens: every state is
+    /// laid out as the invite is (the QR code's card, then its two lines of
+    /// text), and what a state shows instead is laid over that.
     fn pair_body(&mut self, token: u64, p: &Palette) -> AnyElement {
-        let room = |text: &str, color: Hsla| div().h(px(QR_ROOM)).flex().items_center().justify_center().text_color(color).child(text.to_string());
-        let column = div().flex().flex_col().items_center().gap(px(14.));
+        let room = |side: f32| div().flex_none().size(px(side));
         let platform = self.state.platform;
-        let (Some(view), Some(dialog)) = (self.state.pairing.clone(), self.pairing.as_mut().filter(|d| d.token == token)) else {
-            // The controller answers within a frame or two.
-            return column.child(room("", p.muted)).into_any_element();
-        };
-        let name = view.name;
-        // A phone connected: the QR code has done its work. The news takes
-        // its place, at its size, so the dialog doesn't jump.
-        let Some(text) = view.invite.map(|i| i.0).filter(|_| !view.connected) else {
-            dialog.qr = None;
-            let news = div()
-                .h(px(QR_ROOM))
+        let view = self.state.pairing.clone();
+        let name = view.as_ref().map(|v| v.name.clone()).unwrap_or_default();
+        let invite = |code: AnyElement| {
+            div()
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
-                .gap(px(12.))
-                .child(Icon::new(IconName::CircleCheck).size(px(44.)).text_color(theme::green()))
-                .child(div().text_size(px(size::TITLE)).font_weight(FontWeight::SEMIBOLD).child(copy::PAIR_CONNECTED));
-            return column.child(news).child(div().text_center().text_color(p.muted).child(copy::pair_connected(&name, platform))).into_any_element();
+                .gap(px(14.))
+                .child(code)
+                .child(div().text_center().child(copy::PAIR_SCAN))
+                .child(div().text_center().text_size(px(size::SMALL)).text_color(p.muted).child(copy::pair_warning(&name)))
         };
-        if dialog.qr.as_ref().is_none_or(|(made_from, _)| *made_from != text) {
-            dialog.qr = Some((text.clone(), Qr::new(&text).ok().map(Rc::new)));
+        // `over` on top of the invite's layout, which is there but not drawn.
+        let instead = |side: f32, over: Div| {
+            let over = over.absolute().inset_0().flex().flex_col().items_center().justify_center().gap(px(12.));
+            div().relative().child(invite(room(side).into_any_element()).invisible()).child(over).into_any_element()
+        };
+        let (Some(view), Some(dialog)) = (view, self.pairing.as_mut().filter(|d| d.token == token)) else {
+            // The controller answers within a frame or two.
+            return instead(QR_ROOM, div());
+        };
+        if let Some(text) = view.invite.as_ref().map(|i| &i.0) {
+            if dialog.qr.as_ref().is_none_or(|(made_from, _)| made_from != text) {
+                dialog.qr = Some((text.clone(), Qr::new(text).ok().map(Rc::new)));
+            }
+            if let Some((_, Some(q))) = &dialog.qr {
+                dialog.side = Some(card_side(q));
+            }
         }
-        let code = match dialog.qr.as_ref().and_then(|(_, q)| q.clone()) {
-            Some(q) => qr_card(q).into_any_element(),
-            None => room("The QR code could not be drawn.", theme::red()).into_any_element(),
-        };
-        column
-            .child(code)
-            .child(div().text_center().child(copy::PAIR_SCAN))
-            .children(view.link_paused.then(|| div().text_center().text_size(px(size::SMALL)).text_color(p.muted).child(copy::pair_paused(platform))))
-            .child(div().text_center().text_size(px(size::SMALL)).text_color(p.muted).child(copy::pair_warning(&name)))
-            .into_any_element()
+        let side = dialog.side.unwrap_or(QR_ROOM);
+        // A phone connected: the QR code has done its work, and is the key,
+        // so it goes. The news takes its room.
+        if view.connected || view.invite.is_none() {
+            dialog.qr = None;
+            let news = div()
+                .child(Icon::new(IconName::CircleCheck).size(px(44.)).text_color(theme::green()))
+                .child(div().text_size(px(size::TITLE)).font_weight(FontWeight::SEMIBOLD).child(copy::PAIR_CONNECTED))
+                .child(div().text_center().text_color(p.muted).child(copy::pair_connected(&name, platform)));
+            return instead(side, news);
+        }
+        match dialog.qr.as_ref().and_then(|(_, q)| q.clone()) {
+            Some(q) => invite(qr_card(q).into_any_element()).into_any_element(),
+            None => instead(side, div().text_color(theme::red()).child("The QR code could not be drawn.")),
+        }
     }
+}
+
+/// The side (px) of the white card a QR code is drawn on.
+fn card_side(qr: &Qr) -> f32 {
+    (qr.width() + 2 * QUIET) as f32 * MODULE
 }
 
 /// The QR code, black on a white card whatever the theme: that is what a
 /// scanner reads best.
 fn qr_card(qr: Rc<Qr>) -> Div {
-    let side = (qr.width() + 2 * QUIET) as f32 * MODULE;
+    let side = card_side(&qr);
     let paint = canvas(
         |_, _, _| (),
         move |b, _, window, _| {
