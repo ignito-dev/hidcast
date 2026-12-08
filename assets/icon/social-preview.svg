@@ -7,5 +7,5 @@
   <text x="456" y="318" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-weight="bold" font-size="112" fill="#F4F5F8">HIDCast</text>
   <text x="460" y="384" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="32" fill="#B3B8BF">Your laptop's keyboard and mouse on another</text>
   <text x="460" y="428" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="32" fill="#B3B8BF">computer, through a small USB dongle.</text>
-  <text x="460" y="488" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="28" fill="#FEA511">A KVM without the V.</text>
+  <text x="460" y="488" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" font-size="28" fill="#3D7DFA">A KVM without the V.</text>
 </svg>
