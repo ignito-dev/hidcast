@@ -23,7 +23,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::assets;
-use super::theme::{self, Palette, size};
+use super::theme::{self, PanelLook, Palette, Signal, size};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RouteMode {
@@ -61,6 +61,9 @@ pub struct Route {
     /// The receiver view's cable; over Bluetooth only [`Cable::NoKey`]
     /// means something.
     pub cable: Cable,
+    /// What the panel the route is drawn on signals: its two ends are wells
+    /// in that panel.
+    pub signal: Signal,
 }
 
 /// The line's colour when it isn't the control line: green when linked,
@@ -76,7 +79,7 @@ fn rest_color(r: Route, p: &Palette) -> Hsla {
 
 pub const NODE_H: f32 = 56.;
 
-fn node(p: &Palette) -> Div {
+fn node(p: &Palette, look: &PanelLook) -> Div {
     div()
         .flex()
         .flex_none()
@@ -86,12 +89,13 @@ fn node(p: &Palette) -> Div {
         .h(px(NODE_H))
         .min_w(px(136.))
         .px(px(18.))
-        .rounded(px(10.))
+        .rounded(px(theme::radius::WELL))
         .border_1()
         .text_size(px(size::HEADING))
         .font_weight(FontWeight::SEMIBOLD)
-        .bg(p.raised)
-        .border_color(p.hairline)
+        // A well in the panel the route sits on: one end of the route.
+        .bg(look.well)
+        .border_color(theme::mix(look.well, p.cap_edge, 0.45))
         .text_color(p.text)
 }
 
@@ -112,21 +116,24 @@ fn target_text(name: &str, label: &str, sub: Hsla) -> Div {
 /// connection attempt failed).
 pub fn route(r: Route, host: &str, target: &str, label: &str, tip: Option<String>, p: &Palette) -> Div {
     let captured = r.mode == RouteMode::Captured;
-    let host_node = node(p).child(host.to_string()).when(!captured && r.mode != RouteMode::Local, |d| {
+    let look = &p.panel(r.signal);
+    let host_node = node(p, look).child(host.to_string()).when(!captured && r.mode != RouteMode::Local, |d| {
         // The input marker: green = here, and the link is OK.
         d.child(super::widgets::dot(if r.link_ok { theme::green() } else { p.cap_edge }, 8.))
     });
     let target_node = match r.mode {
-        RouteMode::Captured => node(p)
-            .bg(theme::control())
-            .border_color(theme::control())
+        RouteMode::Captured => node(p, look)
+            .bg(linear_gradient(180., linear_color_stop(theme::mix(theme::control(), theme::on_control(), 0.12), 0.), linear_color_stop(theme::control(), 1.)))
+            .border_color(theme::mix(theme::control(), theme::on_control(), 0.28))
             .text_color(theme::on_control())
+            // Lit: where the keyboard and mouse are now.
+            .shadow(vec![super::widgets::glow(p.accent.opacity(if p.dark { 0.5 } else { 0.35 }), 12.)])
             .child(div().flex_none().size(px(9.)).rounded(px(2.)).bg(theme::on_control()))
             .child(target_text(target, label, theme::on_control().opacity(0.8))),
         RouteMode::Searching => {
-            node(p).border_dashed().border_color(p.cap_edge).bg(p.surface).text_color(p.muted).child(target_text(target, label, p.muted))
+            node(p, look).border_dashed().border_color(p.cap_edge).bg(transparent_black()).text_color(p.muted).child(target_text(target, label, p.muted))
         }
-        RouteMode::Released | RouteMode::Local => node(p).child(target_text(target, label, p.muted)),
+        RouteMode::Released | RouteMode::Local => node(p, look).child(target_text(target, label, p.muted)),
     };
     let target_node = div()
         .id("target-node")
@@ -158,7 +165,8 @@ pub fn route(r: Route, host: &str, target: &str, label: &str, tip: Option<String
         .rounded_full()
         .border_1()
         .border_color(edge)
-        .bg(p.surface)
+        // The panel's own colour: it hides the line passing under it.
+        .bg(look.fill)
         .child(Icon::empty().path(icon).size(px(16.)).text_color(ink));
     let line = div()
         .relative()
