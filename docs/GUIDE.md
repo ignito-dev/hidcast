@@ -178,6 +178,9 @@ and the buttons that send are switched off until it is awake again.
   to it when it opens. With several, it searches, and connects by itself when exactly one of
   them is in range; otherwise choose one from the menu, which lists the ones in range first.
   **Search again** repeats the search.
+- **Help** (the question mark, or F1): the basics in one sheet. Setting up a receiver, taking
+  and returning control with the hotkey in use, the tools and the command keys, and what the
+  receiver's light says.
 - **Settings** (the gear): the take-control hotkey (pick a preset, or record your own
   combination), sounds, open HIDCast at login, and for the selected receiver its keyboard
   layout and target computer (automatic, Windows, Mac or Linux). Also a button that opens the

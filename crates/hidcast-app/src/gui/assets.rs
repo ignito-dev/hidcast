@@ -16,6 +16,8 @@ pub const ICON_IDENTIFY: &str = "hidcast/lightbulb.svg";
 /// a dongle plugged in here, Bluetooth for a receiver. Lucide's icons.
 pub const ICON_USB: &str = "icons/usb.svg";
 pub const ICON_BLUETOOTH: &str = "icons/bluetooth.svg";
+/// The header's "Help" button.
+pub const ICON_HELP: &str = "icons/circle-question-mark.svg";
 
 /// `icons/<name>.svg`, the paths gpui-component's `IconName`s load.
 macro_rules! icons {
@@ -37,6 +39,7 @@ const ICONS: &[(&str, &[u8])] = icons![
     "chevron-up",
     "circle-alert",
     "circle-check",
+    "circle-question-mark",
     "circle-x",
     "close",
     "copy",
@@ -106,5 +109,6 @@ mod tests {
         assert!(HidcastAssets.load(ICON_IDENTIFY).unwrap().is_some());
         assert!(HidcastAssets.load(ICON_USB).unwrap().is_some());
         assert!(HidcastAssets.load(ICON_BLUETOOTH).unwrap().is_some());
+        assert!(HidcastAssets.load(ICON_HELP).unwrap().is_some());
     }
 }
