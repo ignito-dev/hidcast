@@ -308,6 +308,10 @@ impl LocalUsb for DesktopUsb {
         Receiver::open(serial).and_then(|r| r.identify()).map_err(|e| e.to_string())
     }
 
+    fn link_state(&self, serial: Option<&str>) -> Option<hidcast_proto::usb::LinkState> {
+        Receiver::open(serial).and_then(|r| r.get_link()).inspect_err(|e| log::debug!("GET_LINK: {e}")).ok()
+    }
+
     fn enter_bootloader_usb(&self, serial: Option<&str>) -> Result<(), UsbBootloaderError> {
         let r = Receiver::open(serial).map_err(|e| UsbBootloaderError::Failed(e.to_string()))?;
         match r.enter_bootloader() {

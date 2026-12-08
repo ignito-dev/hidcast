@@ -487,7 +487,17 @@ fn demo_state(phase: &str, hotkey: &HotkeyConfig) -> UiState {
             use crate::controller::{InviteText, PairingView};
             let (dev_id, name) = (s.target_dev_id.unwrap_or_default(), s.target.clone().unwrap_or_default());
             let invite = InviteText(hidcast_core::pairing::create_invite(dev_id, &[0x11; 32], &name));
-            s.pairing = Some(PairingView { dev_id, name, invite });
+            s.pairing = Some(PairingView { dev_id, name, invite: Some(invite), link_paused: true, connected: false });
+        }
+        // The same from the view of a receiver plugged in here, and what it
+        // shows once the phone has connected.
+        "usb-pair" | "usb-pair-connected" => {
+            use crate::controller::{InviteText, PairingView};
+            s.local_device = known((0, 2, 0), Flavor::Release, ResetInfo::default());
+            let (dev_id, name) = (0x0102_0304_0506_0708, "HIDCast 2".to_string());
+            let connected = phase == "usb-pair-connected";
+            let invite = (!connected).then(|| InviteText(hidcast_core::pairing::create_invite(dev_id, &[0x11; 32], &name)));
+            s.pairing = Some(PairingView { dev_id, name, invite, link_paused: true, connected });
         }
         "settings-backup" => s.key_store.backup_result = Some(Ok("Added 2 receivers. 1 receiver was already saved here.".into())),
         "settings-target" => with_os(&mut s, Some(TargetOs::Windows), None),

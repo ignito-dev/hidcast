@@ -43,6 +43,7 @@ use hidcast_capture::{CaptureBackend, Command, EventSink, HidKey, HotkeyConfig, 
 use hidcast_link::{Connection, Connector, DisconnectReason, Layout, Link, LinkConfig, LinkError, LinkEvent, LinkHandle, MouseSource};
 use hidcast_proto::crypto::Psk;
 use hidcast_proto::msg::DeviceStatus;
+use hidcast_proto::usb::LinkState;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -138,7 +139,18 @@ pub struct PairingView {
     pub dev_id: u64,
     /// The receiver's name, as the phone will show it.
     pub name: String,
-    pub invite: InviteText,
+    /// `None` once a phone has connected: the QR code has done its work and
+    /// goes off the screen.
+    pub invite: Option<InviteText>,
+    /// This computer dropped its Bluetooth link to the receiver for as long
+    /// as the dialog is open. A receiver takes one connection at a time, so
+    /// the phone could not connect after the scan otherwise.
+    pub link_paused: bool,
+    /// A controller that holds the key connected to the receiver while the
+    /// dialog was open: the phone. Only a receiver plugged into this
+    /// computer can tell (USB `GET_LINK`, firmware 0.2.11 and later); for
+    /// any other it stays `false`.
+    pub connected: bool,
 }
 
 /// A password on its way from the window to the key backup. Commands are
@@ -329,6 +341,9 @@ pub struct ControllerConfig {
     pub link_tweak: Option<LinkTweak>,
     /// How often to look at this computer's USB.
     pub local_poll: Duration,
+    /// How often to ask a receiver plugged in here whether a phone has
+    /// connected, while "Pair a phone" is open.
+    pub pair_poll: Duration,
     /// Searching longer than this: "Receiver not found".
     pub search_long_after: Duration,
     /// Local jobs: wait for the bootloader / for the receiver to restart.
@@ -363,6 +378,7 @@ impl Default for ControllerConfig {
             platform: KeyPlatform::current(),
             link_tweak: None,
             local_poll: Duration::from_millis(1500),
+            pair_poll: Duration::from_millis(500),
             search_long_after: Duration::from_secs(10),
             bootloader_timeout: Duration::from_secs(15),
             restart_timeout: Duration::from_secs(20),
@@ -661,9 +677,11 @@ pub enum UiCommand {
     /// A receiver's "Target computer" (`None` = automatic).
     SetTargetOs { dev_id: u64, os: Option<TargetOs> },
     /// Make an invite for a phone to add this saved receiver
-    /// ([`UiState::pairing`]).
+    /// ([`UiState::pairing`]). This computer lets go of the receiver until
+    /// [`UiCommand::EndPairing`], so that the phone can connect.
     PairPhone(u64),
-    /// The pairing dialog closed: drop the invite.
+    /// The pairing dialog closed: drop the invite, and connect again to
+    /// the receiver if the link was dropped for it.
     EndPairing,
     Quit,
 }
@@ -828,6 +846,7 @@ impl Controller {
             usage: usage::Usage::default(),
             ranked_for: None,
             recording_hotkey: false,
+            pairing: None,
             s: init,
             state_tx,
         };
@@ -964,6 +983,9 @@ enum Job {
     Detected(Vec<Detected>),
     LocalStep(u64, local::JobStep),
     LocalDone(u64, Result<String, String>),
+    /// What the receiver being paired said about its link, for the opening
+    /// of the dialog with this ID.
+    PairLink(u64, Option<LinkState>),
     KeyStoreSwitched(Result<usize, String>),
     KeysExported(Result<(usize, String), String>),
     KeysImported(Result<String, String>),
@@ -1023,6 +1045,29 @@ impl Connector for DynConnector {
     }
 }
 
+/// "Pair a phone", from [`UiCommand::PairPhone`] to [`UiCommand::EndPairing`].
+struct Pairing {
+    /// Which opening this is: an answer to an earlier one's question is not
+    /// about this one.
+    id: u64,
+    dev_id: u64,
+    /// This computer's link to the receiver was dropped for it, and is
+    /// started again when the dialog closes.
+    resume: bool,
+    /// The receiver has been seen advertising since: nothing was connected
+    /// to it then, this computer included. A session it reports after that
+    /// is somebody else's.
+    seen_free: bool,
+    /// A `GET_LINK` is on its way.
+    asking: bool,
+    /// How many times in a row the receiver gave no answer.
+    unanswered: u8,
+}
+
+/// A receiver that gave no answer this often in a row is not asked again:
+/// its firmware is too old to say what its link does.
+const PAIR_ASK_LIMIT: u8 = 4;
+
 struct Core {
     cfg: ControllerConfig,
     hotkey: HotkeyConfig,
@@ -1074,6 +1119,8 @@ struct Core {
     ranked_for: Option<(Option<u64>, &'static str)>,
     /// Settings is recording a new hotkey: engaging is off.
     recording_hotkey: bool,
+    /// The open "Pair a phone" dialog ([`UiState::pairing`] is what it shows).
+    pairing: Option<Pairing>,
     s: UiState,
     state_tx: watch::Sender<UiState>,
 }
@@ -1095,6 +1142,8 @@ impl Core {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut poll = tokio::time::interval(self.cfg.local_poll);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pair = tokio::time::interval(self.cfg.pair_poll);
+        pair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 c = ui.recv() => match c {
@@ -1116,6 +1165,7 @@ impl Core {
                         }
                     }
                 }
+                _ = pair.tick(), if self.pairing.is_some() => self.poll_pairing(),
                 _ = tick.tick() => {}
             }
             self.publish();
@@ -1677,6 +1727,7 @@ impl Core {
                     }
                 }
             }
+            Job::PairLink(id, link) => self.pair_link(id, link),
             Job::KeyStoreSwitched(r) => {
                 self.s.key_store.busy = false;
                 match r {
@@ -1906,16 +1957,101 @@ impl Core {
                 Ok(()) => self.reload_receivers(),
                 Err(e) => self.warn(format!("Could not set the target computer: {e}")),
             },
-            UiCommand::PairPhone(id) => {
-                let Some(r) = self.receivers.iter().find(|r| r.dev_id == id).cloned() else {
-                    self.warn("That receiver is no longer saved on this computer.");
-                    return;
-                };
-                let invite = InviteText(hidcast_core::pairing::create_invite(r.dev_id, &r.psk, &r.name));
-                self.s.pairing = Some(PairingView { dev_id: id, name: r.name, invite });
-            }
-            UiCommand::EndPairing => self.s.pairing = None,
+            UiCommand::PairPhone(id) => self.start_pairing(id),
+            UiCommand::EndPairing => self.end_pairing(),
             UiCommand::Quit => {}
+        }
+    }
+
+    // ------------------------------------------------------ pair a phone ---
+
+    /// Show an invite for receiver `id`, and let go of that receiver until
+    /// the dialog closes.
+    ///
+    /// A receiver takes one Bluetooth connection at a time. While this
+    /// computer holds it (a receiver that was just set up here is connected
+    /// to at once), a phone that scans the invite finds nothing to connect
+    /// to. So the link goes for as long as the invite is shown, and comes
+    /// back with [`Core::end_pairing`].
+    fn start_pairing(&mut self, id: u64) {
+        self.end_pairing();
+        // A setup or update drops and restarts the link itself, and may be
+        // about to change the very key an invite would carry.
+        if self.local_task.is_some() {
+            self.warn("Wait until the receiver setup or update is done, then pair the phone.");
+            return;
+        }
+        let Some(r) = self.receivers.iter().find(|r| r.dev_id == id).cloned() else {
+            self.warn("That receiver is no longer saved on this computer.");
+            return;
+        };
+        let invite = InviteText(hidcast_core::pairing::create_invite(r.dev_id, &r.psk, &r.name));
+        let paused = self.selected == Some(id);
+        if paused {
+            self.disconnect_current();
+            self.notice(format!("[pair] disconnected from {:?} while its pairing QR code is shown", r.name));
+        }
+        self.pairing = Some(Pairing { id: rand_id(), dev_id: id, resume: paused, seen_free: false, asking: false, unanswered: 0 });
+        self.s.pairing = Some(PairingView { dev_id: id, name: r.name, invite: Some(invite), link_paused: paused, connected: false });
+    }
+
+    /// The dialog closed (or something else needs the receiver): forget the
+    /// invite, and connect again if the link was dropped for it.
+    fn end_pairing(&mut self) {
+        self.s.pairing = None;
+        let Some(p) = self.pairing.take() else { return };
+        // Still the receiver in use, and still saved here.
+        if p.resume && self.selected == Some(p.dev_id) && self.receivers.iter().any(|r| r.dev_id == p.dev_id) {
+            // The time without a link was asked for: it is no part of how
+            // long the receiver has been searched for.
+            self.s.searching_since = None;
+            self.connect(p.dev_id);
+        }
+    }
+
+    /// Ask the receiver being paired what its link does. Only the receiver
+    /// can tell that a phone connected, and it can only be asked over USB:
+    /// so this works when it is plugged into this computer, which is where
+    /// a receiver is when it has just been set up.
+    fn poll_pairing(&mut self) {
+        let Some(p) = self.pairing.as_mut() else { return };
+        if p.asking || p.unanswered >= PAIR_ASK_LIMIT || self.s.pairing.as_ref().is_none_or(|v| v.connected) {
+            return;
+        }
+        let serial = self.detected.iter().find_map(|d| match d {
+            Detected::Running { serial, info: Ok(i) } if i.dev_id == Some(p.dev_id) => Some(serial.clone()),
+            _ => None,
+        });
+        let Some(serial) = serial else { return };
+        p.asking = true;
+        let (usb, jobs, id) = (self.local.clone(), self.job_tx.clone(), p.id);
+        tokio::task::spawn_blocking(move || {
+            let _ = jobs.send(Job::PairLink(id, usb.link_state(serial.as_deref())));
+        });
+    }
+
+    /// The receiver's answer. A session counts as the phone's only after
+    /// the receiver was seen with nothing connected: until then it may
+    /// still be this computer's own, on its way out.
+    fn pair_link(&mut self, id: u64, link: Option<LinkState>) {
+        let Some(p) = self.pairing.as_mut().filter(|p| p.id == id) else { return };
+        p.asking = false;
+        let Some(link) = link else {
+            p.unanswered += 1;
+            return;
+        };
+        p.unanswered = 0;
+        match link {
+            LinkState::Advertising => p.seen_free = true,
+            LinkState::SessionActive if p.seen_free => {
+                if let Some(v) = self.s.pairing.as_mut() {
+                    v.connected = true;
+                    v.invite = None;
+                    let name = v.name.clone();
+                    self.notice(format!("[pair] a phone connected to {name:?}"));
+                }
+            }
+            LinkState::SessionActive | LinkState::Connected | LinkState::Idle => {}
         }
     }
 
@@ -2271,6 +2407,8 @@ impl Core {
             self.warn("A receiver setup or update is already running.");
             return;
         }
+        // The job takes the link over, and may replace the key.
+        self.end_pairing();
         let Some(dev) = self.s.local_device.clone() else {
             self.warn("No receiver is plugged into this computer.");
             return;
@@ -2384,7 +2522,10 @@ impl Core {
         self.s.phase = self.phase(now);
         if matches!(self.s.phase, Phase::Searching | Phase::Connecting) {
             let since = *self.s.searching_since.get_or_insert(now);
-            self.s.search_long = now.duration_since(since) >= self.cfg.search_long_after;
+            // Not while the link is dropped for "Pair a phone": nothing is
+            // searching, so nothing is "not found".
+            let paused = self.pairing.as_ref().is_some_and(|p| p.resume);
+            self.s.search_long = !paused && now.duration_since(since) >= self.cfg.search_long_after;
         } else {
             self.s.searching_since = None;
             self.s.search_long = false;

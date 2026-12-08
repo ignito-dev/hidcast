@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use hidcast_proto::os_detect::{OsFingerprint, FINGERPRINT_MAX_LEN};
-use hidcast_proto::usb::{self, request, ClockSample, DeviceInfo, CLOCK_SAMPLE_MAX_LEN, DEVICE_INFO_MAX_LEN};
+use hidcast_proto::usb::{self, request, ClockSample, DeviceInfo, LinkState, CLOCK_SAMPLE_MAX_LEN, DEVICE_INFO_MAX_LEN, LINK_STATE_LEN};
 use nusb::transfer::{ControlIn, ControlOut, ControlType, Recipient, TransferError};
 use nusb::MaybeFuture;
 
@@ -124,8 +124,15 @@ impl Receiver {
         ClockSample::decode(&data).map_err(|e| Error::BadDeviceInfo(format!("clock sample: {e} ({} bytes)", data.len())))
     }
 
-    /// A vendor IN request only dev firmware answers: a stall is
-    /// [`Error::Refused`].
+    /// The receiver's Bluetooth link ([`request::GET_LINK`]). Firmware
+    /// before 0.2.11 stalls it ([`Error::Refused`]).
+    pub fn get_link(&self) -> Result<LinkState> {
+        let data = self.dev_in("GET_LINK", request::GET_LINK, LINK_STATE_LEN)?;
+        LinkState::decode(&data).ok_or_else(|| Error::BadDeviceInfo(format!("link state: {data:02x?}")))
+    }
+
+    /// A vendor IN request that not every firmware answers (dev firmware
+    /// only, or a later version): a stall is [`Error::Refused`].
     fn dev_in(&self, op: &'static str, req: u8, max_len: usize) -> Result<Vec<u8>> {
         let r = self
             .interface

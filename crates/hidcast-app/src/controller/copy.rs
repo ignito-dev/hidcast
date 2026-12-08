@@ -423,6 +423,9 @@ pub struct AlertView {
     /// The receiver view is showing: a dongle is plugged in here, and what
     /// the link does then is no news.
     local: bool,
+    /// The link is dropped while "Pair a phone" is open: asked for, so no
+    /// news either.
+    paused: bool,
 }
 
 impl AlertView {
@@ -433,6 +436,7 @@ impl AlertView {
             target: s.target.clone(),
             platform: s.platform,
             local: super::usb_view::ui_mode(s) == super::usb_view::UiMode::LocalReceiver,
+            paused: s.pairing.as_ref().is_some_and(|p| p.link_paused),
         }
     }
 }
@@ -474,7 +478,7 @@ pub fn pill_alert(was: &AlertView, now: &AlertView) -> Option<PillAlert> {
     }
     // The link, for the receiver that was already chosen. A drop while in
     // control is the pill's own red text, then the auto-release above.
-    if was.target != now.target || now.local || captured(now) || auto(now) {
+    if was.target != now.target || now.local || now.paused || captured(now) || auto(now) {
         return None;
     }
     match (was.link_up, now.link_up) {
@@ -496,6 +500,20 @@ pub fn pair_warning(name: &str) -> String {
 
 /// Under the QR code: where to scan it.
 pub const PAIR_SCAN: &str = "Scan it in HIDCast on the phone, under Add a receiver.";
+
+/// Under the QR code, when this computer dropped its own link for it
+/// ([`super::PairingView::link_paused`]).
+pub fn pair_paused(p: KeyPlatform) -> String {
+    format!("{} has let go of the receiver so that the phone can connect, and connects again when this closes.", host_title(p))
+}
+
+/// In place of the QR code once a phone has connected.
+pub const PAIR_CONNECTED: &str = "Phone connected";
+
+/// Under [`PAIR_CONNECTED`]. `name`: the receiver.
+pub fn pair_connected(name: &str, p: KeyPlatform) -> String {
+    format!("“{name}” is on the phone now. A receiver takes one connection at a time, so {} can use it again once the phone disconnects.", host(p))
+}
 
 /// In the dialog that asks for a backup's password to load it.
 pub const BACKUP_LOAD_WHAT: &str = "Receivers that aren't saved on this computer yet are added. The ones saved here stay as they are.";

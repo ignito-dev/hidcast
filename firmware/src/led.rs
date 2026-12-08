@@ -101,6 +101,11 @@ pub fn auth_failure() {
     FLASH.signal((Flash::Refused, 300));
 }
 
+/// The link as the light shows it (for USB `GET_LINK`).
+pub fn link() -> Link {
+    Link::from_u8(LINK.load(Ordering::Relaxed))
+}
+
 pub fn set_link(l: Link) {
     // A new session starts out not controlled, whatever the last one was.
     if l != Link::SessionActive {
