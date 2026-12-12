@@ -23,6 +23,10 @@ permissions:
   contents: read
 
 jobs:
+  checks:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
   firmware:
     if: github.event_name == 'push' || inputs.tap_version == ''
     runs-on: ubuntu-latest
@@ -249,7 +253,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, macos, linux]
+    needs: [checks, windows, macos, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write

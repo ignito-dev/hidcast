@@ -15,14 +15,14 @@ mouse, so it works in BIOS/UEFI setup too.
 
 ## Status
 
-Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC, Windows host
-(0.2.3 CI build) → MDK dongle → Mac, and an iPhone ([ios/README.md](../ios/README.md))
-→ dongle → Mac.
-- A Windows host could not connect to the tested nice!nano clone (see the table below); a Linux
-  host compiles but is untested.
-- The Nordic DFU flash path runs on a Holyiot-24031 (a PCA10059 clone) from a macOS host:
-  set-up, update over USB and over Bluetooth, development and release firmware. Windows and
-  Linux hosts have not written one, and a PCA10059 itself has not been tried.
+- **macOS and Windows hosts:** both supported dongles (MDK USB Dongle over UF2 and Holyiot-24031 /
+  PCA10059 over Nordic DFU) are tested on real hardware for set-up, updates, and live control.
+- **iOS companion app ([ios/README.md](../ios/README.md)):** tested on real hardware (iPhone →
+  dongle → Mac).
+- **Linux host (experimental):** compiles and passes automated tests, but has not yet been tested
+  on real hardware.
+- **Unsupported `nice!nano` clones:** the tested Annadue clone works from macOS and iOS, but fails
+  on Windows (Intel Bluetooth) due to an off-frequency 32 MHz crystal (see below).
 
 ### Known issues
 
@@ -41,9 +41,9 @@ Two boards are supported: the app bundles firmware for them and sets up only the
 
 | Board | Bootloader | Status |
 |---|---|---|
-| [GeeekPi / makerdiary nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) (`mdkdongle`) | makerdiary UF2 0.7.1 (shows up as a `UF2BOOT` drive) | ✅ supported: set up from macOS and Windows |
+| [GeeekPi / makerdiary nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) (`mdkdongle`) | makerdiary UF2 0.7.1 (shows up as a `UF2BOOT` drive) | ✅ supported: tested on macOS and Windows (Linux experimental) |
 | nice!nano / "SuperMini nRF52840" clones (tested: [Annadue nRF52840 board](https://www.amazon.co.uk/dp/B0DGWWZGPD)) | Adafruit UF2 (`NICENANO` drive) | not supported: works from macOS and iOS, but a Windows laptop can't find the tested board, whose radio is off frequency (see below) |
-| [Holyiot-24031](https://www.aliexpress.com/item/1005011752723619.html) and other clones of the Nordic nRF52840 Dongle, PCA10059 (`pca10059`) | Nordic Open USB bootloader (a serial port, `1915:521F`) | ✅ supported: set up from macOS; Windows and Linux hosts not tried yet, nor a PCA10059 itself |
+| [Holyiot-24031](https://www.aliexpress.com/item/1005011752723619.html) and other clones of the Nordic nRF52840 Dongle, PCA10059 (`pca10059`) | Nordic Open USB bootloader (a serial port, `1915:521F`) | ✅ supported: tested on macOS and Windows (Linux experimental) |
 
 The firmware for the unsupported board still builds (`./firmware/build.sh nicenano`), and
 `hidcast flash --board nicenano --firmware <image>` still writes it, for development. The window
@@ -471,8 +471,8 @@ moves weekly).
 - Cross-checking Windows from macOS: `cargo check --target x86_64-pc-windows-msvc` runs
   `embed-resource` (GPUI's manifest and the app icon), which needs `llvm-rc` on `PATH`
   (`brew install llvm`, then add `$(brew --prefix llvm)/bin`). A Linux cross-check from macOS
-  needs the packages above for the target (pkg-config), so Linux is checked on a Linux computer,
-  or by CI at a release.
+  needs the packages above for the target (pkg-config), so Linux is checked on a Linux computer
+  or in CI.
 
 ## How changes get in
 
@@ -483,34 +483,29 @@ git config core.hooksPath .githooks     # once per clone: refuses commits on mai
 git switch main && git pull --ff-only
 git switch -c short-name-for-the-change
 # ...edit...
-cargo test --workspace --locked         # test on this computer: no CI runs on a pull request
+cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 # ...commit...
 git push -u origin HEAD
 gh pr create --fill
-gh pr merge --rebase                    # GitHub deletes the branch
+gh pr merge --rebase                    # once CI is green; GitHub deletes the branch
 git switch main && git pull --ff-only
 ```
 
-While the repository is private, CI (`.github/workflows/ci.yml`, on GitHub-hosted runners) runs
-only for a release (a `v*` tag) and when started by hand (Actions → CI → Run workflow). Between
-releases each change is tested on the computer it is written on; what else to run for firmware,
-the phone's core and the window is in [CLAUDE.md](../CLAUDE.md) ("Test locally"). Windows, Linux
-and macOS are all built and tested again at the next release, so a pull request says which OS it
-was tested on.
+CI (`.github/workflows/ci.yml`, on GitHub-hosted runners) runs on every pull request and on `main`
+across Linux, macOS, Windows, the phone's core, and firmware for every board. Still test locally
+before opening a pull request; what else to run for firmware, the phone's core and the window is in
+[CLAUDE.md](../CLAUDE.md) ("Test locally").
 
-Merging is not releasing: a release is a `v<version>` tag on `main` (below). The rules Claude
-follows for this are in [CLAUDE.md](../CLAUDE.md).
+Merging is not releasing: a release is a `v<version>` tag on `main` (below). The rules agents
+follow for this are in [CLAUDE.md](../CLAUDE.md).
 
 ## Release builds
 
-`.github/workflows/release.yml` builds everything on a `v*` tag and makes a **draft** GitHub
-Release with SHA-256 sums. Run it by hand (Actions → Release → Run workflow) to build without
-releasing.
-
-The same tag starts CI (`.github/workflows/ci.yml`): the tests and the linter on Windows, Linux
-and macOS, the phone's core, and the firmware for every board. That is the only time the three
-systems are all tested, so publish the draft only once that run is green.
+`.github/workflows/release.yml` builds everything on a `v*` tag and creates a **draft** GitHub
+Release with SHA-256 sums once its `checks` job (`.github/workflows/ci.yml`: tests and Clippy on
+Windows, Linux and macOS, the phone's core, and firmware for every board) is green. Run it by hand
+(Actions → Release → Run workflow) to build without releasing.
 
 **Version numbers.** Bump them before tagging, and with every change that warrants it:
 

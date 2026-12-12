@@ -51,9 +51,9 @@ have to ask for each step. So for any change to this repository, do all of this 
 4. **Commit** with the version bump the rules above ask for, then **push the branch**
    (`git push -u origin HEAD`) and **open a pull request** against `main`. The description says
    what changed, what was tested (the commands and the OS) and what was not.
-5. **Merge once the local tests pass**, unless the owner asked to hold it (for example to test a
-   build on hardware first). No CI runs on a pull request while the repository is private, so there
-   is no check to wait for.
+5. **Merge once CI is green**, unless the owner asked to hold it (for example to test a
+   build on hardware first). CI (`.github/workflows/ci.yml`) runs on every pull request on
+   GitHub-hosted runners (Linux, macOS, Windows, iOS core and firmware).
    Use a rebase merge, which keeps each commit; squash instead if the branch has fix-up commits
    that mean nothing on their own. Merging is not releasing.
 6. **Tidy up.** GitHub deletes the branch on merge. Locally: `git switch main`,
@@ -72,13 +72,12 @@ What keeps this in place:
 - On GitHub, merged branches are deleted automatically and merge commits are off (history stays
   linear). The git hooks and these rules keep pushes off `main` locally; enable GitHub branch
   protection on `main` once the repository is public.
-- CI (`.github/workflows/ci.yml`) runs on GitHub-hosted runners for `v*` tags and manual dispatch
-  while the repository is private, so local tests are the check before a merge.
+- CI (`.github/workflows/ci.yml`) runs on pull requests, pushes to `main`, manual dispatch, and as
+  a required gate in `.github/workflows/release.yml` on `v*` tags.
 
 ## Test locally (before every pull request)
 
-While the repository is private, CI runs are kept for releases so private Actions minutes aren't
-spent on every PR. Before opening a pull request, run locally:
+Before opening a pull request, run tests locally so obvious issues are caught before pushing:
 
 ```sh
 cargo test --workspace --locked
@@ -99,10 +98,10 @@ The pull request says which commands were run and on which OS. Local tests cover
 so plainly when a change touches code that only another OS builds (a capture backend, for
 example), and test it on that OS when there is one to hand.
 
-CI (`.github/workflows/ci.yml`) runs on GitHub-hosted runners for `v*` tags (next to the release
-build) and by hand (Actions → CI → Run workflow) across Windows, Linux, macOS, the phone's core,
-and firmware for every board. A release is not published while CI is red. Do not start CI by hand
-unless the owner asks.
+CI (`.github/workflows/ci.yml`) runs on GitHub-hosted runners for pull requests, pushes to `main`,
+manual dispatch (Actions → CI → Run workflow), and as the `checks` gate inside
+`.github/workflows/release.yml` for `v*` tags across Windows, Linux, macOS, the phone's core, and
+firmware for every board. A pull request is not merged and a release is not created while CI is red.
 
 ## Commit messages and pull requests
 

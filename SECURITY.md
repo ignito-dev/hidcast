@@ -1,5 +1,9 @@
 # Security Policy
 
+## Supported versions
+
+HIDCast is currently pre-release. Security fixes are applied to `main` and the latest release (desktop/iOS app and its bundled receiver firmware) only; older pre-release versions are not backported.
+
 ## Reporting a vulnerability
 
 Please do **not** open a public GitHub issue for security vulnerabilities.

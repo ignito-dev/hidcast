@@ -22,9 +22,9 @@
 | Dongle | Enter update mode | Tested hosts |
 |---|---|---|
 | [GeeekPi / makerdiary nRF52840 MDK USB Dongle](https://www.amazon.co.uk/dp/B07TSJHTSY) (`mdkdongle`, UF2) | New: hold button while plugging in. Installed: press button twice. | macOS, Windows |
-| [Holyiot-24031 nRF52840 USB Dongle](https://www.aliexpress.com/item/1005011752723619.html) (`pca10059`, Nordic DFU) | Press button once (light breathes red). | macOS |
+| [Holyiot-24031 nRF52840 USB Dongle](https://www.aliexpress.com/item/1005011752723619.html) (`pca10059`, Nordic DFU) | Press button once (light breathes red). | macOS, Windows |
 
-See [docs/GUIDE.md](docs/GUIDE.md#supported-dongles) for LED states, Linux status, and why `nice!nano` clones are unsupported.
+Both supported dongles are tested on macOS and Windows; Linux host support is **experimental** (builds and passes tests, not yet tested on hardware). See [docs/GUIDE.md](docs/GUIDE.md#supported-dongles) for LED states and why `nice!nano` clones are unsupported.
 
 ## Quick start
 
@@ -42,7 +42,7 @@ Pre-built downloads are not published yet — build from source for now (Windows
 
 2. **Grant permissions** (first run):
    - **macOS:** allow **Input Monitoring**, **Accessibility**, and **Bluetooth** when prompted.
-   - **Linux:** join the `input` group and install `packaging/linux/70-hidcast.rules` ([details](docs/GUIDE.md#permissions)).
+   - **Linux (experimental):** join the `input` group and install `packaging/linux/70-hidcast.rules` ([details](docs/GUIDE.md#permissions)).
    - **Windows:** none required.
 
 3. **Set up your dongle:** put it in update mode (table above), plug it into your laptop, and follow the setup prompt in HIDCast.
