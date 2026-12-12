@@ -496,11 +496,12 @@ gh pr merge --rebase                    # GitHub deletes the branch
 git switch main && git pull --ff-only
 ```
 
-Every CI run costs money, so CI runs only for a release (a `v*` tag) and when started by hand
-(Actions → CI → Run workflow). Between releases each change is tested on the computer it is
-written on; what else to run for firmware, the phone's core and the window is in
-[CLAUDE.md](../CLAUDE.md) ("Test locally"). Windows, Linux and macOS are all built and tested
-again at the next release, so a pull request says which OS it was tested on.
+While the repository is private, CI (`.github/workflows/ci.yml`, on GitHub-hosted runners) runs
+only for a release (a `v*` tag) and when started by hand (Actions → CI → Run workflow). Between
+releases each change is tested on the computer it is written on; what else to run for firmware,
+the phone's core and the window is in [CLAUDE.md](../CLAUDE.md) ("Test locally"). Windows, Linux
+and macOS are all built and tested again at the next release, so a pull request says which OS it
+was tested on.
 
 Merging is not releasing: a release is a `v<version>` tag on `main` (below). The rules Claude
 follows for this are in [CLAUDE.md](../CLAUDE.md).
