@@ -13,12 +13,10 @@ Bluetooth.
 The target needs no software and no drivers. The dongle is a standard boot‑protocol keyboard and
 mouse, so it works in BIOS/UEFI setup too.
 
-See [PLAN.md](../PLAN.md) for the design, the security model and the roadmap.
-
 ## Status
 
 Working on real hardware: macOS host → nice!nano‑style dongle → Windows PC, Windows host
-(0.2.3 CI build) → MDK dongle → Mac, and an iPhone (test app, see [IOS_PLAN.md](../IOS_PLAN.md))
+(0.2.3 CI build) → MDK dongle → Mac, and an iPhone ([ios/README.md](../ios/README.md))
 → dongle → Mac.
 - A Windows host could not connect to the tested nice!nano clone (see the table below); a Linux
   host compiles but is untested.
@@ -445,8 +443,6 @@ the measured error.
     elsewhere can't, so the dialog then just shows the QR code.
 - No forward secrecy: anyone who obtains the key could decrypt recorded traffic.
 
-Details are in PLAN.md §4.
-
 ### The app window
 
 Built with [GPUI](https://github.com/zed-industries/zed) through Longbridge's
@@ -575,7 +571,7 @@ opens a pull request against `ignito-dev/homebrew-tap`.
 | `crates/hidcast-link` | Bluetooth LE central for the desktop: connect and reconnect, session, pacing, typing and macro jobs |
 | `crates/hidcast-macros` | macros and soft keys |
 | `crates/hidcast-app` | the `hidcast` binary: window, CLI, key store |
-| `crates/hidcast-core`, `crates/hidcast-ffi` | the same session logic without I/O for phones, the pairing code, and its UniFFI bindings (Swift now, Kotlin later; [IOS_PLAN.md](../IOS_PLAN.md)) |
+| `crates/hidcast-core`, `crates/hidcast-ffi` | the same session logic without I/O for phones, the pairing code, and its UniFFI bindings (Swift now, Kotlin later) |
 | `ios/` | iOS app (SwiftUI, XcodeGen project) and `ios/HIDCastCore`, the Swift package around the generated bindings (`scripts/build-ios-core.sh`); see [ios/README.md](../ios/README.md) |
 | `firmware/` | Embassy firmware for the dongle (USB HID plus a BLE peripheral); one folder per board in `firmware/boards` |
 | `packaging/` | macOS `.app` bundle, Windows installer, Linux udev rule and desktop file, Homebrew cask |

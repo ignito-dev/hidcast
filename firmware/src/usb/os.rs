@@ -1,4 +1,4 @@
-//! Target OS detection (PLAN.md §6a): fingerprint the enumeration, classify
+//! Target OS detection: fingerprint the enumeration, classify
 //! with `hidcast_proto::os_detect`, report the settled result.
 //!
 //! embassy-usb answers GET_DESCRIPTOR, GET_STATUS and the MS OS 2.0

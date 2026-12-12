@@ -1,11 +1,9 @@
 # HIDCast for iOS
 
-SwiftUI app for iPhone and iPad. The plan, milestones and progress are in
-[IOS_PLAN.md](../IOS_PLAN.md). Today: add a receiver by scanning the QR code the desktop app shows
-(milestone 3), then control its target computer with a trackpad, the phone's keyboard and the
-keys a phone can't type (milestone 2). The app opens on the control screen of the receiver used
-last and connects; the menu in that screen's title changes receiver or adds one. The link tests
-of milestone 1 are under **More → Diagnostics**.
+SwiftUI app for iPhone and iPad. Add a receiver by scanning the QR code the desktop app shows,
+then control its target computer with a trackpad, the phone's keyboard and the keys a phone can't
+type. The app opens on the control screen of the receiver used last and connects; the menu in that
+screen's title changes receiver or adds one. Link diagnostics are under **More → Diagnostics**.
 
 ## Build and run (on a Mac with Xcode and XcodeGen)
 

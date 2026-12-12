@@ -1,5 +1,5 @@
 //! Built-in soft keys: chords to send from a button, mostly ones the host OS
-//! would otherwise intercept. Each target OS (PLAN.md §6a) has its own set;
+//! would otherwise intercept. Each target OS has its own set;
 //! an unknown target gets the Windows set (the likely industrial-PC case),
 //! an iPhone / iPad the Mac set.
 

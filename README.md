@@ -54,7 +54,7 @@ Pre-built downloads are not published yet — build from source for now (Windows
 
 ## Security
 
-Each dongle is provisioned with a unique 256-bit key stored on your host. Anyone with physical access to a dongle in update mode can read its key — treat dongles like physical keys and use **Forget** / **Replace key** if one is lost. Full threat model: [docs/GUIDE.md](docs/GUIDE.md#security-in-short).
+Each dongle is provisioned with a unique 256-bit key stored on your host. Anyone with physical access to a dongle in update mode can read its key — treat dongles like physical keys and use **Forget** / **Replace key** if one is lost. See [SECURITY.md](SECURITY.md) and [docs/GUIDE.md](docs/GUIDE.md#security-in-short).
 
 ## Documentation
 

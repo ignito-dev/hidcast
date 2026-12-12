@@ -298,7 +298,7 @@ fn m1_modifier_held_before_a_job_is_restored_after_it() {
 }
 
 /// No Bluetooth stall: the platform can always write and drains frames from
-/// its 10 ms timer, as IOS_PLAN.md describes. A chord stages its next press
+/// its 10 ms timer. A chord stages its next press
 /// as soon as the previous `SyncAck` arrives (in `on_notify`), and that
 /// report waits for the next timer tick. A key pressed in that gap replaces it.
 #[test]
