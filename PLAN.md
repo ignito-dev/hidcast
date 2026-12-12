@@ -657,7 +657,8 @@ with Kotlin bindings).
 4. **Unread interfaces.** The 100 ms rule that keeps an unread mouse or consumer interface from
    holding up typing (§4) is a guess at how targets behave, checked in host tests only.
 5. **Nordic SoftDevice Controller licence.** It allows use on Nordic chips only, which is the
-   case here; the licence text ships as `firmware/LICENSE-NORDIC`.
+   case here; the licence text ships as `firmware/LICENSE-NORDIC`, with a GPLv3 section 7
+   linking exception in `firmware/LICENSE-EXCEPTION`.
 6. **No debug probe in the workflow.** Firmware logs go over an optional CDC-ACM port
    (`usb-log`), and a crash is visible afterwards in `hidcast info` (reset cause, panic marker).
    Dev builds restart into the bootloader after a panic, so a crashing image can be replaced
