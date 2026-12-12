@@ -49,7 +49,8 @@ use app::{Cmd, HidcastView, Mode};
 #[derive(clap::Parser, Debug)]
 #[command(name = "hidcast", about = "HIDCast: open the app window (see `hidcast --help` for the CLI)")]
 pub struct GuiArgs {
-    /// Plain-text key store file instead of the OS keychain (testing only).
+    /// Use this key file instead of the default one in the config directory
+    /// (testing, CI, headless setups).
     #[arg(long, value_name = "PATH")]
     pub keystore_file: Option<PathBuf>,
     /// Directory for receivers.toml.
@@ -67,7 +68,7 @@ pub struct GuiArgs {
     /// Development: show the window with canned state (no Bluetooth, no
     /// capture, no key store) and exit. Value: the phase to show
     /// (released, captured, command, auto, searching, permissions, empty,
-    /// macro, local-new, local-known, flashing, …; see `shot::PHASES`).
+    /// macro, usb-new, usb-known, usb-flashing, …; see `shot::PHASES`).
     #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "released", require_equals = true)]
     pub gui_smoke_test: Option<String>,
     /// With --gui-smoke-test: seconds before exiting (default 2).

@@ -1,12 +1,7 @@
-//! Review of f0323d0, finding M1 (desktop half): a chord or typing job and
-//! live keyboard input (the capture pump's `set_keyboard`) wrote the same
-//! "desired keyboard" slot. A modifier pressed while a job ran could replace
-//! a stroke the job then reported as typed, and the job's releases let go of
-//! keys the user still held.
-//!
-//! These tests assert the CORRECT behaviour: while a job runs it alone
-//! decides what the keyboard, consumer and system reports say; live state is
-//! remembered and asserted again when the job ends, fails or is dropped.
+//! Invariants for job vs. live input isolation on the desktop link: while a
+//! chord or typing job runs, it exclusively owns the keyboard, consumer, and
+//! system reports; live input is remembered and restored when the job
+//! finishes, fails, or is dropped.
 
 use std::time::Duration;
 

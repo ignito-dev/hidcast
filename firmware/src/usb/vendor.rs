@@ -1,6 +1,6 @@
 //! Interface 3: vendor class (0xFF) management interface, control-only.
 //! Windows binds WinUSB through the MS OS 2.0 descriptors registered in
-//! `usb::build`; macOS/Linux need no driver.
+//! `usb::start`; macOS/Linux need no driver.
 //!
 //! Requests are `bmRequestType = Vendor | Interface`, `wIndex` = this
 //! interface's number; codes in `hidcast_proto::usb::request`.
@@ -99,9 +99,10 @@ impl Handler for VendorHandler {
         }
         Some(match req.request {
             // Dev builds only. In release builds whoever is on USB (normally
-            // the target PC) must not reach the bootloader: it serves the
-            // key page in CURRENT.UF2. Release firmware enters it only on
-            // the sealed HostMsg::EnterBootloader (see ble.rs).
+            // the target PC) must not reach the bootloader: UF2 bootloaders
+            // expose the key page in CURRENT.UF2. Release firmware enters the
+            // bootloader over software only via the sealed
+            // HostMsg::EnterBootloader (see ble.rs).
             #[cfg(feature = "bootloader-anytime")]
             request::ENTER_BOOTLOADER if super::configured() => {
                 // Reset from a task after the status stage has gone out.
@@ -144,8 +145,8 @@ impl Handler for VendorHandler {
                 Ok(s) => InResponse::Accepted(s),
                 Err(_) => InResponse::Rejected,
             },
-            // Dev builds: one reading of the crystal-driven counter, for
-            // measuring the board's 32 MHz crystal (see clockcheck.rs).
+            // Dev builds: one reading of the HFCLK and LFCLK counters, for
+            // measuring the board's clocks (see clockcheck.rs).
             #[cfg(feature = "test-mode")]
             request::GET_CLOCK_SAMPLE => match postcard::to_slice(&crate::clockcheck::sample(), buf) {
                 Ok(s) => InResponse::Accepted(s),

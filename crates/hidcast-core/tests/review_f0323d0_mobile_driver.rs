@@ -1,10 +1,9 @@
-//! Review of f0323d0: acceptance checks for the mobile driver findings
-//! (D1-mobile, M1, M2, M3-mobile). Each test asserts the CORRECT behaviour,
-//! so it fails while the finding is real.
+//! Driver invariants for backpressure, job/live input isolation, sticky
+//! shutdown, and rescanning on connect failure.
 //!
-//! Same approach as `loopback.rs` (the driver against the firmware's own
-//! `DeviceEndpoint` on a simulated clock), plus a `writable` flag standing
-//! in for CoreBluetooth's `canSendWriteWithoutResponse`.
+//! Runs [`Driver`] against the firmware's [`DeviceEndpoint`] on a simulated
+//! clock, with a `writable` flag standing in for CoreBluetooth's
+//! `canSendWriteWithoutResponse`.
 
 use hidcast_core::driver::{Driver, DriverConfig, EndReason, Event, JobOutcome};
 use hidcast_core::{HidKey, Layout};
@@ -142,11 +141,11 @@ fn tap(s: &mut Sim, key: u8) {
     s.d.key_up(HidKey::Keyboard(key));
 }
 
-// ------------------------------------------------------------ D1 (mobile) ---
+// ------------------------------------------------- tap & click delivery ---
 
-/// The review's acceptance check: hold back Bluetooth writes, submit a
-/// complete tap, a click and two repeated taps, then drain. The target must
-/// see every press and release exactly once, in order.
+/// When Bluetooth writes are held back, a complete tap, a click, and
+/// repeated taps must still reach the target once each, in order, once
+/// writes resume.
 #[test]
 fn d1_taps_and_a_click_survive_a_held_write_slot() {
     let mut s = Sim::new();
@@ -201,7 +200,7 @@ fn d1_click_made_in_one_ui_callback_reaches_the_target() {
     assert_eq!(s.rx.buttons(), [button::LEFT, 0], "trackpad tap (left click)");
 }
 
-/// Media keys go through `Desired::set_consumer`, which has the same shape.
+/// Media key down and up in the same callback must both reach the target.
 #[test]
 fn d1_consumer_key_tap_reaches_the_target() {
     let mut s = Sim::new();
@@ -215,8 +214,7 @@ fn d1_consumer_key_tap_reaches_the_target() {
     assert_eq!(consumer, [0x00E9, 0]);
 }
 
-/// Control: with a timer period between down and up the same harness sees
-/// both transitions (so the failures above aren't a harness artefact).
+/// Baseline: spaced key and mouse button transitions are delivered in order.
 #[test]
 fn d1_control_spaced_tap_is_delivered() {
     let mut s = Sim::new();
@@ -232,7 +230,7 @@ fn d1_control_spaced_tap_is_delivered() {
     assert_eq!(s.rx.buttons(), [button::LEFT, 0]);
 }
 
-// --------------------------------------------------------------------- M1 ---
+// ------------------------------------------- job vs. live input isolation ---
 
 /// Start typing "a" with writes delayed, press Shift before the next write
 /// slot, keep holding it. Returns the sim after the job has finished.
@@ -244,7 +242,7 @@ fn m1_shift_pressed_while_a_stroke_is_pending() -> (Sim, u64) {
 
     s.writable = false;
     let job = s.d.type_text("a", Layout::EnUs, None).unwrap();
-    s.run(4); // the 10 ms timer ticks: the job stages its first report
+    s.run(4); // the job stages its first report
     s.d.key_down(HidKey::Keyboard(usage::LEFT_SHIFT)); // and stays held
     s.writable = true;
     s.run(500);
@@ -297,10 +295,9 @@ fn m1_modifier_held_before_a_job_is_restored_after_it() {
     );
 }
 
-/// No Bluetooth stall: the platform can always write and drains frames from
-/// its 10 ms timer. A chord stages its next press
-/// as soon as the previous `SyncAck` arrives (in `on_notify`), and that
-/// report waits for the next timer tick. A key pressed in that gap replaces it.
+/// When a chord stages its next press on `SyncAck` (in `on_notify`) and
+/// waits for the next timer tick, a live key pressed in that gap must not
+/// replace the chord's pending report.
 #[test]
 fn m1_chord_key_is_not_replaced_by_a_key_pressed_between_timer_ticks() {
     let mut s = Sim::new();
@@ -338,7 +335,7 @@ fn m1_chord_key_is_not_replaced_by_a_key_pressed_between_timer_ticks() {
     );
 }
 
-// --------------------------------------------------------------------- M2 ---
+// -------------------------------------------------------- sticky shutdown ---
 
 /// Cancel while the platform is still connecting / discovering services,
 /// then let that discovery complete: no handshake, no session, no reconnect.
@@ -388,7 +385,7 @@ fn m2_shutdown_during_reconnect_backoff_stays_shut_down() {
     assert!(!s.d.is_active(), "the session must not come back after shutdown");
 }
 
-// ------------------------------------------------------------ M3 (mobile) ---
+// --------------------------------------------- rescan on connect failure ---
 
 /// A failed connect must ask for a rescan: the handle the platform tried
 /// may be for an address the receiver no longer uses.

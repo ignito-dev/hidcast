@@ -20,8 +20,7 @@ use super::widgets::{self, Control as _};
 use crate::controller::typing::{self, Size, Speed, TypeOptions};
 use crate::controller::{UiCommand, UiState, copy};
 
-/// The section's height below its heading (px).
-/// Height of the Type text row (buttons, or progress while typing).
+/// Height of the Type text row (buttons, or progress while typing), in px.
 pub const ROW_H: f32 = 32.;
 /// Lines and characters shown in the preview.
 const PREVIEW_LINES: usize = 12;

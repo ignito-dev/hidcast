@@ -75,10 +75,10 @@ pub fn reset_to_bootloader() -> ! {
 /// mode, so there one press is enough.
 ///
 /// The mark has to survive a pin reset, which clears GPREGRET but not RAM.
-/// It lives in the first word of our RAM, which every `memory.x` keeps out
-/// of the linker's RAM region, so nothing else of ours is ever there. The
-/// MBR uses only the 8 bytes below it, and the Adafruit bootloader, which
-/// runs between the two resets, only RAM from 0x2000_7F7C up.
+/// It lives at 0x2000_0008, which every `memory.x` keeps below the linker's
+/// RAM region, so nothing else of ours is ever there. The MBR uses only the
+/// 8 bytes below it, and the Adafruit bootloader, which runs between the two
+/// resets, only RAM from 0x2000_7F7C up.
 pub mod update_window {
     use hidcast_proto::usb::ResetInfo;
 

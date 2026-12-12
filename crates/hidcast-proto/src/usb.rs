@@ -38,7 +38,7 @@ pub mod request {
     /// OUT, no data: blink the LED.
     pub const IDENTIFY: u8 = 0x03;
     /// IN: one byte, the receiver's Bluetooth link ([`super::LinkState`]).
-    /// Firmware 0.2.11 and later; older firmware stalls it. Release firmware
+    /// Receivers without `GET_LINK` support stall it. Release firmware
     /// answers it too: it tells whoever is on USB only what the receiver's
     /// light already shows.
     pub const GET_LINK: u8 = 0x04;
@@ -142,25 +142,25 @@ pub struct DeviceInfo {
     pub dev_id: Option<u64>,
     /// Why the receiver last (re)started.
     pub last_reset: ResetInfo,
-    /// Build flavor. Appended last so older hosts (which ignore trailing
-    /// bytes) still decode this; `None` when read from older firmware that
-    /// doesn't send it (see [`DeviceInfo::decode`]).
+    /// Build flavor. Trailing optional field for wire compatibility with
+    /// older hosts (which ignore trailing bytes); `None` when read from
+    /// older firmware that omits it (see [`DeviceInfo::decode`]).
     pub flavor: Option<Flavor>,
     /// The receiver's guess at the OS of the PC it is plugged into (see
     /// [`crate::os_detect`]); when read over USB by the host app, that is
-    /// the host app's own machine. Appended after `flavor`; `None` from
-    /// firmware that predates OS detection.
+    /// the host app's own machine. Trailing optional field; `None` from
+    /// older firmware that omits it.
     pub target_os: Option<TargetOs>,
-    /// Which 32.768 kHz clock the receiver's Bluetooth runs on. Appended
-    /// after `target_os`; `None` from firmware that predates the choice
-    /// (which always used the RC oscillator, except `lfxo` builds).
+    /// Which 32.768 kHz clock the receiver's Bluetooth runs on. Trailing
+    /// optional field; `None` from older firmware that omits it (which uses
+    /// the RC oscillator unless built with `lfxo`).
     pub lf_clock: Option<LfClock>,
     /// How far the 32.768 kHz crystal ran from the 32 MHz crystal when the
     /// receiver checked it at boot, in ppm (positive = fast). With
     /// `lf_clock: Some(Rc)` and a value here, the crystal was found but was
     /// too far off ([`LF_CRYSTAL_MAX_PPM`]). `None` when there is no crystal,
-    /// the check was skipped (`lfxo` / `lfrc` builds), or from firmware that
-    /// predates it. Appended after `lf_clock`.
+    /// the check was skipped (`lfxo` / `lfrc` builds), or from older firmware
+    /// that omits this field. Trailing optional field.
     pub lf_crystal_ppm: Option<i16>,
 }
 
@@ -174,7 +174,9 @@ pub const LF_CRYSTAL_MAX_PPM: i16 = 100;
 /// The receiver's low-frequency (32.768 kHz) clock source, chosen at boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LfClock {
-    /// The internal RC oscillator, calibrated (±500 ppm): no crystal found.
+    /// The internal RC oscillator, calibrated (±500 ppm): used when no
+    /// crystal is fitted, when the crystal is out of tolerance, or in `lfrc`
+    /// builds.
     Rc,
     /// The 32.768 kHz crystal (about ±50 ppm).
     Crystal,
@@ -311,8 +313,8 @@ pub struct ClockSample {
     /// HFCLK was running from the crystal (not the internal RC oscillator)
     /// when the sample was taken.
     pub crystal: bool,
-    /// The low-frequency clock, read at the same moment. Appended after
-    /// `crystal`; `None` from firmware that predates it.
+    /// The low-frequency clock, read at the same moment. Trailing optional
+    /// field; `None` from older firmware that omits it.
     pub lf: Option<LfSample>,
 }
 
@@ -406,21 +408,21 @@ mod tests {
     #[test]
     fn decodes_legacy_device_info() {
         let mut buf = [0u8; DEVICE_INFO_MAX_LEN];
-        // Firmware before the crystal check: `Some(-120)` ([1, 239, 1]) missing.
+        // Older firmware omitting `lf_crystal_ppm`: `Some(-120)` ([1, 239, 1]) missing.
         let checked = DeviceInfo { lf_crystal_ppm: Some(-120), ..info_full(Some(LfClock::Rc)) };
         let n = postcard::to_slice(&checked, &mut buf).unwrap().len();
         assert_eq!(DeviceInfo::decode(&buf[..n]).unwrap(), checked);
         assert_eq!(DeviceInfo::decode(&buf[..n - 3]).unwrap(), info_full(Some(LfClock::Rc)));
         // The rest below is `lf_crystal_ppm: None` (one 0 byte) plus older fields.
-        // Firmware before the LF clock choice: `Some(Crystal)` ([1, 1]) missing.
+        // Older firmware omitting `lf_clock`: `Some(Crystal)` ([1, 1]) missing.
         let n = postcard::to_slice(&info_full(Some(LfClock::Crystal)), &mut buf).unwrap().len() - 1;
         assert_eq!(DeviceInfo::decode(&buf[..n]).unwrap(), info_full(Some(LfClock::Crystal)));
         assert_eq!(DeviceInfo::decode(&buf[..n - 2]).unwrap(), info_full(None));
         // Below: also `lf_clock: None` (one more 0 byte).
         let full = postcard::to_slice(&info_os(Some(Flavor::Dev), Some(TargetOs::Windows)), &mut buf).unwrap().len() - 2;
-        // Firmware before OS detection: `Some(Windows)` ([1, 1]) missing.
+        // Older firmware omitting `target_os`: `Some(Windows)` ([1, 1]) missing.
         assert_eq!(DeviceInfo::decode(&buf[..full - 2]).unwrap(), info_os(Some(Flavor::Dev), None));
-        // ...and before flavor: `Some(Dev)` ([1, 0]) missing as well.
+        // ...and omitting `flavor` as well: `Some(Dev)` ([1, 0]) missing.
         assert_eq!(DeviceInfo::decode(&buf[..full - 4]).unwrap(), info(None));
         // `target_os: None` is a single 0 byte.
         let n = postcard::to_slice(&info(Some(Flavor::Dev)), &mut buf).unwrap().len() - 2;
@@ -452,7 +454,7 @@ mod tests {
         let c = ClockSample { micros: u32::MAX, crystal: true, lf: Some(LfSample { ticks: u32::MAX, crystal: true }) };
         let enc = postcard::to_slice(&c, &mut buf).unwrap();
         assert_eq!(ClockSample::decode(enc).unwrap(), c);
-        // Firmware before the low-frequency counter sent only the first two fields.
+        // Older firmware omitting `lf` sends only the first two fields.
         let n = postcard::to_slice(&ClockSample { lf: None, ..c }, &mut buf).unwrap().len();
         assert_eq!(ClockSample::decode(&buf[..n - 1]).unwrap(), ClockSample { lf: None, ..c });
         assert!(ClockSample::decode(&[]).is_err());

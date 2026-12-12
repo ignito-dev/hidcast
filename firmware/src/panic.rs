@@ -1,6 +1,7 @@
 //! Panic / HardFault: with `panic-bootloader` (dev default) reboot straight
 //! into the board's bootloader so a crashing image can be reflashed without
-//! shorting RST; otherwise plain reset back into the app.
+//! pressing the reset button or shorting RST; otherwise plain reset back into
+//! the app.
 
 use core::panic::PanicInfo;
 

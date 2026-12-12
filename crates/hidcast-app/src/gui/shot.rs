@@ -134,7 +134,7 @@ pub const PHASES: &[&str] = &[
 ];
 
 /// States that change only the hero: their "Send keys" heading must sit at
-/// the same y (checked by `scripts/check-hero.py`).
+/// the same y (verified at the end of [`render_all`]).
 pub const HERO_STATES: &[&str] = &[
     "released",
     "captured",
@@ -255,7 +255,7 @@ pub fn render_all(dir: &Path, hotkey: &hidcast_capture::HotkeyConfig) -> anyhow:
         let (group, hairline, ink) = (rgb(pal.raised), rgb(pal.hairline), rgb(pal.text));
         // (phase, size) -> "Send keys" top / header ink, physical px.
         let mut tops: Vec<Geometry> = Vec::new();
-        // (phase, size) -> the receiver view's intro hairline, physical px.
+        // (phase, size) -> the receiver view's header ink position, physical px.
                 let mut usb_lines: Vec<(String, Option<(usize, usize)>)> = Vec::new();
         for phase in PHASES {
             if only.as_ref().is_some_and(|o| !o.iter().any(|x| x == phase)) {

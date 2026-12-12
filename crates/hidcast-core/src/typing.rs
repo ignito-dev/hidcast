@@ -211,7 +211,7 @@ pub fn plan_chars(p: &[Chunk]) -> usize {
     p.iter().map(|c| if let Chunk::Text(t) = c { t.chars().count() } else { 0 }).sum()
 }
 
-/// "'é', '€' and '∑'" (control characters by code).
+/// `“é”, “€” and “∑”` (control characters by code).
 pub fn char_list(cs: &[char]) -> String {
     let show = |c: &char| if c.is_control() { format!("U+{:04X}", *c as u32) } else { format!("“{c}”") };
     let v: Vec<String> = cs.iter().take(8).map(show).collect();

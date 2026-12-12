@@ -10,12 +10,14 @@
  *   0x000F4000 UF2 bootloader + settings
  *
  * App start matches Zephyr's nrf52840_partition_uf2_sdv6.dtsi (ZMK nice!nano).
- * App end is limited by the bootloader's UF2 write window (verified in source
- * and on hardware: blocks at 0xEC000 were rejected).
+ * App end is limited by the Adafruit 0.6.0 bootloader's UF2 write window
+ * (USER_FLASH_END = 0xAD000).
  * Must match hidcast_proto::board::NICENANO (checked by build.rs).
  *
- * RAM starts at +8: the MBR keeps its IRQ-forward address in the first word
- * of RAM. The SoftDevice is never enabled so none of its RAM is reserved.
+ * RAM starts at +0x10: 0x20000000..0x20000008 is reserved for the MBR's
+ * IRQ-forward address, and 0x20000008..0x20000010 holds the update window
+ * mark (src/board.rs). The SoftDevice is never enabled so none of its RAM
+ * is reserved.
  */
 MEMORY
 {

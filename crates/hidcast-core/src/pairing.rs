@@ -8,11 +8,6 @@
 //! expired, here or on the receiver. So whatever shows an invite says what
 //! it is, and takes it off the screen again.
 //!
-//! There is no code to type next to it (the owner's decision, 6 December
-//! 2026). An earlier format, `HIDCAST1:`, sealed the key under a typed
-//! 8-character code so that a picture of the QR code alone was useless; it
-//! was never released, and [`open_invite`] reports it as another version.
-//!
 //! This module is the definition of the format, and `VECTOR` in its tests
 //! pins it byte for byte:
 //!
@@ -250,7 +245,6 @@ mod tests {
         assert_eq!((r.dev_id, r.psk, r.name.as_str()), (0x0102_0304_0506_0708, [0x11; 32], "Line 3 PLC"));
     }
 
-    /// Checked against an independent implementation (Python's hashlib and
-    /// a hand-written base32) when it was generated.
+    /// Fixed reference encoding for the inputs in `vector`.
     const VECTOR: &str = "HIDCAST2:103GC1840C10248H248H248H248H248H248H248H248H248H248H248H248H248H1966JVK540SJ0M2C8DQQGA75";
 }

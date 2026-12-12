@@ -774,10 +774,9 @@ async fn forged_reject_in_active_session_is_ignored() {
     assert_eq!(rx.sessions(), 1);
 }
 
-/// `Wake` is only for firmware 0.2.9 and later, which says so with
-/// `CanWake`: a receiver that never said it can wake the target is not sent
-/// it (older firmware would end the session), and neither is one that took
-/// it back.
+/// `Wake` is only sent to a receiver that announced `CanWake(true)` in the
+/// current session: not before `CanWake(true)`, not after `CanWake(false)`,
+/// and not after a reconnect until announced again.
 #[tokio::test(start_paused = true)]
 async fn wake_is_only_sent_to_a_receiver_that_can() {
     let wakes = |rx: &MockReceiver| rx.received().iter().filter(|m| **m == HostMsg::Wake).count();
@@ -833,16 +832,16 @@ async fn enter_bootloader_is_acked() {
     link.shutdown().await;
 }
 
-/// "Controlling" is only for the receiver's light, and only firmware 0.2.8
-/// and later can decode it: an older receiver, which announces no features,
-/// is never sent it. A newer one is told at each change, and again in the
-/// next session.
+/// `Controlling` is only sent to receivers that announce
+/// `feature::CONTROLLING`: a receiver that announces no features never
+/// receives it, while one that does is told the current state on connect,
+/// at each change, and again on reconnect.
 #[tokio::test(start_paused = true)]
 async fn controlling_is_only_sent_to_firmware_that_announced_it() {
     let told = |rx: &MockReceiver| -> Vec<bool> {
         rx.received().iter().filter_map(|m| if let HostMsg::Controlling(on) = m { Some(*on) } else { None }).collect()
     };
-    // Older firmware.
+    // Receiver that announces no features.
     let old = MockReceiver::new(ID, PSK);
     let (link, mut ev) = start(&old, cfg(), None);
     active(&mut ev).await;
@@ -853,7 +852,7 @@ async fn controlling_is_only_sent_to_firmware_that_announced_it() {
     assert_eq!(told(&old), Vec::<bool>::new(), "older firmware would end the session over it");
     link.shutdown().await;
 
-    // Firmware that announced it.
+    // Receiver that announces CONTROLLING.
     let new = MockReceiver::new(ID, PSK);
     new.set_features(Some(hidcast_proto::msg::feature::CONTROLLING));
     let (link, mut ev) = start(&new, cfg(), None);

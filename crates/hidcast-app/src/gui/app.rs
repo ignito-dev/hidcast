@@ -1190,7 +1190,7 @@ enum StepAction {
 impl HidcastView {
     fn permissions(&self, s: &UiState, p: &Palette, _cx: &mut Context<Self>) -> impl IntoElement {
         let mac = s.platform == KeyPlatform::Mac;
-        // (title, body, optional (button label, settings URL))
+        // (title, body, optional action)
         type Step = (String, String, Option<StepAction>);
         let mut steps: Vec<Step> = Vec::new();
         let who = if s.packaged {
@@ -1396,9 +1396,8 @@ impl HidcastView {
 
 // ------------------------------------------------------- target settings ---
 
-/// "Target computer" for one receiver: the settings popover and the local
-/// receiver panel. Owned data, so it can move into the popover's content
-/// closure.
+/// "Target computer" selector for one receiver, used in the settings
+/// dialog and the local receiver panel.
 #[derive(Clone)]
 pub struct TargetSettings {
     cmd: Cmd,

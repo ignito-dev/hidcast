@@ -1871,8 +1871,8 @@ fn a_phone_connecting_shows_in_the_pairing_dialog() {
     wait(&r.h, "closed", |s| s.pairing.is_none());
 }
 
-/// Firmware from before 0.2.11 can't say what its link does: it is asked a
-/// few times, then left alone, and the dialog just shows the QR code.
+/// Firmware that does not implement `GET_LINK` cannot report its link state:
+/// it is asked a few times, then left alone, and the dialog just shows the QR code.
 #[test]
 fn pairing_with_old_firmware_stops_asking() {
     let usb = FakeUsb::new();

@@ -9,7 +9,7 @@
 //! While it is open this computer keeps off the receiver, so the phone can
 //! connect as soon as it has scanned. The controller does that, and the
 //! dialog doesn't mention it: whoever pairs a phone has no reason to know
-//! that this computer was connected (the owner's decision, 8 December 2026).
+//! that this computer was connected.
 //! When the receiver is plugged in here and reports that a phone connected,
 //! the QR code makes way for that news and for what to do next, in a dialog
 //! of the same size.

@@ -1,8 +1,6 @@
-//! Review f0323d0, finding D3: a `--keystore-file` in a directory the user
-//! chose must not have that directory's permissions changed.
-//!
-//! These tests assert the CORRECT behaviour, so they fail while the finding
-//! is real.
+//! Key-file permission invariants: a `--keystore-file` in a user-chosen
+//! directory must keep the key file owner-only without changing that
+//! directory's permissions.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -29,8 +27,8 @@ fn dirs(tag: &str) -> (PathBuf, PathBuf) {
     (shared, config)
 }
 
-/// The path `--keystore-file` takes: `KeyStore::open(config_dir, Some(path))`
-/// (cli.rs:239, gui/mod.rs:97, control.rs:579).
+/// Opens the store through the `--keystore-file` path:
+/// `KeyStore::open(config_dir, Some(path))`.
 fn open(config: &Path, key_file: &Path) -> KeyStore {
     KeyStore::open(Some(config.to_path_buf()), Some(key_file.to_path_buf())).unwrap()
 }
@@ -58,9 +56,8 @@ fn read_of_existing_key_file_keeps_parent_mode() {
     assert_eq!(mode(&shared), 0o775, "a read changed the mode of the caller's directory");
 }
 
-/// The review's acceptance check: read and update a key file in an existing
-/// group-accessible directory; the file is private, the directory keeps its
-/// mode.
+/// Reading and updating a key file in an existing group-accessible directory
+/// keeps the key file owner-only and leaves the directory's mode unchanged.
 #[test]
 fn save_keeps_parent_mode_and_file_is_private() {
     let (shared, config) = dirs("save");
@@ -72,11 +69,10 @@ fn save_keeps_parent_mode_and_file_is_private() {
     assert_eq!(mode(&shared), 0o775, "saving a key changed the mode of the caller's directory");
 }
 
-/// Isolates the write path (`write_atomic`, store.rs:257) from the read path
-/// (`tighten_permissions`, store.rs:202). `FileSecrets::set` reads first, but
-/// `tighten_permissions` only acts when group/other bits are set, so on a
-/// directory with mode 1700 (sticky, no group/other access) the read is a
-/// no-op and only `write_atomic`'s unconditional chmod can change the mode.
+/// Verifies that `write_atomic` preserves the parent directory's mode on its
+/// own: `FileSecrets::set` reads first, and `tighten_permissions` is a no-op on
+/// mode 1700 (sticky, no group/other bits), so only the write path is exercised
+/// on the directory.
 #[test]
 fn write_atomic_alone_keeps_parent_mode() {
     let (shared, _config) = dirs("write-only");
@@ -92,11 +88,9 @@ fn write_atomic_alone_keeps_parent_mode() {
     assert_eq!(mode(&shared), 0o1700, "saving changed the mode of the caller's directory");
 }
 
-/// What `Path::parent` gives the two permission paths for relative
-/// `--keystore-file` values. Documents why a bare file name is harmless and
-/// `./keys.json` is not (it names the current working directory). This test
-/// states facts about `std`; it passes today and is here as the trace for
-/// the report, not as a repro.
+/// Verifies what `Path::parent` yields for relative `--keystore-file` paths:
+/// a bare file name has an empty parent (ignored), whereas `./keys.json` has
+/// `.` (the current working directory).
 #[test]
 fn relative_key_file_parents() {
     // Bare name: parent is "", which `write_atomic` filters out and on which
@@ -108,8 +102,8 @@ fn relative_key_file_parents() {
     assert_eq!(Path::new("../keys.json").parent(), Some(Path::new("..")));
 }
 
-/// A key file that already exists with loose permissions should still be
-/// tightened (this is the part of the behaviour worth keeping).
+/// A key file that already exists with loose permissions is tightened to
+/// owner-only.
 #[test]
 fn loose_key_file_is_still_tightened() {
     let (shared, config) = dirs("loose-file");

@@ -146,8 +146,8 @@ pub trait LocalUsb: Send + Sync + 'static {
     fn bundled(&self, board: &str) -> Option<BundledInfo>;
     /// Blink a running receiver's light (USB request).
     fn identify(&self, serial: Option<&str>) -> Result<(), String>;
-    /// A running receiver's Bluetooth link (USB `GET_LINK`). `None`: its
-    /// firmware is too old to say (before 0.2.11), or it could not be asked.
+    /// A running receiver's Bluetooth link (USB `GET_LINK`). `None` if the
+    /// receiver firmware does not implement `GET_LINK` or could not be queried.
     fn link_state(&self, serial: Option<&str>) -> Option<LinkState>;
     /// USB `ENTER_BOOTLOADER` (dev firmware only).
     fn enter_bootloader_usb(&self, serial: Option<&str>) -> Result<(), UsbBootloaderError>;
@@ -768,9 +768,9 @@ pub fn loop_reason(p: KeyPlatform) -> String {
     format!("This receiver is plugged into {}. Plug it into the computer you want to control.", copy::host(p))
 }
 
-/// Two presses of the reset button. Firmware 0.2.5 and later waits 3 s for
-/// the second one and shows it on the LED; before that the bootloader's own
-/// half second applies. "Twice quickly" works for both.
+/// Two presses of the reset button. Current firmware waits 3 s for the
+/// second press and indicates it on the LED; the bootloader itself uses a
+/// shorter double-tap window, so "twice quickly" covers both.
 pub const MANUAL_BOOTLOADER: &str = "Press the receiver's button twice quickly to put it in update mode.";
 
 /// The same step as [`MANUAL_BOOTLOADER`], as the window's card: a title and

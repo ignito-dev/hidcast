@@ -1,9 +1,6 @@
 //! Nordic Secure DFU over serial (CDC ACM), for the PCA10059's stock Open USB
 //! bootloader. A port of the essentials of `nrfdfu-rs`
 //! (knurling-rs, MIT/Apache-2.0).
-//!
-//! Tested on a Holyiot-24031 (a PCA10059 clone) from macOS, and against the
-//! in-crate mock bootloader.
 
 pub mod init_packet;
 pub mod slip;

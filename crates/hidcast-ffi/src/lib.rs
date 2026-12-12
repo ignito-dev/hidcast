@@ -178,7 +178,7 @@ pub enum DriverEvent {
     LinkQuality { rssi: i8 },
     TargetOs { os: TargetOs },
     /// The receiver can wake the target from sleep (`wake`), or no longer
-    /// can. Never sent by firmware before 0.2.9.
+    /// can. Receivers that do not announce wake support send no event.
     CanWake { on: bool },
     JobProgress { job: u64, done: u32, total: u32 },
     JobDone { job: u64, outcome: JobOutcome },
@@ -829,7 +829,7 @@ mod tests {
         assert_eq!(create_invite(7, vec![1; 31], "Bench".into()).unwrap_err(), HidcastError::InvalidKey);
     }
 
-    /// The phone app carries the workspace's version (CLAUDE.md).
+    /// The phone app carries the workspace's version.
     #[test]
     fn the_phone_app_has_the_workspace_version() {
         let project = include_str!("../../../ios/project.yml");

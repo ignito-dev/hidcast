@@ -4,7 +4,6 @@
 //! Released:  [ This Mac ● ]  - - - - (B) - - - -  [ HIDCast  ]
 //! Captured:  [ This Mac ]  ━━━━━━━ (B) ━━━━━━▶  [■ HIDCast ]   (blue)
 //! Searching: [ This Mac ● ]  - - pulse (B) - -  [ HIDCast  ]   (dashed outline)
-//!                                                Searching…
 //! Local:     [ This Mac ]  ━━━━━━ (USB) ━━━━━━  [ HIDCast ]    (receiver view:
 //!                                                            a USB cable)
 //! ```
@@ -100,7 +99,7 @@ fn node(p: &Palette, look: &PanelLook) -> Div {
 }
 
 /// The name (truncated if long), over a small label when there is one
-/// ("Searching…", "Not found").
+/// (e.g. "Windows PC", "Mac").
 fn target_text(name: &str, label: &str, sub: Hsla) -> Div {
     div()
         .flex()
@@ -113,7 +112,7 @@ fn target_text(name: &str, label: &str, sub: Hsla) -> Div {
 }
 
 /// `label`: the target node's second line; `tip`: its tooltip (why the last
-/// connection attempt failed).
+/// connection attempt failed, or where the OS label comes from).
 pub fn route(r: Route, host: &str, target: &str, label: &str, tip: Option<String>, p: &Palette) -> Div {
     let captured = r.mode == RouteMode::Captured;
     let look = &p.panel(r.signal);

@@ -127,8 +127,8 @@ pub fn default_backend() -> Box<dyn CaptureBackend> {
 }
 
 /// Check (without prompting) that the process may capture input. On macOS
-/// this needs Input Monitoring and Accessibility; on Linux read access to
-/// `/dev/input/event*`; on Windows nothing.
+/// this needs Accessibility; on Linux read access to `/dev/input/event*`;
+/// on Windows nothing.
 pub fn check_permissions() -> Result<()> {
     backend::check_permissions()
 }

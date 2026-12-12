@@ -23,7 +23,7 @@ struct Receiver {
     silent: bool,
     nonce: u8,
     /// `DeviceMsg::Features` bits announced when a session becomes active
-    /// (`None`: firmware before 0.2.8, which announces nothing).
+    /// (`None`: a receiver that announces no features).
     features: Option<u8>,
 }
 
@@ -169,10 +169,10 @@ fn handshake_leds_and_heartbeats() {
     assert!((19..=21).contains(&hb), "{hb} heartbeats in 1 s");
 }
 
-/// "Controlling" is only for the receiver's light, and only firmware 0.2.8
-/// and later can decode it: a receiver that announced no features is never
-/// sent it. A newer one is told where it stands, at each change, and again
-/// in the next session.
+/// `Controlling` is only sent to receivers that announce
+/// `feature::CONTROLLING`: a receiver that announces no features never
+/// receives it, while one that does is told the current state on connect,
+/// at each change, and again on reconnect.
 #[test]
 fn controlling_is_only_sent_to_firmware_that_announced_it() {
     let told = |s: &Sim| -> Vec<bool> {
@@ -206,9 +206,9 @@ fn controlling_is_only_sent_to_firmware_that_announced_it() {
     assert_eq!(told(&s), [true]);
 }
 
-/// `Wake` is only for firmware 0.2.9 and later, which says so with
-/// `CanWake`: a receiver that never said it can wake the target is not sent
-/// it, and neither is one that took it back, or the one of the next session.
+/// `Wake` is only sent to a receiver that announced `CanWake(true)` in the
+/// current session: not before `CanWake(true)`, not after `CanWake(false)`,
+/// and not after a reconnect until announced again.
 #[test]
 fn wake_is_only_sent_to_a_receiver_that_can() {
     let wakes = |s: &Sim| s.rx.count(|m| *m == HostMsg::Wake);

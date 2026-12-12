@@ -35,7 +35,7 @@ enum LinkUpdate {
     case status(DeviceStatus)
     case rssi(Int8)
     case targetOs(TargetOs)
-    /// The receiver can wake the target from sleep (firmware 0.2.9 and later).
+    /// The receiver can wake the target from sleep.
     case canWake(Bool)
     /// Mouse buttons the trackpad holds (1 left, 2 right, 4 middle), and
     /// whether drag lock holds the left one with no finger down.
@@ -215,8 +215,6 @@ final class LinkController: NSObject, @unchecked Sendable {
         }
     }
 
-    /// The control screen came up or went away. The receiver's light is
-    /// blue while it is up.
     /// The user's pointer speed: 1 is the default, 2 moves twice as far.
     func setPointerSpeed(_ factor: Float) {
         queue.async {
@@ -231,6 +229,8 @@ final class LinkController: NSObject, @unchecked Sendable {
         return s
     }
 
+    /// The control screen came up or went away. The receiver's light is
+    /// blue while it is up.
     func setControlling(_ on: Bool) {
         queue.async {
             self.controlling = on

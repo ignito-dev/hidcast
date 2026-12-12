@@ -166,8 +166,8 @@ fn en_gb(c: char) -> Option<Stroke> {
     }
 }
 
-/// British (macOS, ISO). Differences from US only. `@`, `"` and `~` verified
-/// on a real British-layout Mac.
+/// British (macOS, ISO). Differences from US only (`@`, `"` and `~` stay at
+/// their US positions).
 fn en_gb_mac(c: char) -> Option<Stroke> {
     const S: u8 = modifier::LEFT_SHIFT;
     const OPT: u8 = modifier::LEFT_ALT;

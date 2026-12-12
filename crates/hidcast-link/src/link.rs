@@ -188,14 +188,14 @@ pub enum LinkEvent {
     /// The receiver's guess at the target PC's OS
     /// ([`hidcast_proto::os_detect`]): once per session right after
     /// [`LinkEvent::Active`] (possibly `Unknown`), then on every change
-    /// (re-enumeration: reboot into BIOS/UEFI, KVM switch, re-plug). Older
-    /// firmware never sends it, so "no event this session" means
+    /// (re-enumeration: reboot into BIOS/UEFI, KVM switch, re-plug). Receivers
+    /// without OS detection send no event, so "no event this session" means
     /// "detection unsupported" rather than `Unknown`. A hint, not truth:
     /// let the user override it per receiver.
     TargetOs(TargetOs),
     /// Whether the receiver can wake the target from sleep
-    /// ([`DeviceMsg::CanWake`]). Firmware before 0.2.9 never sends it:
-    /// no event in a session means it can't.
+    /// ([`DeviceMsg::CanWake`]). Receivers that do not announce wake support
+    /// send no event, which means wake is unavailable.
     CanWake(bool),
     /// Something worth showing the user that didn't end the session.
     Error(String),
@@ -425,7 +425,7 @@ impl LinkHandle {
     }
     /// Say whether the user's keyboard and mouse control the target now,
     /// so the receiver's light can show it. Kept across reconnects, and
-    /// only passed on to firmware that understands it.
+    /// only sent to receivers that announce `feature::CONTROLLING`.
     pub fn set_controlling(&self, on: bool) {
         self.cmd(Cmd::Controlling(on));
     }
@@ -741,11 +741,11 @@ struct Core {
     controlling: bool,
     /// What the receiver was last told about that, in this session.
     controlling_told: Option<bool>,
-    /// [`feature`] bits the receiver announced in this session (0: older
-    /// firmware, which must not be sent the newer messages).
+    /// [`feature`] bits the receiver announced in this session (0 means no
+    /// optional feature messages are supported).
     features: u8,
-    /// The receiver said it can wake the target (firmware 0.2.9 and later;
-    /// older firmware can't decode `Wake`).
+    /// The receiver announced wake support in this session; `Wake` is only
+    /// sent when this is true.
     can_wake: bool,
     /// A `Wake` is to be sent.
     wake: bool,

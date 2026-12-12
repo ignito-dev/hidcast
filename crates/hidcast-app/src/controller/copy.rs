@@ -1,4 +1,4 @@
-//! Words for the app window (and later the mobile apps): plain, active,
+//! Words for the app window: plain, active,
 //! from the user's side. No UI toolkit types. The terminal front-end's
 //! status words are in [`super::banner`].
 //!
@@ -543,8 +543,7 @@ pub fn backup_password_problem(password: &str, again: &str) -> Option<&'static s
 }
 
 /// Signal strength 0–4 from a scan RSSI (`None` = unknown).
-// The top bar now uses the live `UiState::signal_bars`; this one is left for
-// scan RSSI (e.g. the receiver picker).
+/// The top bar uses live `UiState::signal_bars`; this helper maps scan RSSI.
 #[allow(dead_code)]
 pub fn signal_bars(rssi: Option<i16>) -> Option<u8> {
     rssi.map(|r| match r {

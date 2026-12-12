@@ -1,9 +1,6 @@
-//! Review f0323d0, finding D4: switching receiver while a typing job or a
-//! macro runs must not leave `UiState::typing` / `UiState::macro_progress`
-//! set once the old job is gone.
-//!
-//! These tests assert the CORRECT behaviour, so they fail while the finding
-//! is real.
+//! Switching receivers while a typing job or macro is running must clear
+//! `UiState::typing` and `UiState::macro_progress` once the old job is
+//! cancelled.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -137,9 +134,9 @@ fn type_long(h: &ControllerHandle) {
     wait(h, "typing under way", |s| s.typing.as_ref().is_some_and(|t| t.done > 0));
 }
 
-/// The review's first acceptance case: switch receiver during a long paste.
-/// The old job is cancelled by the switch (`disconnect_current`), so once the
-/// new receiver is connected nothing is being typed and the state must say so.
+/// Switching receivers during a long paste cancels the old job
+/// (`disconnect_current`) and clears `UiState::typing` once connected to the
+/// new receiver.
 #[test]
 fn switching_receiver_during_typing_clears_typing_progress() {
     let h = rig(vec![]);
@@ -175,11 +172,9 @@ fn switching_receiver_during_macro_clears_macro_progress() {
     );
 }
 
-/// "Immediately start a fresh job on the new receiver": after a switch during
-/// typing, a macro started on the new receiver runs, and when it finishes
-/// nothing is left "in progress". Also pins the state the window gates its
-/// buttons on while that macro runs: `typing` must not be set (typetext.rs:70
-/// would show the typing progress row and its Stop for a macro).
+/// After switching receivers during typing, starting a macro on the new
+/// receiver runs cleanly and does not leave `UiState::typing` set while the
+/// macro is in progress.
 #[test]
 fn fresh_macro_after_switch_during_typing() {
     let h = rig(vec![slow_macro()]);
@@ -217,11 +212,8 @@ fn fresh_typing_after_switch_during_macro() {
     wait(&h, "typing cancelled", |s| s.typing.is_none());
 }
 
-/// Control: what the controller itself does with a new job after the switch.
-/// It accepts one (its `job` slot is empty), and that job's completion clears
-/// both fields. So the stale state lasts until the next job *finishes*, and
-/// the window is what stops the user from starting one (see the report).
-/// Passes today; here to pin the extent of the bug, not as a repro.
+/// After switching receivers during typing, a new job on the target receiver
+/// runs and clears both progress fields on completion.
 #[test]
 fn control_next_job_completion_clears_stale_progress() {
     let h = rig(vec![quick_macro()]);
@@ -235,8 +227,8 @@ fn control_next_job_completion_clears_stale_progress() {
     });
 }
 
-/// Control: without a switch, cancelling clears the progress (the job-ID
-/// check in `Job::Done` works when the job is still registered).
+/// Without a receiver switch, cancelling an active typing job clears
+/// `UiState::typing` via the matching job-ID check in `Job::Done`.
 #[test]
 fn control_cancel_without_switch_clears_typing() {
     let h = rig(vec![]);

@@ -8,8 +8,8 @@
 //! - Opt-in: the OS keychain via `keyring` (service `"hidcast"`, user = dev_id
 //!   as 16 hex digits) — `key_store = "keychain"` in `settings.toml`. On macOS
 //!   unsigned/dev builds trigger a password prompt on every rebuild.
-//! - Keys left in the OS keychain by older versions are moved into the key
-//!   file the first time they are needed (one last prompt on macOS).
+//! - Any keys present in the OS keychain when using the file backend are
+//!   migrated into the key file on first use (one prompt on macOS).
 //! - **Metadata** (dev_id, friendly name, board, creation time, target
 //!   keyboard layout) lives in `receivers.toml` under the platform config
 //!   directory.
@@ -236,8 +236,8 @@ fn parent_dir(path: &Path) -> Option<&Path> {
     path.parent().filter(|d| !d.as_os_str().is_empty())
 }
 
-/// Key file first; keys still in the OS keychain from older versions are
-/// moved into the file on first use.
+/// Key file first; falls back to `legacy` and migrates any key found there into
+/// the key file on first use.
 pub struct MigratingSecrets {
     pub file: FileSecrets,
     pub legacy: Box<dyn SecretStore>,
@@ -502,7 +502,7 @@ pub struct ReceiverMeta {
     /// Unix seconds.
     pub created: u64,
     /// Keyboard layout of the target PC (e.g. "en-GB"), used to type text.
-    /// `None` = en-US. Absent in files written before this field existed.
+    /// `None` = en-US (default when omitted in `receivers.toml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
     /// The user's answer to "Target computer" ("windows", "macos", "linux";
@@ -848,8 +848,8 @@ mod tests {
     fn target_os_setting_round_trips() {
         let (s, dir) = temp_store("os");
         std::fs::create_dir_all(&dir).unwrap();
-        // A file from before the field: automatic. `swap_cmd_ctrl` is a
-        // setting HIDCast had until 2.19: a file that still has it loads.
+        // Missing `target_os_override` means automatic, and unknown keys
+        // (such as `swap_cmd_ctrl`) are ignored on load and dropped on save.
         std::fs::write(
             dir.join(META_FILE),
             "[[receiver]]\ndev_id = \"0123456789abcdef\"\nname = \"bench-1\"\nboard = \"nicenano\"\ncreated = 1\nlayout = \"en-GB\"\nswap_cmd_ctrl = false\n",

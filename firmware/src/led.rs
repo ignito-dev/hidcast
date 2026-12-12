@@ -1,6 +1,6 @@
 //! The status LED.
 //!
-//! A board with an RGB LED (the MDK dongle) breathes in a colour per state:
+//! A board with an RGB LED (the MDK dongle and PCA10059) breathes in a colour per state:
 //!
 //! | Colour, motion              | Meaning                                         |
 //! |-----------------------------|-------------------------------------------------|

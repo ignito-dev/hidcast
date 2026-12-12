@@ -89,7 +89,7 @@ pub fn heading(s: &UiState) -> Option<UsbHeading> {
             (None, LocalJobKind::Adopt) => h("Adding it to this computer…", Some(KEEP_IT)),
             (Some(Ok(_)), LocalJobKind::SetUp) if j.replaces_key => ok("Key replaced", Some(MOVE_IT)),
             (Some(Ok(_)), LocalJobKind::SetUp | LocalJobKind::Adopt) => ok("Done", Some(MOVE_IT)),
-            // "Updated to 0.2.7 (release)".
+            // Strip the trailing period from "Updated to <version> (<flavor>).".
             (Some(Ok(m)), LocalJobKind::Update) => ok(m.trim_end_matches('.'), None),
             // What went wrong is below, in full.
             (Some(Err(_)), kind) => Some(UsbHeading {
@@ -248,9 +248,8 @@ mod tests {
         assert_eq!(title(&no_key(Some(Flavor::Dev))), "Set up this dongle");
         assert_eq!(title(&no_key(Some(Flavor::Release))), "Set up this dongle");
 
-        // One of this computer's receivers, running: its name is on the
-        // picture and its settings follow, so no heading, whatever its
-        // firmware or its last restart.
+        // One of this computer's receivers, running: shows "Ready to deploy"
+        // regardless of firmware version (updates live in the firmware section).
         let ready = ok("Ready to deploy", Some("This receiver is set up. Plug it into the computer you want to control."));
         assert_eq!(heading(&state(Some(running(2, (0, 2, 0))))), ready);
         assert_eq!(heading(&state(Some(running(2, (0, 1, 0))))), ready, "an update is a button in the firmware section");

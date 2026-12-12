@@ -1,14 +1,12 @@
-//! Command-layer macro keys (1–9) and the front-end.
+//! Command-layer macro keys (1–9) and front-end confirmation handling.
 //!
-//! A macro has to be confirmed before its first run on a target, and that
-//! takes a front-end that can ask. The window can. `hidcast connect` only
-//! prints (`control::connect` reads notices and state and never sends a
-//! `UiCommand`), and each run starts with nothing confirmed, so there a slot
-//! key used to leave a confirmation request that nothing could answer: no
-//! macro ever ran. Terminal mode now has no macro keys
-//! (`ControllerConfig::macro_keys = false`): the command layer doesn't offer
-//! them, and a slot key points to `hidcast send --macro` instead of asking.
-//! In the window nothing changes.
+//! A macro must be confirmed before its first run on a target, which requires
+//! an interactive front-end. The window prompts for confirmation;
+//! `hidcast connect` only prints notices and never sends a `UiCommand`, so
+//! terminal mode sets `ControllerConfig::macro_keys = false`. With macro keys
+//! disabled, the command layer does not advertise slots 1–9, and pressing a
+//! slot key points to `hidcast send --macro` without creating a confirmation
+//! request.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -208,7 +206,7 @@ fn terminal_mode_slot_key_points_to_send_and_asks_nothing() {
     }
 }
 
-/// The other command-layer keys work in terminal mode as before.
+/// Non-macro command-layer keys work in terminal mode.
 #[test]
 fn terminal_mode_keeps_the_other_command_keys() {
     let (h, mock, keys) = rig(false);

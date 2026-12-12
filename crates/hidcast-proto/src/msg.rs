@@ -58,7 +58,7 @@ pub enum HostMsg {
     /// answer, should release everything, because it cannot know how far the
     /// reports got. Used to pace typing and macros.
     ///
-    /// "Reached the target" means (receiver firmware 0.2.4 and later):
+    /// "Reached the target" means:
     ///
     /// - keyboard reports: the target has collected them over USB. A report
     ///   that leaves a key or modifier down only has to be in the USB
@@ -81,9 +81,9 @@ pub enum HostMsg {
     /// is answered at once, with or without a target. The receiver stops
     /// waiting after about a second.
     ///
-    /// Firmware before 0.2.4 answered within 100 ms whether or not the
-    /// reports had gone out: from such a receiver a `SyncAck` only means
-    /// that it received them.
+    /// Older firmware without delivery tracking answers within 100 ms whether
+    /// or not the reports have gone out; from such a receiver, a `SyncAck`
+    /// only means that it received them.
     Sync(u32),
     /// Blink the LED so the user can find this receiver.
     Identify,
@@ -101,15 +101,15 @@ pub enum HostMsg {
     Controlling(bool),
     /// Wake the target if it is asleep, as a key on a USB keyboard does
     /// (USB remote wake-up). Nothing is typed. Sent only to a receiver that
-    /// said [`DeviceMsg::CanWake`]`(true)`: firmware before 0.2.9 can't
-    /// decode it and would end the session.
+    /// has announced [`DeviceMsg::CanWake`]`(true)`: older firmware without
+    /// wake support can't decode it and would end the session.
     Wake,
 }
 
 /// What a receiver's firmware understands beyond the first protocol
 /// ([`DeviceMsg::Features`]).
 pub mod feature {
-    /// [`super::HostMsg::Controlling`] (firmware 0.2.8 and later).
+    /// Receiver understands [`super::HostMsg::Controlling`].
     pub const CONTROLLING: u8 = 1 << 0;
 }
 
@@ -139,9 +139,9 @@ pub enum DeviceMsg {
     /// (reboot into BIOS, KVM switch). A separate variant rather than a
     /// field in [`DeviceStatus`] so `Status` keeps its encoding.
     TargetOs(TargetOs),
-    /// [`feature`] bits: the newer host messages this firmware understands.
-    /// Sent once the session is active (firmware 0.2.8 and later). A host
-    /// that doesn't know this message drops it.
+    /// [`feature`] bits: optional host messages this firmware understands.
+    /// Sent once the session is active. Older hosts that don't recognize this
+    /// message drop it.
     Features(u8),
     /// Whether the receiver can wake the target from sleep: the target has
     /// told it that it may (USB remote wake-up), which a computer does
@@ -149,8 +149,8 @@ pub enum DeviceMsg {
     /// target is asleep, [`HostMsg::Wake`] wakes it, and so does any key or
     /// mouse button that goes down (that press itself is not typed, as
     /// with a USB keyboard). Sent once the session is active and with every
-    /// [`Status`](Self::Status) after that (firmware 0.2.9 and later). A
-    /// host that doesn't know this message drops it.
+    /// [`Status`](Self::Status) after that. Older hosts that don't recognize
+    /// this message drop it.
     CanWake(bool),
 }
 
@@ -224,8 +224,8 @@ mod tests {
         assert_eq!(postcard::from_bytes::<DeviceMsg>(postcard::to_slice(&m, &mut buf).unwrap()).unwrap(), m);
         assert_eq!(postcard::to_slice(&HostMsg::Controlling(true), &mut buf).unwrap(), &[10, 1]);
         assert_eq!(postcard::to_slice(&DeviceMsg::Features(feature::CONTROLLING), &mut buf).unwrap(), &[7, 1]);
-        // What firmware before 0.2.8 makes of the new host message: nothing
-        // it can decode, which is why it is only sent when announced.
+        // Older firmware without `Controlling` cannot decode it, which is why
+        // it is only sent when announced via `Features`.
         #[derive(Debug, Deserialize)]
         #[allow(dead_code)]
         enum OldHostMsg {
@@ -241,7 +241,7 @@ mod tests {
             EnterBootloader,
         }
         assert!(postcard::from_bytes::<OldHostMsg>(&[10, 1]).is_err());
-        // The same goes for `Wake` and firmware before 0.2.9.
+        // The same goes for `Wake` on older firmware that does not announce `CanWake`.
         assert_eq!(postcard::to_slice(&HostMsg::Wake, &mut buf).unwrap(), &[11]);
         assert_eq!(postcard::to_slice(&DeviceMsg::CanWake(true), &mut buf).unwrap(), &[8, 1]);
         assert!(postcard::from_bytes::<OldHostMsg>(&[11]).is_err());
