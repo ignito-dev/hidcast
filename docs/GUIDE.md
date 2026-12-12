@@ -550,11 +550,18 @@ so):
 | `MACOS_CERT_PASSWORD` | its password |
 | `NOTARY_KEY_P8`, `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID` | App Store Connect API key for notarization |
 | `APPLE_ID`, `APPLE_APP_PASSWORD`, `APPLE_TEAM_ID` | or an Apple ID with an app-specific password |
-| `TAP_TOKEN` | a token that can push to `ignito-dev/homebrew-tap` |
+| `TAP_TOKEN` | Fine-grained token with `ignito-dev` as the resource owner, scoped to `homebrew-tap` with read and write access to Contents and Pull requests. Store it in the `hidcast` repository's Actions secrets. |
 
-**Homebrew:** after publishing a release, run the workflow by hand with `tap_version` set (e.g.
-`0.1.0`). It fills the cask template (`packaging/homebrew/hidcast.rb`) with the dmg checksums and
-opens a pull request against `ignito-dev/homebrew-tap`.
+**Homebrew.** After publishing a release, run the workflow from the HIDCast checkout with the
+version number without the leading `v`. For example, for `v0.3.13`, run
+
+```sh
+gh workflow run release.yml --ref main -f tap_version=0.3.13
+```
+
+The workflow fills the cask template (`packaging/homebrew/hidcast.rb`) with both DMG checksums
+and opens a pull request against `ignito-dev/homebrew-tap`. Review and merge it, then verify
+both downloads with `brew fetch --cask --arch=all ignito-dev/tap/hidcast`.
 
 ## Layout
 
