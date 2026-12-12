@@ -1,13 +1,12 @@
 //! The single command path into the USB HID side.
 //!
-//! Every report source (the BLE session, plus the bring-up test mode in dev
-//! builds) sends [`HidCommand`]s into [`HID_CMDS`]. The dispatcher routes
-//! them into the [`Outbox`]: one pending queue per HID interface, each
-//! drained by its own writer task, so a host that never polls one interface
-//! (e.g. a BIOS that ignores the mouse) can't block the others. A `Sync`
-//! takes the same path, which puts it in order with the reports around it;
-//! the outbox decides when (and whether) it is acknowledged, see
-//! `delivery.rs`.
+//! Every report source (the BLE session, plus test mode in dev builds) sends
+//! [`HidCommand`]s into [`HID_CMDS`]. The dispatcher routes them into the
+//! [`Outbox`]: one pending queue per HID interface, each drained by its own
+//! writer task, so a host that never polls one interface (e.g. a BIOS that
+//! ignores the mouse) can't block the others. A `Sync` takes the same path,
+//! which puts it in order with the reports around it; the outbox decides
+//! when (and whether) it is acknowledged, see `delivery.rs`.
 //!
 //! Failsafes: everything is released when the target stops listening (USB
 //! reset, suspend, deconfiguration, power loss: [`set_listening`]), on link

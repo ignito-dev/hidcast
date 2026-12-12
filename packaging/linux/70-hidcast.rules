@@ -2,7 +2,7 @@
 #   sudo udevadm control --reload && sudo udevadm trigger
 #
 # 1. Let logged-in users talk to HIDCast receivers (vendor/management
-#    interface) and to UF2 / Nordic DFU bootloaders without root.
+#    interface) and to the Nordic Open DFU bootloader without root.
 SUBSYSTEM=="usb", ATTR{idVendor}=="1209", ATTR{idProduct}=="0001", TAG+="uaccess"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="1915", ATTRS{idProduct}=="521f", TAG+="uaccess"
 #

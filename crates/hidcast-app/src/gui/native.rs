@@ -12,9 +12,6 @@
 //!   a frame for it (rounded, with a shadow; glassy on macOS 26 and later)
 //!   behind the pill. macOS: the window is made borderless, without a shadow.
 //!   Windows: no border, no rounded corners and no shadow from the DWM.
-//! - How round the system makes a window's corners ([`window_corner_radius`]),
-//!   so the frame drawn round the window while in control follows them
-//!   instead of being cut off.
 //! - The Dock icon when run outside an .app bundle (`cargo run`).
 
 use gpui_kit::Window;

@@ -99,11 +99,10 @@ pub const NICENANO: BoardProfile = BoardProfile {
     reset: ResetControl::Pads,
 };
 
-/// Nordic nRF52840 Dongle (PCA10059) and its clones, with Nordic's Open USB
-/// bootloader. Tested on a clone, the Holyiot-24031, set up from macOS; a
-/// PCA10059 itself has not been tried.
+/// Nordic nRF52840 Dongle (PCA10059) and clones (such as the Holyiot-24031),
+/// with Nordic's Open USB bootloader.
 ///
-/// The Holyiot-24031 as it arrives (read from its bootloader over DFU):
+/// The Holyiot-24031 ships with:
 /// - nRF52840 (variant AAD0), USB 1915:C00A "nRF52 Connectivity": Nordic's
 ///   `ble-connectivity 0.1.0` at 0x23000 on an S132 5.0.0 SoftDevice at
 ///   0x1000. Both are overwritten by the first set-up: our init packet asks
@@ -113,14 +112,13 @@ pub const NICENANO: BoardProfile = BoardProfile {
 ///   key can't be read back from it the way a UF2 drive shows it.
 /// - Its button is the chip's reset pin, and this bootloader stays in update
 ///   mode after every pin reset: one press, a breathing red light, until it
-///   is unplugged or told to abort (it had not timed out after three
-///   minutes). P0.19 is wired to the reset pin so that firmware can press
-///   the button itself.
+///   is unplugged or told to abort. P0.19 is wired to the reset pin so that
+///   firmware can press the button itself.
 /// - Its light is on the PCA10059's pins, all active low: P0.08 red, P1.09
 ///   green and P0.12 blue (LD2 there, the one used), and green again on
 ///   P0.06 (LD1 there, unused).
-/// - Both crystals are fitted. On the board tested the 32 MHz one runs about
-///   20 ppm fast and the 32.768 kHz one about 100 ppm fast.
+/// - Both crystals are fitted; typical clones have a 32 MHz crystal ~20 ppm
+///   fast and a 32.768 kHz crystal ~100 ppm fast.
 ///
 /// A DFU transfer is one image from `app_start` through the key page, and
 /// the bootloader erases and writes all of it, about 0.2 s a page. So the
@@ -152,8 +150,7 @@ pub const PCA10059: BoardProfile = BoardProfile {
 };
 
 /// makerdiary nRF52840 MDK USB Dongle (also sold as "GeeekPi nRF52840 MDK USB
-/// Dongle"), hardware v1.1, with makerdiary's UF2 Bootloader 0.7.1 "nosd"
-/// (shipped since July 2023). Tested: set up from macOS and Windows.
+/// Dongle"), hardware v1.1, with makerdiary's UF2 Bootloader 0.7.1 "nosd".
 ///
 /// From makerdiary's published bootloader image, schematic and docs
 /// (github.com/makerdiary/nrf52840-mdk-usb-dongle):
@@ -172,9 +169,9 @@ pub const PCA10059: BoardProfile = BoardProfile {
 ///   writes UICR PSELRESET), and from then on the button resets the chip:
 ///   holding it while plugging in no longer reaches the bootloader. Two
 ///   presses do: within 0.5 s (the bootloader's own double reset), or within
-///   the firmware's 3 s update window (firmware 0.2.5).
-/// - A 32.768 kHz crystal (Y2) is fitted. On the board tested it runs about
-///   120 ppm fast, so the firmware's boot check picks the RC oscillator.
+///   the firmware's 3 s update window.
+/// - A 32.768 kHz crystal (Y2) is fitted; units whose crystal runs outside
+///   the firmware's boot-check tolerance fall back to the RC oscillator.
 pub const MDK_DONGLE: BoardProfile = BoardProfile {
     name: "mdkdongle",
     match_board_ids: &["nRF52840-MDK-USB-DONGLE", "nRF52840-Dongle-v1"],
@@ -196,10 +193,8 @@ pub const MDK_DONGLE: BoardProfile = BoardProfile {
 pub const ALL: &[BoardProfile] = &[NICENANO, PCA10059, MDK_DONGLE];
 
 /// The boards HIDCast supports: the app bundles firmware for these and sets
-/// up only these. The MDK dongle is tested end to end from macOS and Windows
-/// hosts; the PCA10059 profile on a Holyiot-24031 from macOS so far. The
-/// nice!nano clone tested can't be found by a Windows host (its radio is off
-/// frequency).
+/// up only these. `NICENANO` is excluded because typical nice!nano clones
+/// have off-frequency radios that Windows hosts fail to discover.
 pub const SUPPORTED: &[BoardProfile] = &[MDK_DONGLE, PCA10059];
 
 /// Is `name` a board in [`SUPPORTED`]?

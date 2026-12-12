@@ -4,9 +4,8 @@
 //! - [`driver`]: the sans-IO session driver. The platform owns Bluetooth and
 //!   a timer; the driver does the handshake, encryption, pacing, heartbeats,
 //!   reconnect backoff, and chord / typing / macro jobs.
-//! - [`pairing`]: the QR code + short code that share a receiver's current
-//!   key with a phone. Together they give that key to whoever has both,
-//!   until the receiver is given a new key.
+//! - [`pairing`]: QR code invites that share a receiver's current key with
+//!   another controller, until the receiver is given a new key.
 //! - [`target`]: the effective target OS and the
 //!   command layer's OS-aware chords.
 //! - [`typing`]: planning "type text" (line endings, unsupported characters,

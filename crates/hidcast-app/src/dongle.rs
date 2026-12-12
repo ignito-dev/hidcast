@@ -383,7 +383,6 @@ pub fn no_board_error(e: impl std::fmt::Display) -> anyhow::Error {
 mod tests {
     use super::*;
 
-    /// The drive a write goes to is looked at again right before the write:
     /// A board HIDCast knows but doesn't support reaches the window without
     /// a board name, so it gets "not supported" and nothing to write.
     #[test]
@@ -413,6 +412,7 @@ mod tests {
         }
     }
 
+    /// The drive a write goes to is looked at again right before the write:
     /// it must still be there, and still be the board the job is for.
     #[test]
     fn target_must_still_be_the_same_board() {

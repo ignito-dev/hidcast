@@ -3,8 +3,8 @@
 //! The cursor is frozen while grabbed with
 //! `CGAssociateMouseAndMouseCursorPosition(false)`.
 //!
-//! Needs **Input Monitoring** and **Accessibility** for the responsible app
-//! (the terminal when run from one, or the signed .app bundle).
+//! Needs **Accessibility** for the responsible app (the terminal when run
+//! from one, or the signed .app bundle).
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -172,7 +172,7 @@ fn device_modifier_mask(keycode: u16) -> Option<u64> {
     })
 }
 
-/// Status of the two permissions an active event tap needs.
+/// Status of the macOS input permissions checked for an active event tap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacPermissions {
     /// System Settings → Privacy & Security → Input Monitoring.

@@ -12,7 +12,7 @@
 # hidcast-<board>.bin (raw image, starts at the board's app base address
 # printed below), the ELF, hidcast-<board>.flavor ("dev" or "release", read
 # by `hidcast flash` to warn about dev images) and hidcast-<board>.version
-# (e.g. "0.1.0", embedded by the app). The host flasher wraps the .bin into
+# (from Cargo.toml, embedded by the app). The host flasher wraps the .bin into
 # UF2 / DFU packages and appends the key page.
 #
 # Only release builds are for receivers that get plugged into another
@@ -44,13 +44,13 @@ fi
 
 flavor="${FLAVOR:-dev}"
 case "${flavor}" in
-  # Dev: TEST_TYPE request, panic reboots into the UF2 bootloader, and the USB
+  # Dev: TEST_TYPE request, panic reboots into the board's bootloader, and the USB
   # ENTER_BOOTLOADER request works (so the target PC could reach the key page:
   # never deploy a dev build).
   dev) features="board-${board},test-mode,panic-bootloader,bootloader-anytime" ;;
   # Release: none of the above. The bootloader is reachable only over an
-  # authenticated BLE session (`hidcast flash --update` does that) or by two
-  # presses of the reset button.
+  # authenticated BLE session (`hidcast flash --update` does that) or via the
+  # reset button (two presses on UF2 boards, one on PCA10059).
   release) features="board-${board}" ;;
   *) echo "FLAVOR must be dev or release" >&2; exit 2 ;;
 esac

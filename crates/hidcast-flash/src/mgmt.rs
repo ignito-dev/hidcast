@@ -117,22 +117,22 @@ impl Receiver {
 
     /// Dev firmware only: one reading of the receiver's crystal-driven
     /// counter ([`request::GET_CLOCK_SAMPLE`]), see [`clock_error_ppm`].
-    /// Release firmware (and firmware that predates it) stalls it
+    /// Release firmware (and older firmware without this request) stalls it
     /// ([`Error::Refused`]).
     pub fn get_clock_sample(&self) -> Result<ClockSample> {
         let data = self.dev_in("GET_CLOCK_SAMPLE", request::GET_CLOCK_SAMPLE, CLOCK_SAMPLE_MAX_LEN)?;
         ClockSample::decode(&data).map_err(|e| Error::BadDeviceInfo(format!("clock sample: {e} ({} bytes)", data.len())))
     }
 
-    /// The receiver's Bluetooth link ([`request::GET_LINK`]). Firmware
-    /// before 0.2.11 stalls it ([`Error::Refused`]).
+    /// The receiver's Bluetooth link ([`request::GET_LINK`]). Receivers
+    /// without `GET_LINK` support stall it ([`Error::Refused`]).
     pub fn get_link(&self) -> Result<LinkState> {
         let data = self.dev_in("GET_LINK", request::GET_LINK, LINK_STATE_LEN)?;
         LinkState::decode(&data).ok_or_else(|| Error::BadDeviceInfo(format!("link state: {data:02x?}")))
     }
 
-    /// A vendor IN request that not every firmware answers (dev firmware
-    /// only, or a later version): a stall is [`Error::Refused`].
+    /// A vendor IN request that not every firmware supports (dev-only or
+    /// optional requests): a stall is [`Error::Refused`].
     fn dev_in(&self, op: &'static str, req: u8, max_len: usize) -> Result<Vec<u8>> {
         let r = self
             .interface
@@ -167,7 +167,8 @@ impl Receiver {
     }
 }
 
-/// Decode a `GET_INFO` reply (older firmware without `flavor` included).
+/// Decode a `GET_INFO` reply, accepting older firmware that omits trailing
+/// optional fields.
 pub fn decode_device_info(data: &[u8]) -> Result<DeviceInfo> {
     DeviceInfo::decode(data).map_err(|e| Error::BadDeviceInfo(format!("{e} ({} bytes)", data.len())))
 }

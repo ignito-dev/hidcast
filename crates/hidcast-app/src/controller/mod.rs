@@ -3,16 +3,14 @@
 //!
 //! No UI toolkit, audio, clipboard or OS-specific code lives here: the
 //! capture backend, permission checks, session watcher, radio and receiver
-//! list are injected ([`Deps`]), so this module can later move into a
-//! shared core crate.
+//! list are injected ([`Deps`]).
 //!
 //! Threads:
 //! - a tokio runtime (owned by [`ControllerHandle`]) runs the controller task
 //!   and the link actor;
 //! - a "pump" thread owns the [`CaptureBackend`], drains the router's
-//!   outputs and forwards input to the link without ever blocking (the same
-//!   hot path as the original CLI), ticks the router every 50 ms, and tells
-//!   the controller about grab/release/commands.
+//!   outputs and forwards input to the link without ever blocking, ticks the
+//!   router every 50 ms, and tells the controller about grab/release/commands.
 //!
 //! Front-ends read one [`UiState`] snapshot (a `watch` channel) and send
 //! [`UiCommand`]s.
@@ -147,9 +145,9 @@ pub struct PairingView {
     /// the phone could not connect after the scan otherwise.
     pub link_paused: bool,
     /// A controller that holds the key connected to the receiver while the
-    /// dialog was open: the phone. Only a receiver plugged into this
-    /// computer can tell (USB `GET_LINK`, firmware 0.2.11 and later); for
-    /// any other it stays `false`.
+    /// dialog was open: the phone. Reported only when the receiver is
+    /// plugged into this computer and implements USB `GET_LINK`; otherwise
+    /// stays `false`.
     pub connected: bool,
 }
 
@@ -488,9 +486,9 @@ pub struct UiState {
     /// Target lock LEDs ([`hidcast_proto::hid::led`] bits), once reported.
     pub leds: Option<u8>,
     pub usb: Option<DeviceStatus>,
-    /// The receiver can wake the target from sleep: the target allows it
-    /// (USB remote wake-up), and the firmware does it (0.2.9 and later).
-    /// From the current session; `false` until reported.
+    /// The receiver can wake the target from sleep: the target allows USB
+    /// remote wake-up and the firmware supports wake-up. From the current
+    /// session; `false` until reported.
     pub can_wake: bool,
     /// The receiver's guess at the target PC's OS, from the current session
     /// (`None` until reported, and after a disconnect).
@@ -516,7 +514,6 @@ pub struct UiState {
     pub hotkey_text: String,
     /// "double-tap Right ⌥".
     pub hotkey_short: String,
-    /// "hold both Shift keys 3 s".
     /// The grab toggle as keycaps (see [`copy::hotkey_caps`]).
     pub hotkey_caps: copy::HotkeyCaps,
     /// The link actor gave up (fatal rejection); a new selection restarts it.

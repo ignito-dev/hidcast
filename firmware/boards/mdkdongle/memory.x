@@ -1,5 +1,5 @@
-/* makerdiary nRF52840 MDK USB Dongle with makerdiary's UF2 Bootloader 0.7.1
- * "nosd" (factory since July 2023; MBR at 0x0, no SoftDevice).
+/* makerdiary nRF52840 MDK USB Dongle with makerdiary's "nosd" UF2 bootloader
+ * (MBR at 0x0, no SoftDevice).
  *
  *   0x00000000 MBR
  *   0x00001000 application            <- FLASH below
@@ -11,8 +11,9 @@
  *
  * Must match hidcast_proto::board::MDK_DONGLE (checked by build.rs).
  *
- * RAM starts at +8: the MBR keeps its IRQ-forward address in the first word
- * of RAM.
+ * RAM starts at +0x10: 0x20000000..0x20000008 is reserved for the MBR's
+ * IRQ-forward address, and 0x20000008..0x20000010 holds the update window
+ * mark (src/board.rs).
  */
 MEMORY
 {

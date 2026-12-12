@@ -1,9 +1,9 @@
 //! HIDCast receiver firmware: USB composite HID device driven over BLE.
 //!
-//! Boot path on the nice!nano: MBR -> Adafruit UF2 bootloader -> (S140 left
-//! in place but disabled; it forwards IRQs) -> this image at 0x26000.
-//! cortex-m-rt's `set-vtor` points VTOR at our own vector table, so
-//! interrupts no longer go through the MBR/SoftDevice forwarding.
+//! Boot path: MBR -> board bootloader -> this image (at `app_start` in
+//! `boards/<board>/memory.x`; on nice!nano an unused S140 remains in place
+//! below 0x26000). `cortex-m-rt`'s `set-vtor` points VTOR at our own vector
+//! table, so interrupts bypass MBR/SoftDevice forwarding.
 
 #![no_std]
 #![no_main]

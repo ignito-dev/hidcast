@@ -48,9 +48,9 @@
 //! A Mac and an iPhone or iPad read strings the same way: the 2-byte header,
 //! then the whole descriptor. QMK tells them apart by a request that is
 //! *missing*: in its captures a Mac follows up with one 255-byte read, and
-//! iOS doesn't. That is the one place this port departs from QMK. A Mac on
-//! macOS 27 matched the iOS pattern and stayed there, with two different
-//! dongles, so the missing read no longer means iOS.
+//! iOS doesn't. That is the one place this port departs from QMK: recent
+//! macOS versions (observed on macOS 27) match the iOS pattern without the
+//! trailing 255-byte read, so the missing read no longer means iOS.
 //!
 //! Until a capture shows a request that only one of the two sends, every
 //! Apple host is reported as [`TargetOs::MacOs`], the likelier target of
@@ -428,8 +428,7 @@ mod tests {
 
     /// Fixtures: string-descriptor wLength sequences shaped like QMK's
     /// rules and test vectors (QMK's comments: Linux sends three 0xFF; iOS
-    /// lacks the final 0xFF that older macOS sends). Replace with captured
-    /// fingerprints as they come in.
+    /// lacks the final 0xFF that older macOS sends).
     fn strings(fp: &mut OsFingerprint, lens: &[u16]) -> TargetOs {
         let setups: std::vec::Vec<_> =
             lens.iter().enumerate().map(|(i, &l)| string(if i == 0 { 0 } else { (i % 3) as u8 + 1 }, l)).collect();

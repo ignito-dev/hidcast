@@ -1,10 +1,6 @@
-//! Review of f0323d0, finding D1 (desktop half): a key tap or a click whose
-//! press and release both reach the link before the press was sent is
-//! collapsed into its release, so the target never sees the press.
-//!
-//! These tests assert the CORRECT behaviour (every press and every release
-//! reaches the receiver once, in order), so they fail while the finding
-//! stands.
+//! Invariants for key tap and mouse click delivery on the desktop link:
+//! every press and release must reach the receiver once, in order, even when
+//! both edges arrive before the press is transmitted.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -64,12 +60,9 @@ fn button_transitions(msgs: &[HostMsg]) -> Vec<u8> {
     out
 }
 
-/// The review's acceptance check: hold back Bluetooth writes, submit a
-/// complete tap, a click and two repeated taps, then drain.
-///
-/// Both write slots are occupied first (two frames, 50 ms each), then every
-/// event is submitted 1 ms apart so the actor handles each command on its
-/// own: what collapses here is the `Desired` snapshot waiting for a slot.
+/// With both write slots busy (50 ms latency), a complete tap, a click, and
+/// repeated taps submitted 1 ms apart must all queue and reach the target
+/// once each, in order.
 #[tokio::test(start_paused = true)]
 async fn held_back_writes_keep_every_press_and_release() {
     let rx = MockReceiver::new(ID, PSK);
@@ -117,11 +110,9 @@ async fn held_back_writes_keep_every_press_and_release() {
     assert_eq!(button_transitions(&msgs), vec![button::LEFT, 0], "the click must reach the target");
 }
 
-/// No backlog at all: the link is idle with both write slots free. A press
-/// and its release are submitted back to back (what the macOS backend does
-/// for Caps Lock, `backend/macos.rs:353`), so both commands sit in the
-/// channel when the actor wakes and its `try_recv` drain (`link.rs:813`)
-/// applies both before anything is sent.
+/// On an idle link with both write slots free, a press and release submitted
+/// back to back (e.g. macOS Caps Lock) are drained together by the actor and
+/// must both be sent in order.
 #[tokio::test(start_paused = true)]
 async fn back_to_back_tap_on_an_idle_link_reaches_the_target() {
     let rx = MockReceiver::new(ID, PSK);
@@ -158,8 +149,8 @@ async fn back_to_back_click_on_an_idle_link_reaches_the_target() {
     assert_eq!(button_transitions(&rx.received()), vec![button::LEFT, 0]);
 }
 
-/// Same, for a media key (Consumer page) and a System Control key: both use
-/// the same "latest value" slot as the keyboard snapshot.
+/// Back-to-back press and release of a media key (Consumer page) and a
+/// System Control key on an idle link must both reach the target in order.
 #[tokio::test(start_paused = true)]
 async fn back_to_back_media_key_tap_on_an_idle_link_reaches_the_target() {
     let rx = MockReceiver::new(ID, PSK);
@@ -197,7 +188,7 @@ async fn taps_through_router_and_pump_thread(n: usize, hold: Duration) -> (usize
     active(&mut ev).await;
     rx.clear_log();
 
-    // hidcast-app's pump thread (controller/mod.rs:792-800).
+    // Mirrors hidcast-app's pump thread.
     let l = link.clone();
     let pump = std::thread::spawn(move || {
         for o in outputs {
@@ -265,9 +256,8 @@ async fn caps_lock_style_taps_through_router_and_pump_thread() {
     assert_eq!((presses, clicks), (N, N), "presses lost on an idle link");
 }
 
-/// Control (passes at f0323d0): the same harness with each key and button
-/// held for 20 ms delivers everything, so the losses above come from the
-/// press/release spacing, not from the harness.
+/// Baseline: the same router and pump-thread harness with each key and
+/// button held for 20 ms delivers every press and click.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_held_taps_through_router_and_pump_thread() {
     const N: usize = 50;
@@ -275,8 +265,8 @@ async fn control_held_taps_through_router_and_pump_thread() {
     assert_eq!(got, (N, N));
 }
 
-/// Measurement only (`--ignored --nocapture`): how long a press must be held
-/// on an idle, zero-latency link before it survives.
+/// Diagnostic (`--ignored --nocapture`): exercises taps across hold
+/// durations on an idle, zero-latency link and prints delivery counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "measurement, prints a table"]
 async fn measure_hold_time_needed_on_an_idle_link() {

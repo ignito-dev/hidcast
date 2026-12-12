@@ -1,6 +1,5 @@
-//! Small adapters over `hidcast-capture` that the Router doesn't (yet)
-//! expose directly. Kept in one file so a Router API change is a one-file
-//! fix.
+//! Small adapters over `hidcast-capture` for operations not exposed
+//! directly on `Router`, kept in one file.
 
 use std::time::{Duration, Instant};
 
@@ -11,8 +10,6 @@ use hidcast_capture::{FinalKey, HidKey, HotkeyConfig, Mode, OsKey, RawEvent, Rel
 /// synthetic hotkey: a double tap (or the chord) on [`OsKey::Hid`] codes,
 /// which never reach the OS. Returns whether the router is now grabbing (or
 /// waiting to, on Linux).
-///
-/// TODO(Track M): replace with `Router::engage()` if/when it exists.
 pub fn engage(router: &Router, hotkey: &HotkeyConfig) -> bool {
     if router.mode() != Mode::Released {
         return true;

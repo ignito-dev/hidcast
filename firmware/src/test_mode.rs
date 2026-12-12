@@ -1,4 +1,4 @@
-//! Bring-up test mode (feature `test-mode`): on the vendor TEST_TYPE request
+//! Test mode (feature `test-mode`): on the vendor TEST_TYPE request
 //! the receiver types "HIDCast OK" + Enter, and with wValue=1 also moves the
 //! mouse in a small square. Goes through the normal `HID_CMDS` path, the one
 //! the BLE session uses, so it exercises the same queues and writers without

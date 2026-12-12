@@ -45,7 +45,7 @@ pub fn parse_override(s: &str) -> Option<Option<TargetOs>> {
     }
 }
 
-/// Short OS name ("Windows", "macOS", "Linux", "iOS", "BIOS/UEFI").
+/// Short OS name ("Windows", "macOS", "Linux", "iPadOS/iOS", "BIOS/UEFI", "Unknown").
 pub fn os_name(os: TargetOs) -> &'static str {
     match os {
         TargetOs::Unknown => "Unknown",

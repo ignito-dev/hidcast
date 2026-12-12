@@ -413,8 +413,7 @@ fn a_key_down_is_never_repeated() {
     assert!(wire.windows(2).all(|w| w[0] != w[1] || w[0] == UP), "{wire:?}");
 }
 
-/// No `Sync` waiting, no repeats: live input looks on the wire as it always
-/// did.
+/// Without a waiting `Sync`, no extra repeats are sent during live input.
 #[test]
 fn reports_are_only_repeated_for_a_waiting_sync() {
     let mut s = Sim::all();
@@ -495,9 +494,9 @@ fn syncs_are_answered_in_order() {
 
 // ------------------------------------------------------- a stuck keyboard
 
-/// The acceptance case: the target stops reading the keyboard between a key
-/// press and its release. The release sits in the endpoint, the key stays
-/// down on the target, and the job must not be told it worked.
+/// When the target stops reading the keyboard between a key press and its
+/// release, the release sits in the endpoint and the key stays down on the
+/// target, so the Sync must not be acknowledged.
 #[test]
 fn no_ack_when_the_target_stops_reading_between_press_and_release() {
     let mut s = Sim::all();

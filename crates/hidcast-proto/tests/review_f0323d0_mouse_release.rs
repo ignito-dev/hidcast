@@ -1,20 +1,17 @@
-//! Review f0323d0: an emergency release could leave a boot-protocol drag
-//! running.
+//! Boot-protocol mouse drags must stop immediately on any release-all.
 //!
-//! A legal mouse report can carry a move of 32767 counts, which boot protocol
-//! has to send as 259 reports of at most 127. `mouse_writer` used to take the
-//! whole move out of the queue and send those reports from a local variable,
-//! where no release-all could reach: after a link loss, the watchdog, a USB
-//! suspend or the host's own ReleaseAll the pointer kept dragging, button
-//! down, until the move was through.
+//! A single wire mouse report can carry up to 32767 counts, which boot
+//! protocol splits into up to 259 USB reports of at most 127 counts each.
+//! The writer pops one USB report at a time (`MouseQueue::pop_chunk` via
+//! `Outbox::mouse_next`) so the remainder of the move stays in the queue,
+//! where `release_all` drops it. The single chunk the writer holds while
+//! waiting for the endpoint is also invalidated by the release
+//! (`Outbox::current`), ensuring that the next report on the wire is the
+//! all-released report rather than a continuing drag.
 //!
-//! Now the writer takes one USB report at a time (`MouseQueue::pop_chunk`,
-//! through `Outbox::mouse_next`) and the rest of the move stays in the queue,
-//! where `release_all` drops it. The one report the writer holds while it
-//! waits for the endpoint is voided by the release as well
-//! (`Outbox::current`), so the next report on the wire is the all-released
-//! one. These tests run that production code; only the endpoint write itself
-//! (`firmware/src/usb/hid.rs::write_report`) cannot build on the host.
+//! These tests exercise the production `Outbox` and `MouseQueue` logic; only
+//! the USB endpoint write itself (`firmware/src/usb/hid.rs::write_report`)
+//! is omitted on the host.
 
 // report.rs uses the firmware's `test-mode` feature in a cfg_attr.
 #![allow(unexpected_cfgs)]
@@ -52,8 +49,8 @@ fn write_next(q: &mut MouseQueue, proto: Protocol) -> Option<(u8, i16)> {
     })
 }
 
-/// The review's numbers: a full-scale move is legal on the wire, is also
-/// reachable by the queue's own merging, and takes 259 boot reports.
+/// A full-scale move (either from one wire message or merged in the queue)
+/// splits into 259 boot-protocol reports.
 #[test]
 fn full_scale_drag_spans_259_boot_reports() {
     // One wire message.
@@ -79,16 +76,16 @@ fn full_scale_drag_spans_259_boot_reports() {
     assert_eq!(q.len(), 1, "327 moves collapsed into one queue entry");
     assert_eq!(write_next(&mut q, Protocol::Report), Some((LEFT, 32700)));
 
-    // Report protocol carries the same move in one report: the queue is
-    // empty right away, so this finding is specific to boot protocol.
+    // Report protocol carries the same move in one report, so the queue
+    // empties immediately.
     let mut q = MouseQueue::new();
     q.push(drag(i16::MAX));
     assert_eq!(write_next(&mut q, Protocol::Report), Some((LEFT, i16::MAX)));
     assert!(q.is_empty());
 }
 
-/// The review's acceptance check: interrupt a multi-report drag after its
-/// first USB write; the next report must release the button.
+/// Interrupting a multi-report boot-protocol drag after its first USB write
+/// must make the next report release the button.
 #[test]
 fn release_after_first_write_releases_the_button() {
     let mut q = MouseQueue::new();
@@ -149,9 +146,9 @@ fn every_release_stops_a_drag_at_the_report_in_hand() {
     }
 }
 
-/// Chunking in the queue keeps what the writer's own loop guaranteed: wheel
-/// and pan go out once, with the first report, and a button change queued
-/// behind a long move goes out after all of it.
+/// Queue chunking emits wheel and pan once on the first report, and delivers
+/// a button change queued behind a long move only after all chunks of that
+/// move.
 #[test]
 fn chunks_keep_wheel_on_the_first_report_and_buttons_in_order() {
     let mut q = MouseQueue::new();

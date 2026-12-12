@@ -76,10 +76,10 @@ pub const WIN_ALTGR_FAKE_LCTRL: u16 = 0x021D;
 /// The [`OsKey::Win`] code of a key from Windows' low-level keyboard hook:
 /// its scancode, plus `0xE000` when the hook flags the key as extended.
 ///
-/// The hook flags Right Shift as extended, although its scancode (0x36) has
-/// no E0 prefix. Taken as it comes, that is `0xE036`, which is no key: Right
-/// Shift then reached neither the target nor the both-Shifts
-/// release. So the flag is dropped for that scancode.
+/// The hook flags Right Shift as extended even though its scancode (`0x36`)
+/// has no `0xE0` prefix; `0xE036` is unmapped and would drop Right Shift from
+/// both target forwarding and the both-Shifts release, so the extended flag
+/// is cleared for that scancode.
 pub fn win_ll_code(scan: u8, extended: bool) -> u16 {
     const RIGHT_SHIFT: u8 = 0x36;
     let extended = extended && scan != RIGHT_SHIFT;

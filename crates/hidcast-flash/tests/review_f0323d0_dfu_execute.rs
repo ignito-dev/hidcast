@@ -1,9 +1,10 @@
-//! Review f0323d0, finding F5: an explicit negative response to the final
-//! Execute must fail the flash, and so must any other reply that is not a
-//! success. Only a reply that never comes is taken for the bootloader
-//! resetting, and then the result says the activation is unconfirmed. The
-//! mock here is a copy of the in-crate one (private to `dfu::tests`), with
-//! a switch for how it answers one Execute.
+//! Final `Execute` response handling in Nordic DFU: an explicit negative
+//! response or any non-success reply must fail the flash. Only a missing
+//! reply (timeout or dropped link) is treated as the bootloader resetting,
+//! and returns `Activation::Unconfirmed`.
+//!
+//! Uses a local mock bootloader with configurable responses for a chosen
+//! `Execute` step.
 
 use std::io::{ErrorKind, Read, Write};
 
@@ -203,7 +204,7 @@ fn control_transfer_without_rejection_succeeds() {
     assert!(matches!(steps.last(), Some(DfuProgress::Done)));
 }
 
-/// Control: the same rejection on an earlier Execute is reported today.
+/// A rejection on any Execute before the final one must return an error.
 #[test]
 fn control_rejected_earlier_execute_is_an_error() {
     let (r, _, _) = run(Some((LAST_EXECUTE - 1, Answer::Reject)));
@@ -211,7 +212,7 @@ fn control_rejected_earlier_execute_is_an_error() {
     assert!(e.contains("Execute failed") && e.contains("verification failed"), "{e}");
 }
 
-/// F5: the bootloader explicitly refuses to activate the image.
+/// An explicit rejection on the final Execute must fail the flash.
 #[test]
 fn rejected_final_execute_is_an_error() {
     let (r, steps, executes) = run(Some((LAST_EXECUTE, Answer::Reject)));

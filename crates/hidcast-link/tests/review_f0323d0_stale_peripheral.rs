@@ -1,20 +1,10 @@
-//! Review of f0323d0, finding M3 (desktop half): after the receiver changes
-//! its Bluetooth address (every boot and every 15 minutes of advertising,
-//! `firmware/src/ble.rs:265` and `:298`), the link kept connecting to the
-//! cached, now dead, peripheral.
+//! Invariants for peripheral caching and rescanning when a receiver changes
+//! its Bluetooth address (at every boot and periodically while advertising).
 //!
-//! What is under test is the code the app runs: the link actor, and
-//! [`CachingConnector`], which is `BleConnector` with btleplug swapped for
-//! [`MockAir`] (the connector's scan / open / abandon calls, answered by a
-//! [`MockReceiver`] behind an address that changes). Only the btleplug calls
-//! themselves need hardware.
-//!
-//! Two things had to hold together for the bug: the link's own
-//! `connect_timeout` dropped the connect future, so the connector's cleanup
-//! after a failed open never ran; and the link didn't tell the connector
-//! about a connect it had given up on. The first group of tests covers the
-//! connector, the last test the link with a connector that has no time limit
-//! of its own.
+//! Exercises the link actor with [`CachingConnector`] over [`MockAir`] (the
+//! same policy `BleConnector` uses over btleplug), plus a connector without
+//! its own connect timeout to verify the link calls
+//! [`Connector::session_failed`] when `connect_timeout` expires.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};

@@ -111,10 +111,10 @@ fn pending_grab_gives_up_after_its_time_limit() {
     assert!(out().is_empty());
 }
 
-/// A key whose release the router never sees used to keep every later
-/// engage in `PendingGrab` for good. Now each attempt ends after the time
-/// limit, and the backend releases the keys of a device that went away,
-/// which is what heals it.
+/// A key whose release never arrives must not park the router in
+/// `PendingGrab` permanently: each attempt times out after the configured
+/// limit, and once the backend emits the release for a vanished device the
+/// next attempt grabs normally.
 #[test]
 fn a_key_up_that_never_arrives_does_not_park_the_router() {
     let (r, out) = linux_router();
@@ -126,7 +126,7 @@ fn a_key_up_that_never_arrives_does_not_park_the_router() {
     assert!(!r.wants_grab());
     assert!(out().is_empty());
 
-    // The hotkey again cancels, as before.
+    // Pressing the hotkey again cancels the pending grab.
     hotkey(&r, now);
     assert_eq!(r.mode(), Mode::Released);
     assert_eq!(out(), vec![Output::Released(ReleaseReason::PendingCancelled)]);
@@ -139,8 +139,8 @@ fn a_key_up_that_never_arrives_does_not_park_the_router() {
     assert_eq!(r.mode(), Mode::Released);
     assert_eq!(out(), vec![Output::Released(ReleaseReason::PendingTimeout)]);
 
-    // The backend noticed that the keyboard is gone and released its key
-    // (`Held::release_all` in `backend/linux.rs`): the next attempt grabs.
+    // Once the backend releases the vanished device's key
+    // (`Held::release_all` in `backend/linux.rs`), the next attempt grabs.
     assert_eq!(r.handle_at(key(KEY_A, false), now), Verdict::Pass);
     hotkey(&r, now);
     assert_eq!(r.mode(), Mode::Grabbed);

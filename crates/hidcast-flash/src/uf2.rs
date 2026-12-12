@@ -20,8 +20,8 @@ pub const FLAG_MD5_PRESENT: u32 = 0x0000_4000;
 pub const FLAG_EXTENSION_TAGS: u32 = 0x0000_8000;
 
 /// Family ID the nice!nano's bootloader stamps on its own `CURRENT.UF2`
-/// (USB VID:PID 239A:00B3 as a u32). Observed on the test board; the
-/// bootloader also accepts the generic [`hidcast_proto::board::UF2_FAMILY_NRF52840`].
+/// (USB VID:PID 239A:00B3 as a u32). The bootloader also accepts the
+/// generic [`hidcast_proto::board::UF2_FAMILY_NRF52840`].
 pub const FAMILY_NICENANO_BOARD: u32 = 0x239A_00B3;
 
 /// One decoded UF2 block.
@@ -229,7 +229,7 @@ mod tests {
         assert!(read(&uf2).is_err());
     }
 
-    /// Parse the real `CURRENT.UF2` dumped from the test board's bootloader
+    /// Parse a real `CURRENT.UF2` dumped from a nice!nano bootloader
     /// (read-only copy). Skipped if the file isn't present.
     #[test]
     fn parses_real_current_uf2_dump() {

@@ -41,7 +41,7 @@ struct State {
     session_failures: u32,
     target_os: Option<TargetOs>,
     /// `DeviceMsg::Features` bits announced when a session becomes active
-    /// (`None`: firmware before 0.2.8, which announces nothing).
+    /// (`None`: a receiver that announces no features).
     features: Option<u8>,
 }
 
@@ -119,16 +119,15 @@ impl MockReceiver {
         s.device.reset();
     }
 
-    /// Behave like firmware 0.2.8 and later: announce these
-    /// `DeviceMsg::Features` bits when a session becomes active (`None`:
-    /// like older firmware, announce nothing).
+    /// Announce these `DeviceMsg::Features` bits when a session becomes active
+    /// (`None`: announce no features).
     pub fn set_features(&self, features: Option<u8>) {
         self.st().features = features;
     }
 
-    /// Behave like firmware with OS detection: report `os` right after each
-    /// session becomes active, and now if one is (`None`: like older
-    /// firmware, never report). Sends only on a change, like the receiver.
+    /// Report `os` right after each session becomes active, and immediately if
+    /// a session is already active (`None`: do not report target OS). Sends
+    /// only on a change, like a real receiver.
     pub fn set_target_os(&self, os: Option<TargetOs>) {
         let changed = {
             let mut s = self.st();

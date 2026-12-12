@@ -210,8 +210,7 @@ pub fn start(
         }
     }
     let builder = sdc::Builder::new().map_err(fail(0x90))?;
-    // No central_count(): the peripheral-only SDC library rejects that config
-    // type outright (verified on hardware: step 0x91 failed).
+    // Do not call central_count(): the peripheral-only SDC library rejects it.
     let builder = builder.peripheral_count(1).map_err(fail(0x92))?;
     let builder = builder.support_adv().support_peripheral().support_dle_peripheral().support_le_2m_phy();
     let builder = builder.support_phy_update_peripheral();
@@ -236,9 +235,9 @@ pub fn start(
     Ok(())
 }
 
-/// Bring-up diagnostics: how far BLE start-up got (logged periodically in `usb-log` builds).
+/// Start-up diagnostics: how far BLE start-up got (logged periodically in `usb-log` builds).
 /// 1 mpsl ok, 2 sdc built, 3 task started, 4 gatt ok, 5 advertise called, 6 advertising,
-/// 7 connected; 0x8x = failure at that step.
+/// 7 connected; 0x8x / 0x9x = failure at that step.
 pub static STAGE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 pub fn stage(v: u8) {
     STAGE.store(v, core::sync::atomic::Ordering::Relaxed);

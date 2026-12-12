@@ -168,8 +168,8 @@ impl FlashImage {
     }
 
     /// Build flavor from the marker the firmware embeds
-    /// ([`hidcast_proto::usb::FLAVOR_MARKER`]); `None` for images built
-    /// before the marker existed (or that aren't HIDCast firmware).
+    /// ([`hidcast_proto::usb::FLAVOR_MARKER`]); `None` for images that omit
+    /// the marker (or aren't HIDCast firmware).
     pub fn flavor(&self) -> Option<Flavor> {
         self.segments.values().find_map(|d| Flavor::from_image_bytes(d))
     }

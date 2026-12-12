@@ -206,8 +206,8 @@ pub enum Event {
     /// The receiver's guess at the target's OS.
     TargetOs(TargetOs),
     /// Whether the receiver can wake the target from sleep
-    /// ([`DeviceMsg::CanWake`]; [`Driver::wake`]). Firmware before 0.2.9
-    /// never sends it: no event in a session means it can't.
+    /// ([`DeviceMsg::CanWake`]; [`Driver::wake`]). Receivers that do not
+    /// announce wake support send no event, which means wake is unavailable.
     CanWake(bool),
     /// `done` of `total` (macro steps, or characters for typing).
     JobProgress { job: JobId, done: u32, total: u32 },
@@ -275,11 +275,11 @@ pub struct Driver {
     controlling: bool,
     /// What the receiver was last told about that, in this session.
     controlling_told: Option<bool>,
-    /// [`feature`] bits the receiver announced in this session (0: older
-    /// firmware, which must not be sent the newer messages).
+    /// [`feature`] bits the receiver announced in this session (0 means no
+    /// optional feature messages are supported).
     features: u8,
-    /// The receiver said it can wake the target, in this session (firmware
-    /// 0.2.9 and later; older firmware can't decode `Wake`).
+    /// The receiver announced wake support in this session; `Wake` is only
+    /// sent when this is true.
     can_wake: bool,
     /// A `Wake` is to be sent.
     wake: bool,
@@ -729,8 +729,8 @@ impl Driver {
 
     /// Say whether the user is controlling the target from this device, so
     /// the receiver's light can show it (blue instead of green). Kept
-    /// across reconnects, and only passed on to firmware that understands
-    /// it (0.2.8 and later).
+    /// across reconnects, and only sent to receivers that announce
+    /// `feature::CONTROLLING`.
     pub fn set_controlling(&mut self, on: bool) {
         self.controlling = on;
     }

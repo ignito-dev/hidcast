@@ -5,13 +5,12 @@
 //! continuously and each consumer takes whole bytes off `VALUE`.
 //!
 //! Two consumers share it:
-//! - the SDC's `rand_poll` callback. Per `sdc_soc.h` it "will be executed in
-//!   the same context as `mpsl_low_priority_process`", and nrf-mpsl 0.4 calls
-//!   that only from `MultiprotocolServiceLayer::run()` (our MPSL task, thread
-//!   mode); the EGU0_SWI0 handler just wakes that task. nrf-sdc 0.4 registers
-//!   only `rand_poll` (the old ISR-context `rand_prio_*_get` callbacks were
-//!   removed from the SDC), and HCI commands run in the calling task. So
-//!   today it never runs in interrupt context;
+//! - the SDC's `rand_poll` callback. Per `sdc_soc.h` it runs in the same
+//!   context as `mpsl_low_priority_process`, which `nrf-mpsl` invokes from
+//!   `MultiprotocolServiceLayer::run()` (our MPSL task, thread mode; the
+//!   EGU0_SWI0 handler only wakes that task). `nrf-sdc` registers only
+//!   `rand_poll`, and HCI commands run in the calling task, so it does not
+//!   run in interrupt context;
 //! - the BLE session task drawing handshake nonces, salts and addresses, also
 //!   in thread mode, yielding only *between* bytes.
 //!

@@ -1,5 +1,5 @@
-//! Command-line interface. `main.rs` only parses and dispatches here so the
-//! same operations can later back the GUI.
+//! Command-line interface. `main.rs` parses arguments and dispatches CLI
+//! subcommands here.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
