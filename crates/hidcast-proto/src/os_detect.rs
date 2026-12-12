@@ -1,4 +1,4 @@
-//! Target OS detection from USB enumeration (PLAN.md §6a).
+//! Target OS detection from USB enumeration.
 //!
 //! The receiver can't ask the target PC what it runs, but every OS's USB
 //! stack enumerates a device a little differently. The firmware feeds every

@@ -1,4 +1,4 @@
-//! The target computer's OS (PLAN.md §6a) as a controller uses it: the
+//! The target computer's OS as a controller uses it: the
 //! effective OS (the user's per-receiver override, else what the receiver
 //! detected) and the command layer's OS-aware chords. Pure functions, shared by the desktop app and the phone.
 

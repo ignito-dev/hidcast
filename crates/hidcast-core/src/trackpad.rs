@@ -1,4 +1,4 @@
-//! A touch screen used as a trackpad (IOS_PLAN.md §3, Control).
+//! A touch screen used as a trackpad.
 //!
 //! The platform hands over raw touches (an id, a phase, a position in
 //! points, a millisecond clock); [`Trackpad`] turns them into mouse input

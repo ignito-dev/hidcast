@@ -4,7 +4,7 @@
 //! sends [`UiCommand`](crate::controller::UiCommand)s. Sound, the clipboard
 //! and the overlay window live here; all state logic lives in the controller.
 //!
-//! No tray icon and no hidden mode (PLAN.md §5c): closing the window quits
+//! No tray icon and no hidden mode: closing the window quits
 //! and releases everything.
 
 mod app;

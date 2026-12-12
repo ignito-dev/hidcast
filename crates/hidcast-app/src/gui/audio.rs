@@ -1,4 +1,4 @@
-//! Audio cues (PLAN.md §5c): rising tone on capture, falling on release, a
+//! Audio cues: rising tone on capture, falling on release, a
 //! distinct warning on auto-release. Generated sine tones played through
 //! rodio on a dedicated thread, so the UI never waits on the audio device.
 
