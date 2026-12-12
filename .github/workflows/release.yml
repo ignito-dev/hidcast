@@ -28,6 +28,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: thumbv7em-none-eabihf
@@ -59,6 +61,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/download-artifact@v7
@@ -100,17 +104,10 @@ jobs:
             target: x86_64-apple-darwin
     outputs:
       notarized: ${{ steps.sign.outputs.notarized }}
-    env:
-      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
-      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-      NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
-      NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
-      NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -125,6 +122,15 @@ jobs:
         run: echo "VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_ENV"
       - name: Signing identity (only with secrets)
         id: sign
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [[ -z "$MACOS_CERT_P12" ]]; then
             echo "No MACOS_CERT_P12 secret: the app is signed ad-hoc."
@@ -150,6 +156,7 @@ jobs:
             umask 077
             printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
             echo "NOTARY_KEY=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
+            echo "NOTARY_KEY_ID=$NOTARY_KEY_ID" >> "$GITHUB_ENV"
             echo "NOTARY_ISSUER=$NOTARY_ISSUER_ID" >> "$GITHUB_ENV"
             echo "NOTARIZED=1" >> "$GITHUB_ENV"
           elif [[ -n "$APPLE_ID" ]]; then
@@ -194,6 +201,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: System deps (BlueZ D-Bus, audio, GUI)
         run: |
@@ -246,6 +255,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v7
         with:
           path: artifacts
@@ -289,14 +300,17 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ inputs.tap_version }}
-      TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Cask from the release checksums
         env:
           GH_TOKEN: ${{ github.token }}
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
         run: |
           [[ -n "$TAP_TOKEN" ]] || { echo "TAP_TOKEN secret is not set"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]] || { echo "invalid version: $VERSION"; exit 1; }
           gh release download "v$VERSION" -p SHA256SUMS.txt
           arm="$(awk '/macos-arm64\.dmg/ {print $1}' SHA256SUMS.txt)"
           intel="$(awk '/macos-x86_64\.dmg/ {print $1}' SHA256SUMS.txt)"
@@ -309,8 +323,10 @@ jobs:
       - name: Pull request against the tap
         env:
           GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
         run: |
-          git clone "https://x-access-token:$TAP_TOKEN@github.com/ignito-dev/homebrew-tap.git" tap
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=$auth_header" clone https://github.com/ignito-dev/homebrew-tap.git tap
           cd tap
           branch="hidcast-$VERSION"
           git checkout -b "$branch"
@@ -319,6 +335,6 @@ jobs:
           git add Casks/hidcast.rb
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -m "hidcast $VERSION"
-          git push -u origin "$branch"
+          git -c "http.https://github.com/.extraheader=$auth_header" push -u origin "$branch"
           gh pr create --repo ignito-dev/homebrew-tap --head "$branch" --title "hidcast $VERSION" \
             --body "Update the HIDCast cask to $VERSION."
