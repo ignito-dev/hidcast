@@ -15,7 +15,7 @@ exclude = ["firmware"]
 
 [workspace.package]
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-only"
 version = "0.3.13"
 
 # Fast, debuggable builds while developing (the defaults, stated).

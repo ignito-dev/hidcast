@@ -582,5 +582,7 @@ opens a pull request against `ignito-dev/homebrew-tap`.
 
 ## Licence
 
-MIT OR Apache‑2.0. The firmware links Nordic's SoftDevice Controller and MPSL libraries, which
-are under Nordic's licence (see `firmware/LICENSE-NORDIC`).
+GNU General Public License v3.0 ([LICENSE](../LICENSE)). The firmware links Nordic's SoftDevice
+Controller and MPSL libraries, which are under Nordic's licence
+([firmware/LICENSE-NORDIC](../firmware/LICENSE-NORDIC)), with a GPLv3 section 7 linking exception
+([firmware/LICENSE-EXCEPTION](../firmware/LICENSE-EXCEPTION)).

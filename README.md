@@ -110,5 +110,6 @@ the details.
 
 ## Licence
 
-MIT or Apache‑2.0, at your option. The firmware includes Nordic Semiconductor's Bluetooth
-controller libraries under their own licence; see [firmware/LICENSE-NORDIC](firmware/LICENSE-NORDIC).
+GNU General Public License v3.0 ([LICENSE](LICENSE)). The firmware includes Nordic Semiconductor's
+Bluetooth controller libraries under their own licence ([firmware/LICENSE-NORDIC](firmware/LICENSE-NORDIC)),
+linked under a GPLv3 section 7 exception ([firmware/LICENSE-EXCEPTION](firmware/LICENSE-EXCEPTION)).

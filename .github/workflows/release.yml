@@ -217,7 +217,7 @@ jobs:
           name="HIDCast-$VERSION-linux-x64"
           mkdir -p "dist/$name"
           cp target/release/hidcast packaging/linux/70-hidcast.rules packaging/linux/hidcast.desktop \
-            LICENSE-MIT LICENSE-APACHE firmware/LICENSE-NORDIC "dist/$name/"
+            LICENSE firmware/LICENSE-EXCEPTION firmware/LICENSE-NORDIC "dist/$name/"
           cp assets/icon/png/hidcast-256.png "dist/$name/hidcast.png"
           cat > "dist/$name/INSTALL.txt" <<'EOF'
           HIDCast for Linux

@@ -2,7 +2,10 @@
 name = "hidcast-fw"
 version = "0.2.12"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+# GPL-3.0-only with an additional permission under GPLv3 section 7 for linking
+# Nordic's SoftDevice Controller and MPSL libraries; see LICENSE-EXCEPTION and
+# LICENSE-NORDIC.
+license = "GPL-3.0-only"
 publish = false
 
 [workspace]

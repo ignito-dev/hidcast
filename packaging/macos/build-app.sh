@@ -56,6 +56,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/hidcast"
 cp assets/icon/HIDCast.icns "$app/Contents/Resources/HIDCast.icns"
+cp LICENSE firmware/LICENSE-EXCEPTION firmware/LICENSE-NORDIC "$app/Contents/Resources/"
 sed "s/__VERSION__/${version:-0.1.0}/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 
 identity="${SIGN_IDENTITY:--}"

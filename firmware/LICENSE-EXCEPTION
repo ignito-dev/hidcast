@@ -1,0 +1,18 @@
+Additional permission under GNU GPL version 3 section 7
+
+Copyright (c) 2026 HIDCast contributors
+
+As a special exception to the GNU General Public License version 3,
+permission is granted to link the HIDCast receiver firmware (under
+firmware/ and the shared hidcast-proto crate it compiles) with Nordic
+Semiconductor ASA's SoftDevice Controller and Multiprotocol Service
+Layer (MPSL) binary libraries (as distributed via the nrf-sdc-sys and
+nrf-mpsl-sys crates under LicenseRef-Nordic-5-Clause; see
+LICENSE-NORDIC), and to distribute the resulting combined firmware
+images, provided that you comply with all terms of the GNU General
+Public License version 3 for the HIDCast source code and with
+LICENSE-NORDIC for Nordic Semiconductor's libraries.
+
+If you modify the firmware, you may extend this exception to your
+version of the firmware, but you are not obligated to do so. If you do
+not wish to do so, delete this exception statement from your version.
