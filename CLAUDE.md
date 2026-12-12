@@ -106,5 +106,10 @@ unless the owner asks.
 
 ## Commit messages and pull requests
 
-- No AI attribution: never add a `Co-Authored-By: Claude …` trailer to commits, and no
-  "Generated with Claude Code" line in pull request descriptions.
+- No AI attribution in commits: never add a `Co-Authored-By: Claude …` trailer to commits.
+- End every pull request description with this standard footer:
+
+  ```markdown
+  ---
+  Built with the assistance of Anthropic, Gemini, Open-AI, Blacksmith & Github with Human oversight
+  ```
