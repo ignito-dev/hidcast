@@ -483,21 +483,19 @@ git config core.hooksPath .githooks     # once per clone: refuses commits on mai
 git switch main && git pull --ff-only
 git switch -c short-name-for-the-change
 # ...edit...
-cargo test --workspace --locked         # test on this computer: no CI runs on a pull request
+cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 # ...commit...
 git push -u origin HEAD
 gh pr create --fill
-gh pr merge --rebase                    # GitHub deletes the branch
+gh pr merge --rebase                    # after CI is green; GitHub deletes the branch
 git switch main && git pull --ff-only
 ```
 
-While the repository is private, CI (`.github/workflows/ci.yml`, on GitHub-hosted runners) runs
-only for a release (a `v*` tag) and when started by hand (Actions → CI → Run workflow). Between
-releases each change is tested on the computer it is written on; what else to run for firmware,
-the phone's core and the window is in [CLAUDE.md](../CLAUDE.md) ("Test locally"). Windows, Linux
-and macOS are all built and tested again at the next release, so a pull request says which OS it
-was tested on.
+CI (`.github/workflows/ci.yml`, on GitHub-hosted runners) runs on pull requests, on `main`, on
+release tags (`v*`), and when started by hand (Actions → CI → Run workflow) across Windows, Linux,
+macOS, iOS (core + app unit and UI tests), and firmware for every board. What to run locally before
+opening a pull request is in [CLAUDE.md](../CLAUDE.md) ("Test locally").
 
 Merging is not releasing: a release is a `v<version>` tag on `main` (below). The rules Claude
 follows for this are in [CLAUDE.md](../CLAUDE.md).
@@ -509,8 +507,8 @@ Release with SHA-256 sums. Run it by hand (Actions → Release → Run workflow)
 releasing.
 
 The same tag starts CI (`.github/workflows/ci.yml`): the tests and the linter on Windows, Linux
-and macOS, the phone's core, and the firmware for every board. That is the only time the three
-systems are all tested, so publish the draft only once that run is green.
+and macOS, the iOS app unit and UI tests, and the firmware for every board. Publish the draft only
+once that run is green.
 
 **Version numbers.** Bump them before tagging, and with every change that warrants it:
 

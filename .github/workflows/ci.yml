@@ -1,12 +1,18 @@
 name: CI
 
-# CI runs on GitHub-hosted runners for release tags (v*) and manual dispatch
-# ("Run workflow"). Re-enable pull_request and push: branches: [main] once
-# the repository is public and standard GitHub-hosted runners are free.
+# Every change reaches main through a pull request (CLAUDE.md, "Git
+# workflow"), so CI runs on pull requests, on main after merge, on release
+# tags (v*), and on manual dispatch ("Run workflow").
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -48,8 +54,9 @@ jobs:
           "$RUNNER_TEMP/build-rs-tests"
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  # The mobile core: iOS type-check on Linux is cheap; the macOS job builds
-  # the real XCFramework and compiles the generated Swift against it.
+  # The mobile core and iOS app: build the real XCFramework, generate the Xcode
+  # project with XcodeGen, and run unit + UI tests on an iPhone Simulator.
+  # Job ID stays `ios-core` to match the required status check on `main`.
   ios-core:
     runs-on: macos-latest
     steps:
@@ -61,9 +68,42 @@ jobs:
           targets: aarch64-apple-ios, aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
       - run: PROFILE=dev scripts/build-ios-core.sh
-      - name: Compile the Swift package for the iOS simulator
-        working-directory: ios/HIDCastCore
-        run: xcodebuild build -scheme HIDCastCore -destination 'generic/platform=iOS Simulator' -quiet
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen
+      - name: Run iOS unit and UI tests
+        working-directory: ios
+        run: |
+          SIM_UDID="$(xcrun simctl list devices available iPhone -j | python3 -c '
+          import json, re, sys
+          data = json.load(sys.stdin)["devices"]
+          candidates = []
+          for rt, devs in data.items():
+              m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)(.*)$", rt)
+              if not m:
+                  continue
+              major, minor, suffix = int(m.group(1)), int(m.group(2)), m.group(3)
+              for d in devs:
+                  if not d.get("isAvailable"):
+                      continue
+                  is_plain = bool(re.fullmatch(r"iPhone \d+", d["name"]))
+                  candidates.append(((major, minor, suffix == "", is_plain, d["name"]), d["udid"], d["name"]))
+          candidates.sort(reverse=True)
+          if not candidates:
+              sys.exit("No available iPhone simulator found")
+          _, udid, name = candidates[0]
+          print(f"Selected simulator: {name} ({udid})", file=sys.stderr)
+          print(udid)
+          ')"
+          xcodebuild test \
+            -project HIDCast.xcodeproj \
+            -scheme HIDCast \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
+            CODE_SIGNING_ALLOWED=YES
 
   # README screenshots (docs/images): only when CI is run by hand ("Run
   # workflow"), on macOS so they show the Mac labels and system font. Every
