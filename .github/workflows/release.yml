@@ -263,6 +263,9 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v7
         with:
+          # The checks workflow also uploads per-board builds, including dev
+          # firmware with the same filenames as the release images.
+          pattern: "{firmware-release,windows,macos-arm64,macos-x86_64,linux}"
           path: artifacts
           merge-multiple: true
       - name: Check the tag matches Cargo.toml
@@ -274,6 +277,12 @@ jobs:
           SIGNED: ${{ needs.macos.outputs.notarized }}
         run: |
           cd artifacts
+          for image in hidcast-*.bin; do
+            [[ -s "$image" && "$(cat "${image%.bin}.flavor")" == release ]] || {
+              echo "Missing or non-release firmware: $image"
+              exit 1
+            }
+          done
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           {
