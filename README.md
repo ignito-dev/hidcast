@@ -28,9 +28,16 @@ Both supported dongles are tested on macOS and Windows; Linux host support is **
 
 ## Quick start
 
-Pre-built downloads are not published yet — build from source for now (Windows PowerShell steps: [docs/WINDOWS.md](docs/WINDOWS.md); Linux build packages & permissions: [docs/GUIDE.md](docs/GUIDE.md#quick-start-from-source)).
+1. **Install and open HIDCast.** Download the [latest release](https://github.com/ignito-dev/hidcast/releases/latest) for Windows, macOS or Linux. On macOS, you can also install the app and CLI with Homebrew on Apple silicon or Intel.
 
-1. **Build release firmware and launch HIDCast** (macOS / Linux):
+   ```sh
+   brew install --cask ignito-dev/tap/hidcast
+   ```
+
+   <details>
+   <summary>Build from source instead</summary>
+
+   See the [Windows PowerShell instructions](docs/WINDOWS.md) or [Linux dependencies](docs/GUIDE.md#quick-start-from-source). On macOS or Linux, build release firmware and launch HIDCast with these commands.
 
    ```sh
    rustup target add thumbv7em-none-eabihf && rustup component add llvm-tools
@@ -39,6 +46,8 @@ Pre-built downloads are not published yet — build from source for now (Windows
    ```
 
    > Always use `FLAVOR=release` for dongles plugged into other computers — development builds accept unauthenticated USB bootloader requests.
+
+   </details>
 
 2. **Grant permissions** (first run):
    - **macOS:** allow **Input Monitoring**, **Accessibility**, and **Bluetooth** when prompted.

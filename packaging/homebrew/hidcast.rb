@@ -20,7 +20,7 @@ cask "hidcast" do
   desc "Use your keyboard and mouse on another computer through a USB dongle"
   homepage "https://github.com/ignito-dev/hidcast"
 
-  depends_on macos: ">= :monterey"
+  depends_on macos: :monterey
 
   app "HIDCast.app"
   binary "#{appdir}/HIDCast.app/Contents/MacOS/hidcast"
