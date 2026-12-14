@@ -59,8 +59,9 @@ jobs:
         if: matrix.language == 'swift'
         working-directory: ios
         run: |
+          # The Rust build produces only the ARM64 simulator slice.
           xcodebuild build-for-testing -project HIDCast.xcodeproj -scheme HIDCast \
-            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO -quiet
+            -destination 'generic/platform=iOS Simulator' ARCHS=arm64 CODE_SIGNING_ALLOWED=NO -quiet
 
       - uses: github/codeql-action/analyze@v4
         with:
