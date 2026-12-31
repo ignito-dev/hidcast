@@ -211,7 +211,7 @@ pub fn rate_error_ppm(pts: &[(f64, f64)]) -> Option<f64> {
     let mean_y = pts.iter().map(|p| p.1).sum::<f64>() / n;
     let sxx: f64 = pts.iter().map(|p| (p.0 - mean_x).powi(2)).sum();
     let sxy: f64 = pts.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
-    (pts.len() >= 2 && sxx > 0.0).then(|| (sxy / sxx - 1.0) * 1e6)
+    (pts.len() >= 2 && sxx > 0.0).then_some((sxy / sxx - 1.0) * 1e6)
 }
 
 #[cfg(test)]
