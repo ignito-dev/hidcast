@@ -498,7 +498,8 @@ before opening a pull request; what else to run for firmware, the phone's core a
 [CLAUDE.md](../CLAUDE.md) ("Test locally").
 
 Merging is not releasing: a release is a `v<version>` tag on `main` (below). The rules agents
-follow for this are in [CLAUDE.md](../CLAUDE.md).
+follow for this are in [CLAUDE.md](../CLAUDE.md). Agents on the owner's machine don't run the Cargo
+commands there: they send them to a build server with `forge-bs run` (same section of CLAUDE.md).
 
 ## Release builds
 

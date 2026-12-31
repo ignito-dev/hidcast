@@ -32,7 +32,8 @@ Rules:
   the firmware's too when both change.
 - Bump in the same commit as the change, and say so in the commit message.
 - After bumping the firmware version, rebuild it (`./firmware/build.sh <board>`) so
-  `firmware/Cargo.lock` and `firmware/dist/*.version` follow.
+  `firmware/Cargo.lock` and `firmware/dist/*.version` follow. On Forge, copy both back ("Test
+  locally" below).
 
 The full release process is in `docs/GUIDE.md` ("Release builds").
 
@@ -46,8 +47,8 @@ have to ask for each step. So for any change to this repository, do all of this 
    Never commit on `main`.
 2. **One topic per branch.** A second, unrelated change gets its own branch and pull request,
    started from `main` again. Small pull requests are the point: easy to read, easy to undo.
-3. **Test locally** ("Test locally" below), on the computer you are working on. Fix what fails
-   before going on. A change is not ready for a pull request while a local test is red.
+3. **Test** ("Test locally" below; agents on the owner's machine run these on Forge). Fix what
+   fails before going on. A change is not ready for a pull request while one of these tests is red.
 4. **Commit** with the version bump the rules above ask for, then **push the branch**
    (`git push -u origin HEAD`) and **open a pull request** against `main`. The description says
    what changed, what was tested (the commands and the OS) and what was not.
@@ -77,26 +78,69 @@ What keeps this in place:
 
 ## Test locally (before every pull request)
 
-Before opening a pull request, run tests locally so obvious issues are caught before pushing:
+Run the checks before opening a pull request, so obvious issues are caught before pushing.
+
+**Agents on the owner's machine don't build or test on that machine.** Send every command in
+this section to the build server with `forge-bs run`, as written under "On Forge" below; it sends
+the working tree (without ignored files) and returns the command's exit code. Outside
+contributors have no Forge: run the plain commands on your own computer.
+
+The checks for every change:
 
 ```sh
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
+# The tests of the app's build script, which Cargo doesn't run:
+rustc --edition 2024 --test crates/hidcast-app/build.rs -o /tmp/build-rs-tests && /tmp/build-rs-tests
+```
+
+On Forge, all three systems, one after the other (Linux first):
+
+```sh
+forge-bs run --on linux -- 'set -e; cargo test --workspace --locked; rustc --edition 2024 --test crates/hidcast-app/build.rs -o "$TMPDIR/build-rs-tests"; "$TMPDIR/build-rs-tests"; cargo clippy --workspace --all-targets --locked -- -D warnings'
+forge-bs run --on macos -- 'cargo test --workspace --locked && cargo clippy --workspace --all-targets --locked -- -D warnings'
+forge-bs run --on windows -- 'cargo test --workspace --locked; if ($LASTEXITCODE) { exit $LASTEXITCODE }; cargo clippy --workspace --all-targets --locked -- -D warnings'
 ```
 
 Then, for what the change touches:
 
 - **Firmware** (`firmware/`, or `crates/hidcast-proto`, which the firmware builds):
   `./firmware/build.sh mdkdongle` and `FLAVOR=release ./firmware/build.sh mdkdongle`.
+  On Forge:
+
+  ```sh
+  forge-bs run --on linux -- './firmware/build.sh mdkdongle && FLAVOR=release ./firmware/build.sh mdkdongle'
+  ```
+
+  The images and `firmware/Cargo.lock` stay on the build server. To get them (after a version
+  bump, or to flash), add `--out <new folder>` and end the command with
+  `&& cp -r firmware/dist firmware/Cargo.lock "$BS_OUT_DIR"`, then copy both from that folder
+  into `firmware/`.
 - **The phone's core** (`crates/hidcast-core`, `crates/hidcast-ffi`, `ios/`), on a Mac:
   `PROFILE=dev scripts/build-ios-core.sh`, then in `ios/HIDCastCore`
   `xcodebuild build -scheme HIDCastCore -destination 'generic/platform=iOS Simulator' -quiet`.
-- **The window:** render the states the change affects (`--gui-shots`, `docs/GUIDE.md`) and
-  look at them.
+  On Forge:
 
-The pull request says which commands were run and on which OS. Local tests cover one OS: say
-so plainly when a change touches code that only another OS builds (a capture backend, for
-example), and test it on that OS when there is one to hand.
+  ```sh
+  forge-bs run --on macos -- 'set -e; PROFILE=dev scripts/build-ios-core.sh; cd ios/HIDCastCore; xcodebuild build -scheme HIDCastCore -destination "generic/platform=iOS Simulator" -derivedDataPath "$TMPDIR/dd" -quiet'
+  ```
+
+  Forge's Mac has no XcodeGen yet, so the iOS app's unit and UI tests run only in CI. Say so in
+  the pull request.
+- **The window:** render the states the change affects (`--gui-shots`, `docs/GUIDE.md`) and
+  look at them. On Forge, build the program there, then render with the finished program as
+  Forge's guide for pictures says (`pool picture --offscreen`, which uses no build slot):
+
+  ```sh
+  forge-bs run --on linux --out <new folder> -- 'set -e; cargo build -p hidcast-app --locked --features gui-shots; cp "$CARGO_TARGET_DIR/debug/hidcast" "$BS_OUT_DIR"; strip "$BS_OUT_DIR/hidcast"; printf "#!/bin/sh\nexec \"\$(dirname \"\$0\")/hidcast\" --gui-shots \"\$POOL_OUT_DIR\"\n" > "$BS_OUT_DIR/shots.sh"; chmod +x "$BS_OUT_DIR/shots.sh"'
+  pool picture <Linux VM> --offscreen --app <that folder> --run shots.sh --out <another new folder>
+  ```
+
+  These are Linux renders: key labels and the font differ from the Mac ones.
+
+The pull request says which commands were run and on which OS. Without Forge, local tests cover
+one OS: say so plainly when a change touches code that only another OS builds (a capture backend,
+for example), and test it on that OS when there is one to hand.
 
 CI (`.github/workflows/ci.yml`) runs on GitHub-hosted runners for pull requests, pushes to `main`,
 manual dispatch (Actions → CI → Run workflow), and as the `checks` gate inside
