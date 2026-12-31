@@ -19,3 +19,16 @@
 /ios/HIDCast.xcodeproj
 /ios/Config/Local.xcconfig
 /ios/build
+
+# Receiver keys, key backups, firmware images that contain a key (--dry-run) and signing keys.
+# Never commit them. Ignored files are not sent to a build server either.
+*keys.json
+*keys.json.*.tmp
+*.hidcastkeys
+*.bin
+*.dfu
+*.p8
+*.p12
+*.mobileprovision
+*.keychain
+*.keychain-db

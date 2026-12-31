@@ -3,9 +3,10 @@
 # is deleted again (run on a Mac with Xcode and XcodeGen).
 #
 #   scripts/test-ios.sh
-#   CODE_SIGNING_ALLOWED=NO scripts/test-ios.sh   # without ad-hoc signing
 #
-# Exits with xcodebuild's code; the last line gives the test counts.
+# Exits with xcodebuild's code; the last line gives the test counts. The app is
+# signed ad hoc (no certificate): unsigned, it can't use the Keychain and the UI
+# tests fail.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -17,11 +18,16 @@ PROFILE=dev scripts/build-ios-core.sh
 work="$(mktemp -d "${TMPDIR:-/tmp}/hidcast-ios.XXXXXX")"
 udid=""
 cleanup() {
+    code=$?
     if [ -n "$udid" ]; then
         xcrun simctl shutdown "$udid" 2>/dev/null || true
-        xcrun simctl delete "$udid" || echo "could not delete simulator $udid" >&2
+        if ! xcrun simctl delete "$udid"; then
+            echo "could not delete simulator $udid" >&2
+            [ "$code" -ne 0 ] || code=1
+        fi
     fi
     rm -rf "$work"
+    exit "$code"
 }
 trap cleanup EXIT
 
@@ -43,14 +49,17 @@ status=0
 xcodebuild test -project ios/HIDCast.xcodeproj -scheme HIDCast \
     -destination "platform=iOS Simulator,id=$udid" \
     -derivedDataPath "$work/dd" -resultBundlePath "$work/result.xcresult" \
-    CODE_SIGNING_ALLOWED="${CODE_SIGNING_ALLOWED:-YES}" -retry-tests-on-failure -quiet || status=$?
+    CODE_SIGNING_ALLOWED=YES -retry-tests-on-failure -quiet || status=$?
 
-xcrun xcresulttool get test-results summary --path "$work/result.xcresult" | python3 -c '
+if ! xcrun xcresulttool get test-results summary --path "$work/result.xcresult" | python3 -c '
 import json, sys
 r = json.load(sys.stdin)
 for f in r.get("testFailures", []):
     print("FAILED:", f.get("testName"), "-", f.get("failureText"))
 print("iOS tests: {} total, {} passed, {} failed, {} skipped".format(
     r["totalTestCount"], r["passedTests"], r["failedTests"], r["skippedTests"]))
-'
+'; then
+    echo "could not read the test results" >&2
+    [ "$status" -ne 0 ] || status=1
+fi
 exit "$status"

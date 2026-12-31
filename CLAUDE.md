@@ -82,7 +82,8 @@ Run the checks before opening a pull request, so obvious issues are caught befor
 
 **Agents on the owner's machine don't build or test on that machine.** Send every command in
 this section to the build server with `forge-bs run`, as written under "On Forge" below; it sends
-the working tree (without ignored files) and returns the command's exit code. Outside
+the working tree (without ignored files, so keep receiver keys and backups with other names
+out of it) and returns the command's exit code. Outside
 contributors have no Forge: run the plain commands on your own computer.
 
 The checks for every change:
@@ -90,8 +91,8 @@ The checks for every change:
 ```sh
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-# The tests of the app's build script, which Cargo doesn't run:
-rustc --edition 2024 --test crates/hidcast-app/build.rs -o /tmp/build-rs-tests && /tmp/build-rs-tests
+# On Linux also the tests of the app's build script, which Cargo doesn't run:
+d=$(mktemp -d) && rustc --edition 2024 --test crates/hidcast-app/build.rs -o "$d/t" && "$d/t"
 ```
 
 On Forge, all three systems, one after the other (Linux first):

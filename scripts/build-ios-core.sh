@@ -26,7 +26,12 @@ fi
 # Add the iOS targets only where they're missing.
 sysroot="$(rustc --print sysroot)"
 for t in aarch64-apple-ios aarch64-apple-ios-sim; do
-    [ -d "$sysroot/lib/rustlib/$t" ] || rustup target add "$t" >/dev/null
+    [ -d "$sysroot/lib/rustlib/$t" ] && continue
+    if [ -n "${BS_JOB_ID:-}" ]; then
+        echo "the build server has no Rust target $t; ask for it, don't install it in a job" >&2
+        exit 1
+    fi
+    rustup target add "$t" >/dev/null
 done
 
 for t in aarch64-apple-ios aarch64-apple-ios-sim; do
