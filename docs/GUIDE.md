@@ -578,7 +578,7 @@ both downloads with `brew fetch --cask --arch=all ignito-dev/tap/hidcast`.
 | `ios/` | iOS app (SwiftUI, XcodeGen project) and `ios/HIDCastCore`, the Swift package around the generated bindings (`scripts/build-ios-core.sh`); see [ios/README.md](../ios/README.md) |
 | `firmware/` | Embassy firmware for the dongle (USB HID plus a BLE peripheral); one folder per board in `firmware/boards` |
 | `packaging/` | macOS `.app` bundle, Windows installer, Linux udev rule and desktop file, Homebrew cask |
-| `scripts/` | `run-app.sh` (a signed macOS app bundle for development), `build-ios-core.sh` |
+| `scripts/` | `run-app.sh` (a signed macOS app bundle for development), `build-ios-core.sh`, `test-ios.sh` (the iOS app's tests in a simulator) |
 
 ## Licence
 

@@ -125,8 +125,17 @@ Then, for what the change touches:
   forge-bs run --on macos -- 'set -e; PROFILE=dev scripts/build-ios-core.sh; cd ios/HIDCastCore; xcodebuild build -scheme HIDCastCore -destination "generic/platform=iOS Simulator" -derivedDataPath "$TMPDIR/dd" -quiet'
   ```
 
-  Forge's Mac has no XcodeGen yet, so the iOS app's unit and UI tests run only in CI. Say so in
-  the pull request.
+  For the iOS app's unit and UI tests (needs XcodeGen), run `scripts/test-ios.sh`. It builds the
+  core, generates the project, tests in a simulator of its own that it deletes again, and ends
+  with the test counts. On Forge it covers the two commands above, apart from the separate
+  build of the Swift package (the app build compiles the package too):
+
+  ```sh
+  forge-bs run --on macos -- 'export PATH="$HOME/.local/bin:$PATH"; scripts/test-ios.sh'
+  ```
+
+  Keep the simulator build signed (the script's default, ad-hoc, no certificate): unsigned, the
+  app can't use the Keychain and the UI tests fail.
 - **The window:** render the states the change affects (`--gui-shots`, `docs/GUIDE.md`) and
   look at them. On Forge, build the program there, then render with the finished program as
   Forge's guide for pictures says (`pool picture --offscreen`, which uses no build slot):
