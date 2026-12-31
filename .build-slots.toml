@@ -1,0 +1,7 @@
+version = 1
+project = "hidcast"
+project_id = "30f302fb-3135-41ea-9cca-345cb174c33e"
+exclude = ["target", "firmware/target", "firmware/dist", "dist", "scripts/local", ".signing", ".claude", "ios/build", "ios/Config/Local.xcconfig"]
+
+[tasks.run]
+timeout_seconds = 3600
