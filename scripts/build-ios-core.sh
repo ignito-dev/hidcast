@@ -15,14 +15,19 @@ PROFILE="${PROFILE:-release}"
 DIR="$PROFILE"
 [ "$PROFILE" = "dev" ] && DIR=debug
 PKG=ios/HIDCastCore
-GEN="target/uniffi-swift"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+GEN="$TARGET_DIR/uniffi-swift"
 
 if [ "$(uname)" != "Darwin" ]; then
     echo "build-ios-core.sh needs macOS and Xcode (on Linux: cargo check -p hidcast-ffi --target aarch64-apple-ios)" >&2
     exit 1
 fi
 
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim >/dev/null
+# Add the iOS targets only where they're missing.
+sysroot="$(rustc --print sysroot)"
+for t in aarch64-apple-ios aarch64-apple-ios-sim; do
+    [ -d "$sysroot/lib/rustlib/$t" ] || rustup target add "$t" >/dev/null
+done
 
 for t in aarch64-apple-ios aarch64-apple-ios-sim; do
     cargo build -p hidcast-ffi --lib --locked --profile "$PROFILE" --target "$t"
@@ -32,7 +37,7 @@ done
 cargo build -p hidcast-ffi --lib --locked --profile "$PROFILE"
 rm -rf "$GEN"
 cargo run -q -p hidcast-ffi --features bindgen --bin uniffi-bindgen --locked -- \
-    generate --library "target/$DIR/libhidcast_ffi.dylib" --language swift --out-dir "$GEN"
+    generate --library "$TARGET_DIR/$DIR/libhidcast_ffi.dylib" --language swift --out-dir "$GEN"
 
 # XCFramework headers: the C header plus a module map named module.modulemap.
 HDR="$GEN/headers"
@@ -42,8 +47,8 @@ cp "$GEN/hidcast_ffiFFI.modulemap" "$HDR/module.modulemap"
 
 rm -rf "$PKG/HidcastFFI.xcframework"
 xcodebuild -create-xcframework \
-    -library "target/aarch64-apple-ios/$DIR/libhidcast_ffi.a" -headers "$HDR" \
-    -library "target/aarch64-apple-ios-sim/$DIR/libhidcast_ffi.a" -headers "$HDR" \
+    -library "$TARGET_DIR/aarch64-apple-ios/$DIR/libhidcast_ffi.a" -headers "$HDR" \
+    -library "$TARGET_DIR/aarch64-apple-ios-sim/$DIR/libhidcast_ffi.a" -headers "$HDR" \
     -output "$PKG/HidcastFFI.xcframework"
 
 cp "$GEN/hidcast_ffi.swift" "$PKG/Sources/HIDCastCore/hidcast_ffi.swift"
